@@ -2866,6 +2866,48 @@ def _native_verify_closure(plan: dict[str, Any], home: Path) -> dict[str, Any]:
             "gc_root": str(link), "path_info_sha256": _sha256_json({"closure": closure, "narHash": nar_hash, "closureSize": closure_size})}
 
 
+def _native_boot_id() -> str:
+    value = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+    if not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", value):
+        raise ManagedBuildError("native Nix boot identity unavailable")
+    return value
+
+
+def _native_reconcile_prior_boot(fence: Path, boot_id: str) -> None:
+    """Only retire an old host-boot fence; never claim same-boot daemon cancellation."""
+    links = fence.lstat().st_nlink
+    if links not in (1, 2):
+        raise ManagedBuildError("native Nix fence link count is unsafe")
+    evidence = _read_reconciliation_file(fence, links=links, fence=True, durable=True)
+    prior = evidence["payload"]
+    if (set(prior) != {"schema_version", "kind", "identity_sha256", "incarnation_id",
+                       "source_revision", "created_at", "boot_id"}
+            or prior["schema_version"] != 1
+            or prior["kind"] != "heim_pc.native_nix_active_fence"
+            or not isinstance(prior["incarnation_id"], str)
+            or not re.fullmatch(r"[0-9a-f]{64}", prior["incarnation_id"])
+            or not isinstance(prior["identity_sha256"], str)
+            or not re.fullmatch(r"[0-9a-f]{64}", prior["identity_sha256"])
+            or not isinstance(prior["source_revision"], str)
+            or not NATIVE_NIX_REVISION_RE.fullmatch(prior["source_revision"])
+            or not isinstance(prior["boot_id"], str)
+            or not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", prior["boot_id"])
+            or prior["boot_id"] == boot_id):
+        raise ManagedBuildError("native Nix active fence requires explicit reconciliation")
+    # Local daemon workers from the prior kernel boot cannot still execute.
+    # Preserve the exact old fence inode; no success or cleanup is inferred.
+    archive = fence.with_name("retired-" + prior["incarnation_id"] + ".json")
+    if links == 1:
+        os.link(fence, archive, follow_symlinks=False)
+    archived = _read_reconciliation_file(archive, links=2, fence=True, durable=True)
+    active = _read_reconciliation_file(fence, links=2, fence=True, durable=True)
+    if (archived != active or active["sha256"] != evidence["sha256"]):
+        raise ManagedBuildError("native Nix prior-boot fence archive differs")
+    _fsync_directory(fence.parent)
+    fence.unlink()
+    _fsync_directory(fence.parent)
+
+
 def execute_native_nix(policy: dict[str, Any], plan: dict[str, Any], *, home: Path) -> dict[str, Any]:
     state = Path(plan["state_root"])
     for directory in (state, state / "roots", state / "receipts"):
@@ -2889,29 +2931,38 @@ def execute_native_nix(policy: dict[str, Any], plan: dict[str, Any], *, home: Pa
                                 revision=plan["source_revision"], ref=plan["source_ref"], home=home)
         if any(fresh[k] != plan[k] for k in fresh if k not in {"available_bytes", "blocked"}):
             raise ManagedBuildError("native Nix build identity drifted after planning")
-        if fresh["blocked"]:
-            raise ManagedBuildError("native Nix shared-store space preflight blocked")
-        # Even with a success receipt, an outstanding fence needs explicit
-        # reconciliation. Failed client exit cannot prove daemon jobs stopped.
+        boot_id = _native_boot_id()
+        # A local client failure cannot prove same-boot daemon quiescence.
+        # A different kernel boot is independent evidence of prior worker exit.
         if fence.exists() or fence.is_symlink():
-            raise ManagedBuildError("native Nix active fence requires explicit reconciliation")
+            _native_reconcile_prior_boot(fence, boot_id)
         if receipt_path.exists() or receipt_path.is_symlink():
             info = receipt_path.lstat()
             if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077 or info.st_size > 1024*1024:
                 raise ManagedBuildError("native Nix prior receipt is unsafe")
-            prior = json.loads(receipt_path.read_text(encoding="utf-8"))
-            if (prior.get("identity_sha256") != plan["identity_sha256"]
+            prior = _read_reconciliation_file(receipt_path)["payload"]
+            bound_keys = ("identity_sha256", "source_revision", "source_ref", "source_authority",
+                          "lock_sha256", "nix_executable", "policy_sha256", "target")
+            if (any(prior.get(key) != plan[key] for key in bound_keys)
+                    or prior.get("schema_version") != 1
+                    or prior.get("kind") != "heim_pc.native_nix_build_receipt"
                     or prior.get("status") != "success"
+                    or prior.get("activation_authorized") is not False
+                    or prior.get("argv_sha256") != _sha256_json(_native_build_argv(plan))
                     or prior.get("closure") != _native_verify_closure(plan, home)):
                 raise ManagedBuildError("native Nix prior receipt or closure drifted")
             return {**prior, "idempotent_readback": True}
+        # Admission headroom applies only to actual new allocation.
+        if fresh["blocked"]:
+            raise ManagedBuildError("native Nix shared-store space preflight blocked")
         link = Path(plan["out_link"])
         if link.exists() or link.is_symlink():
             raise ManagedBuildError("native Nix unreceipted GC root requires reconciliation")
         incarnation = secrets.token_hex(32)
         _atomic_create_json(fence, {"schema_version": 1, "kind": "heim_pc.native_nix_active_fence",
                                    "identity_sha256": plan["identity_sha256"], "incarnation_id": incarnation,
-                                   "source_revision": plan["source_revision"], "created_at": _utc_now()})
+                                   "source_revision": plan["source_revision"], "created_at": _utc_now(),
+                                   "boot_id": boot_id})
         _fsync_directory_ancestors(state)
         process = None
         started = _utc_now()

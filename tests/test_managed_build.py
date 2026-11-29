@@ -4596,6 +4596,8 @@ class NativeNixBuildTests(unittest.TestCase):
             self.assertFalse(result["activation_authorized"])
             self.assertFalse(Path(plan["active_fence"]).exists())
             raw = Path(plan["receipt"]).read_bytes()
+            # Below admission headroom, readback must still work without launching.
+            self._native_free_bytes.return_value = 180 * 1024**3
             replay = managed_build.execute_native_nix(self.policy, plan, home=self.home)
             self.assertTrue(replay["idempotent_readback"])
             self.assertEqual(raw, Path(plan["receipt"]).read_bytes())
@@ -4631,6 +4633,46 @@ class NativeNixBuildTests(unittest.TestCase):
             with self.subTest(extra=extra), patch("sys.stderr", new_callable=io.StringIO):
                 with self.assertRaises(SystemExit):
                     parser.parse_args(args + extra)
+
+    def test_native_prior_boot_fence_archived_without_deleting_root(self):
+        plan = self.plan()
+        fence = Path(plan["active_fence"])
+        fence.parent.mkdir(parents=True)
+        old_boot = "00000000-0000-0000-0000-000000000001"
+        new_boot = "00000000-0000-0000-0000-000000000002"
+        payload = {"schema_version": 1, "kind": "heim_pc.native_nix_active_fence",
+                   "identity_sha256": plan["identity_sha256"], "incarnation_id": "c"*64,
+                   "source_revision": self.rev, "created_at": "fixture", "boot_id": old_boot}
+        managed_build._atomic_create_json(fence, payload)
+        raw = fence.read_bytes()
+        with self.assertRaisesRegex(managed_build.ManagedBuildError, "reconciliation"):
+            managed_build._native_reconcile_prior_boot(fence, old_boot)
+        archive = fence.with_name("retired-" + "c"*64 + ".json")
+        # Simulate crash after archive link creation.
+        os.link(fence, archive)
+        managed_build._native_reconcile_prior_boot(fence, new_boot)
+        self.assertFalse(fence.exists())
+        self.assertEqual(archive.read_bytes(), raw)
+
+    def test_native_prior_boot_recovery_refuses_unreceipted_root(self):
+        plan = self.plan()
+        fence = Path(plan["active_fence"])
+        fence.parent.mkdir(parents=True)
+        managed_build._atomic_create_json(fence, {
+            "schema_version": 1, "kind": "heim_pc.native_nix_active_fence",
+            "identity_sha256": plan["identity_sha256"], "incarnation_id": "c"*64,
+            "source_revision": self.rev, "created_at": "fixture",
+            "boot_id": "00000000-0000-0000-0000-000000000001"})
+        link = Path(plan["out_link"])
+        link.parent.mkdir()
+        link.symlink_to("/nix/store/" + "a"*32 + "-nixos-system-heim-pc-test")
+        with patch.object(managed_build, "_native_boot_id", return_value="00000000-0000-0000-0000-000000000002"), \
+             patch.object(managed_build.subprocess, "Popen") as popen:
+            with self.assertRaisesRegex(managed_build.ManagedBuildError, "unreceipted"):
+                managed_build.execute_native_nix(self.policy, plan, home=self.home)
+            popen.assert_not_called()
+        self.assertFalse(fence.exists())
+        self.assertTrue(link.is_symlink())
 
     def test_native_source_plan_drift_blocks_before_worker(self):
         plan = self.plan()
