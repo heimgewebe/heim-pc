@@ -23,6 +23,12 @@ MAX_HISTORY_RECOVERY_BYTES = 4 * MAX_HISTORY_BYTES
 MAX_CGROUPS = 4096
 TOP_PROCESSES = 30
 TOP_CGROUPS = 30
+# memory.stat counters overlap: kernel includes slab, file includes shmem.
+# Preserve raw byte counters, not a purported additive partition of usage.
+CGROUP_MEMORY_STAT_KEYS = (
+    "anon", "file", "kernel", "slab_reclaimable", "slab_unreclaimable",
+    "inactive_file", "shmem",
+)
 
 
 def read_text(path: Path) -> str:
@@ -144,10 +150,24 @@ def process_rows(proc: Path = Path("/proc")) -> list[dict[str, object]]:
     return [row for _total, _pid, row in top]
 
 
+def cgroup_memory_breakdown(path: Path) -> dict[str, object]:
+    values = parse_key_values(read_text(path / "memory.stat"))
+    counters = {
+        key + "_bytes": values[key]
+        for key in CGROUP_MEMORY_STAT_KEYS
+        if key in values and 0 <= values[key] <= 2**64 - 1
+    }
+    status = (
+        "complete" if len(counters) == len(CGROUP_MEMORY_STAT_KEYS)
+        else "partial" if counters else "unavailable"
+    )
+    return {"status": status, **counters}
+
+
 def cgroup_rows(
     root: Path = Path("/sys/fs/cgroup"),
 ) -> tuple[list[dict[str, object]], int, bool]:
-    rows: list[dict[str, object]] = []
+    rows: list[tuple[Path, dict[str, object]]] = []
     scanned = 0
     truncated = False
     pending = [root]
@@ -180,7 +200,7 @@ def cgroup_rows(
             relative = str(path)
         if relative == "/.":
             relative = "/"
-        rows.append({
+        rows.append((path, {
             "path": relative[:1024],
             "memory_bytes": current,
             "swap_bytes": swap,
@@ -188,9 +208,16 @@ def cgroup_rows(
             "populated": bool(cg_events.get("populated", 0)),
             "oom": events.get("oom", 0),
             "oom_kill": events.get("oom_kill", 0),
-        })
-    rows.sort(key=lambda row: int(row["total_bytes"]), reverse=True)
-    return rows[:TOP_CGROUPS], scanned, truncated
+        }))
+    rows.sort(key=lambda item: int(item[1]["total_bytes"]), reverse=True)
+    selected = []
+    # Read memory.stat only for the already selected rows, using their actual
+    # paths (never a possibly truncated display path). This adds at most
+    # TOP_CGROUPS reads, not MAX_CGROUPS reads.
+    for path, row in rows[:TOP_CGROUPS]:
+        row["memory_breakdown"] = cgroup_memory_breakdown(path)
+        selected.append(row)
+    return selected, scanned, truncated
 
 
 def validate_history() -> list[str]:
