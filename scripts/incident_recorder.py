@@ -30,6 +30,9 @@ FIELDS = (
 HEX32 = re.compile(r"[0-9a-f]{32}")
 UNIT = re.compile(r"[A-Za-z0-9_.:@\\\\-]{1,256}")
 RESULT = re.compile(r"[a-z0-9-]{1,48}")
+OOM_PATTERN = r"^(Out of memory|Memory cgroup out of memory): Killed process [0-9]+ "
+OOM_VICTIM = re.compile(r"^(Out of memory|Memory cgroup out of memory): Killed process ([0-9]{1,10}) ")
+OOM_RSS = re.compile(r"^[0-9]{1,16}kB, anon-rss:([0-9]{1,16})kB, file-rss:([0-9]{1,16})kB, shmem-rss:([0-9]{1,16})kB\b")
 
 
 def bounded_read(path: Path, limit: int, *, owner: int | None = None) -> bytes:
@@ -132,6 +135,99 @@ def parse_scan(text, uid, since, until):
     return events, gaps, invalid
 
 
+def oom_journal_args(executable, since, until):
+    return [
+        executable, "--no-pager", "-o", "json",
+        "--output-fields=MESSAGE,_BOOT_ID,_TRANSPORT",
+        "--since=@" + str(since), "--until=@" + str(until),
+        "-n", str(MAX_SCAN + 1), "--reverse", "--grep", OOM_PATTERN,
+        "_TRANSPORT=kernel",
+    ]
+
+
+def oom_event_from_row(row):
+    if not isinstance(row, dict) or row.get("_TRANSPORT") != "kernel":
+        return None
+    message = row.get("MESSAGE")
+    if not isinstance(message, str) or len(message) > 4096:
+        return None
+    match = OOM_VICTIM.match(message)
+    boot = boot_id(row.get("_BOOT_ID"))
+    cursor = row.get("__CURSOR")
+    raw_ts = row.get("__REALTIME_TIMESTAMP")
+    if not (
+        match and boot and isinstance(cursor, str) and 0 < len(cursor) <= 4096
+        and isinstance(raw_ts, str) and raw_ts.isascii() and raw_ts.isdigit()
+        and len(raw_ts) <= 19
+    ):
+        return None
+    pid = int(match[2])
+    if not 0 < pid <= 2147483647:
+        return None
+    # Do not parse numeric-looking substrings from the victim's comm.
+    # An unrecognized kernel suffix yields absent counters, not guessed ones.
+    suffix = message.rpartition(") total-vm:")[2]
+    counters = OOM_RSS.match(suffix)
+    rss = {k: int(v) * 1024 for k, v in zip(
+        ("anon_rss_bytes", "file_rss_bytes", "shmem_rss_bytes"), counters.groups()
+    ) if int(v) <= (2**63 - 1) // 1024} if counters else {}
+    return {
+        "event_id": hashlib.sha256(cursor.encode()).hexdigest(),
+        "boot_id": boot, "realtime_us": int(raw_ts),
+        "scope": "kernel", "event_type": "oom_kill", "result": "oom-kill",
+        "constraint": "memory_cgroup" if match[1].startswith("Memory cgroup") else "non_memcg_or_unknown",
+        "victim_pid": pid, "victim_rss": rss,
+    }
+
+
+def parse_oom_scan(text, since, until):
+    # journalctl --grep/--reverse returns newest first. Retain the newest
+    # matching records, not the oldest records in the bounded result.
+    lines = text.splitlines()
+    gaps = ["scan_limit_reached"] if len(lines) > MAX_SCAN else []
+    events = []
+    invalid = 0
+    for line in lines[:MAX_SCAN]:
+        try:
+            event = oom_event_from_row(json.loads(line))
+        except (ValueError, RecursionError):
+            event = None
+        if event is None or not since * 1_000_000 <= event["realtime_us"] < (until + 1) * 1_000_000:
+            invalid += 1
+        else:
+            events.append(event)
+    if invalid:
+        gaps.append("invalid_metadata")
+    return events, gaps, invalid
+
+
+def scan_kernel_oom(executable, previous, until):
+    since, gaps = scan_window(previous, until)
+    scan = {"since_unix": since, "until_unix": until, "matched": 0,
+            "invalid_metadata": 0, "gaps": gaps, "query_succeeded": False}
+    try:
+        proc = subprocess.run(oom_journal_args(executable, since, until),
+                              capture_output=True, text=True, timeout=6)
+    except (OSError, UnicodeError, subprocess.SubprocessError):
+        gaps.append("query_failed")
+        return [], scan, previous
+    # journalctl --grep returns 1 for an empty successful selection.
+    # An error diagnostic, or any unexpected nonzero output, is not empty success.
+    if proc.returncode != 0 and not (
+        proc.returncode == 1 and not proc.stdout.strip() and not proc.stderr.strip()
+    ):
+        gaps.append("query_failed")
+        return [], scan, previous
+    events, parse_gaps, invalid = parse_oom_scan(proc.stdout, since, until)
+    gaps.extend(parse_gaps)
+    if proc.stderr.strip():
+        gaps.append("journal_diagnostic")
+    scan.update(matched=len(events), invalid_metadata=invalid, query_succeeded=True)
+    # A diagnostic warning may indicate incomplete journal visibility. Retain
+    # observed records, but do not advance the separate OOM checkpoint.
+    return events, scan, previous if proc.stderr.strip() else until
+
+
 def history_samples(path):
     try:
         raw = bounded_read(path, MAX_HISTORY_BYTES, owner=os.geteuid())
@@ -207,6 +303,8 @@ def read_state(path):
         or number(state.get("evicted_events")) is None
         or not isinstance(state.get("last_scan"), dict)
         or number(state["last_scan"].get("until_unix")) is None
+        or (state.get("last_oom_scan") is not None
+            and number(state["last_oom_scan"]) is None)
         or "last_gap" not in state
         or (state["last_gap"] is not None and not isinstance(state["last_gap"], dict))
         or any(not isinstance(e, dict) or not isinstance(e.get("event_id"), str)
@@ -216,7 +314,8 @@ def read_state(path):
     return state
 
 
-def update(state, events, samples, history_gap, since, until, gaps, invalid):
+def update(state, events, samples, history_gap, since, until, gaps, invalid,
+           *, kernel_scan=None, last_oom_scan=None):
     seen = {e["event_id"] for e in state["events"]}
     new = []
     for event in events:
@@ -232,8 +331,11 @@ def update(state, events, samples, history_gap, since, until, gaps, invalid):
         "new_events": len(new), "invalid_metadata": invalid, "gaps": gaps,
         "coverage": "retained_matching_journal_records_only",
     }
+    if kernel_scan is not None:
+        scan["kernel_oom"] = kernel_scan
     return {
         "schema_version": 1, "events": combined[-MAX_EVENTS:],
+        "last_oom_scan": last_oom_scan if kernel_scan is not None else state.get("last_oom_scan"),
         "gap_count": state["gap_count"] + bool(gaps),
         "evicted_events": state["evicted_events"] + evicted,
         "last_scan": scan, "last_gap": scan if gaps else state["last_gap"],
@@ -277,9 +379,14 @@ def run(state_dir, history, executable, uid, *, now=None):
     gaps.extend(scan_gaps)
     if proc.stderr.strip():
         gaps.append("journal_diagnostic")
+    oom_events, kernel_scan, last_oom_scan = scan_kernel_oom(
+        executable, state.get("last_oom_scan"), until)
+    events.extend(oom_events)
+    gaps.extend("kernel_oom:" + gap for gap in kernel_scan["gaps"])
     seen = {e["event_id"] for e in state["events"]}
     samples, history_gap = history_samples(history) if any(e["event_id"] not in seen for e in events) else ([], None)
-    state = update(state, events, samples, history_gap, since, until, gaps, invalid)
+    state = update(state, events, samples, history_gap, since, until, gaps, invalid,
+                   kernel_scan=kernel_scan, last_oom_scan=last_oom_scan)
     write_state(path, state)
     return state["last_scan"]
 
