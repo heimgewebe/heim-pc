@@ -1858,7 +1858,12 @@ PY
 
       devShells.${system} = {
         default = pkgs.mkShell {
-          packages = with pkgs; [ git gh nodejs python3 rustc cargo jq ripgrep ];
+          # Reuse the authoritative input and declare the repository test dependencies.
+          packages = with pkgs; [
+            git gh nodejs
+            (python3.withPackages (ps: with ps; [ jsonschema pyyaml pytest ]))
+            rustc cargo jq ripgrep
+          ];
         };
 
         # On-demand profiling, pinned by the same root lock. Do not enlarge the
