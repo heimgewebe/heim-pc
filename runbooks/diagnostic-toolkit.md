@@ -77,6 +77,18 @@ In the Grabowski profile only, the root-owned directory is group-readable
 group. No new group membership, write access, or process authority is granted.
 The files are `/var/lib/heim-pc/memory-pressure/latest.json` and
 `history.jsonl`. No command lines, environment, raw logs or dumps are copied.
+The existing top 30 Cgroup rows also preserve a bounded memory.stat
+breakdown: anonymous memory, file cache, kernel memory, reclaimable and
+unreclaimable slab, inactive file pages and shared memory. These kernel
+counters overlap and must not be summed; kernel includes slab and file
+includes shmem. The breakdown is sampled after ranking and is not an
+atomic accounting identity with memory.current. Missing fields are omitted
+and each breakdown is marked complete, partial or unavailable. Older
+samples without this optional field remain valid. A high Cgroup total
+alone is not evidence of an application leak. The existing byte cap may
+retain fewer than 240 samples when the additional counters make individual
+samples larger; the sample interval and both limits stay unchanged.
+
 Treat missing data or incomplete observations as unknown, not healthy.
 After a coordinated rollout, verify the timer is active, the last two samples
 advance, and the actual operator can read but cannot write them.
