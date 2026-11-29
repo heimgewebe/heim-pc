@@ -2866,6 +2866,103 @@ def _native_verify_closure(plan: dict[str, Any], home: Path) -> dict[str, Any]:
             "gc_root": str(link), "path_info_sha256": _sha256_json({"closure": closure, "narHash": nar_hash, "closureSize": closure_size})}
 
 
+def _native_store_file(path: Path, store_root: Path) -> bytes:
+    """Read bounded immutable store content, allowing the normal /etc links."""
+    try:
+        resolved = path.resolve(strict=True)
+        if not resolved.is_relative_to(store_root) or resolved == store_root:
+            raise ManagedBuildError("native Nix metadata path escapes the store")
+        fd = os.open(resolved, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_size > 64 * 1024:
+                raise ManagedBuildError("native Nix metadata file is not bounded regular content")
+            with os.fdopen(os.dup(fd), "rb") as handle:
+                raw = handle.read(64 * 1024 + 1)
+            if len(raw) != info.st_size or _reconciliation_file_identity(os.fstat(fd)) != _reconciliation_file_identity(info):
+                raise ManagedBuildError("native Nix metadata file changed during read")
+            return raw
+        finally:
+            os.close(fd)
+    except (OSError, RuntimeError) as exc:
+        raise ManagedBuildError("native Nix metadata file cannot be read safely") from exc
+
+
+def _native_closure_metadata(
+    plan: dict[str, Any], closure: str, *, store_root: Path = Path("/nix/store"),
+) -> dict[str, Any] | None:
+    """Bind the actual closure projection; missing legacy metadata is not evidence."""
+    etc = Path(closure) / "etc/heim-pc"
+    path = etc / "nixos-day2-build-metadata.json"
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        # Older published source revisions legitimately lack the export.
+        return None
+    except OSError as exc:
+        raise ManagedBuildError("native Nix metadata presence cannot be established") from exc
+    raw = _native_store_file(path, store_root)
+
+    def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        value: dict[str, Any] = {}
+        for key, item in pairs:
+            if key in value:
+                raise ValueError("duplicate JSON key")
+            value[key] = item
+        return value
+
+    try:
+        metadata = json.loads(raw, object_pairs_hook=unique_object)
+        # Reject non-finite numeric values anywhere, including capabilities.
+        json.dumps(metadata, allow_nan=False)
+        if (not isinstance(metadata, dict)
+                or set(metadata) != {"schema_version", "kind", "source_revision", "lock_sha256",
+                                     "control_release_inputs", "control_release_set",
+                                     "declared_capabilities", "activation_authorized"}
+                or type(metadata["schema_version"]) is not int or metadata["schema_version"] != 1
+                or metadata["kind"] != "heim_pc.nixos_build_metadata"
+                or metadata["source_revision"] != plan["source_revision"]
+                or metadata["lock_sha256"] != plan["lock_sha256"]
+                or metadata["activation_authorized"] is not False):
+            raise ValueError("metadata identity mismatch")
+        inputs = metadata["control_release_inputs"]
+        release = metadata["control_release_set"]
+        capabilities = metadata["declared_capabilities"]
+        if (not isinstance(inputs, dict)
+                or set(inputs) != {"source_revision", "lock_sha256", "trust_contract_sha256",
+                                   "nix_package", "nix_version", "nixos_version", "system",
+                                   "experimental_features"}
+                or inputs["source_revision"] != plan["source_revision"]
+                or inputs["lock_sha256"] != plan["lock_sha256"]
+                or any(not isinstance(inputs[key], str) or not inputs[key].strip()
+                       for key in ("nix_package", "nix_version", "nixos_version", "system"))
+                or not isinstance(release, dict) or set(release) != {"id", "digest"}
+                or not isinstance(release["id"], str) or not release["id"].strip()
+                or release["digest"] != _sha256_json(inputs)
+                or not isinstance(capabilities, dict) or not capabilities):
+            raise ValueError("metadata release or capability binding mismatch")
+        trust = _native_store_file(etc / "nix-trust-contract.json", store_root)
+        if inputs["trust_contract_sha256"] != hashlib.sha256(trust).hexdigest():
+            raise ValueError("embedded trust contract mismatch")
+    except (ValueError, KeyError, TypeError, UnicodeDecodeError) as exc:
+        raise ManagedBuildError("native Nix closure metadata binding invalid") from exc
+    return {"sha256": hashlib.sha256(raw).hexdigest(), "value": metadata}
+
+
+def _native_build_inputs(plan: dict[str, Any], closure: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "argv": _native_build_argv(plan),
+        "budgets": {
+            "mode": "shared-store-observed-growth",
+            **{key: plan[key] for key in (
+                "minimum_free_bytes", "observed_growth_stop_bytes",
+                "observed_growth_headroom_ceiling_bytes", "runtime_limit_seconds",
+            )},
+        },
+        "day2_metadata": _native_closure_metadata(plan, closure["system_closure"]),
+    }
+
+
 def _native_boot_id() -> str:
     value = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
     if not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", value):
@@ -2943,14 +3040,18 @@ def execute_native_nix(policy: dict[str, Any], plan: dict[str, Any], *, home: Pa
             prior = _read_reconciliation_file(receipt_path)["payload"]
             bound_keys = ("identity_sha256", "source_revision", "source_ref", "source_authority",
                           "lock_sha256", "nix_executable", "policy_sha256", "target")
+            version = prior.get("schema_version")
             if (any(prior.get(key) != plan[key] for key in bound_keys)
-                    or prior.get("schema_version") != 1
+                    or type(version) is not int or version not in (1, 2)
                     or prior.get("kind") != "heim_pc.native_nix_build_receipt"
                     or prior.get("status") != "success"
                     or prior.get("activation_authorized") is not False
                     or prior.get("argv_sha256") != _sha256_json(_native_build_argv(plan))
                     or prior.get("closure") != _native_verify_closure(plan, home)):
                 raise ManagedBuildError("native Nix prior receipt or closure drifted")
+            if ((version == 1 and "native_build_inputs" in prior)
+                    or (version == 2 and prior.get("native_build_inputs") != _native_build_inputs(plan, prior["closure"]))):
+                raise ManagedBuildError("native Nix prior build inputs drifted")
             return {**prior, "idempotent_readback": True}
         # Admission headroom applies only to actual new allocation.
         if fresh["blocked"]:
@@ -2987,7 +3088,7 @@ def execute_native_nix(policy: dict[str, Any], plan: dict[str, Any], *, home: Pa
                 closure = _native_verify_closure(plan, home)
                 if reported != closure["system_closure"]:
                     raise ManagedBuildError("native Nix stdout and GC-root closure disagree")
-            result = {"schema_version": 1, "kind": "heim_pc.native_nix_build_receipt",
+            result = {"schema_version": 2, "kind": "heim_pc.native_nix_build_receipt",
                       "status": "success", "identity_sha256": plan["identity_sha256"],
                       "source_revision": plan["source_revision"], "source_ref": plan["source_ref"],
                       "source_authority": plan["source_authority"], "lock_sha256": plan["lock_sha256"],
@@ -2995,7 +3096,10 @@ def execute_native_nix(policy: dict[str, Any], plan: dict[str, Any], *, home: Pa
                       "target": plan["target"], "argv_sha256": _sha256_json(argv),
                       "incarnation_id": incarnation, "started_at": started, "finished_at": _utc_now(),
                       "closure": closure, "available_bytes_before": initial, "available_bytes_after": _native_free_bytes(),
-                      "activation_authorized": False, "does_not_establish": plan["does_not_establish"]}
+                      "native_build_inputs": _native_build_inputs(plan, closure),
+                      "activation_authorized": False,
+                      "does_not_establish": [*plan["does_not_establish"], "server_task_lease_binding",
+                                             "canonical_day2_build_receipt"]}
             _atomic_create_json(receipt_path, result)
             _fsync_directory_ancestors(receipt_path.parent)
             fence.unlink()
