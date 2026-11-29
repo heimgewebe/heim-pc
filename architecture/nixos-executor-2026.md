@@ -292,6 +292,8 @@ Der Nix-Pfad bindet Repository/Revision/Lock-/Produktionsvertrag an die Managed-
 
 Andere autonome `nix build`, `nixos-rebuild build`, `build-vm`, `test`, `boot` oder `switch`-Aufrufe bleiben fail-closed, solange sie nicht durch eine gleichwertig eng typisierte Managed-Build-Profilklasse gedeckt sind.
 
+Für den bereits installierten NixOS-Host existiert daneben das feste native Managed-Build-Profil `native-nix` (siehe [Managed Builds](managed-builds.md)). Es nutzt den Systemdaemon und einen externen GC-Root, bindet den exakten beobachteten Source-Ref, Lock und realisierten Closure-Readback; der gemeinsame Store wird über freien Platz und beobachteten Nettoverbrauch überwacht, nicht als isolierter Docker-Store behauptet. Fehlerhafte oder nicht abschließend beobachtbare Daemon-Ausführung lässt einen persistenten Fence zurück. Der native Build erzeugt ausschließlich Build-Evidenz, niemals einen Offline-Installations-Artifact oder Day2-Aktivierungsautorität.
+
 Der Build-Receipt bindet zusätzlich die **exakte gebaute System-Closure** (`/nix/store/...-nixos-system-*` oder gleichwertige unveränderliche Identität) und den Control-Release-Set-Digest. Jede privilegierte Aktivierungsstufe nimmt ausschließlich diese vorab geprüfte Closure entgegen. Sie darf weder den Git-Checkout neu auswerten noch einen Branch, Lock oder Input erneut auflösen. Eine Source-/Lock-/Release-Set-Abweichung nach dem Build blockiert die Aktivierung statt still eine andere Closure zu erzeugen.
 
 ### Wirkungsklassen-Classifier
