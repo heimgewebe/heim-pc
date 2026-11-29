@@ -12,7 +12,15 @@ let
   };
 in
 {
-  environment.systemPackages = [ pkgs.btop ];
+  environment.systemPackages = [ pkgs.btop ] ++ lib.optionals persistentBtrfs (with pkgs; [
+    # Baseline diagnostics: executable tools only, no additional daemon,
+    # listener, capabilities or privilege changes.
+    smartmontools nvme-cli lm_sensors pciutils usbutils dmidecode
+    sysstat lsof psmisc smem
+    mtr iperf3 tcpdump bind.dnsutils openssl
+    hyperfine nix-diff nvd nix-output-monitor
+    sqlite
+  ]);
 
   # Scrub checks the complete Btrfs volume, independently of its subvolumes.
   # The ext4 prototype/VM must not schedule a nonexistent Btrfs mount.
