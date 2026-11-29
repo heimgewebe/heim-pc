@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import hashlib
 import json
 import os
 import signal
@@ -4479,6 +4480,314 @@ class NixCompletionCrashTests(unittest.TestCase):
                 finally:
                     for fd in opened:
                         real_close(fd)
+
+
+
+class NativeNixBuildTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.home = Path(self.temp.name)
+        self.repo = self.home / "repo"
+        self.repo.mkdir()
+        self.policy = managed_build.load_policy(managed_build.DEFAULT_POLICY_PATH)
+        self.rev = "a" * 40
+        self.ref = "refs/heads/bureau/example/123"
+        self.source = {
+            "repository_root": str(self.repo), "source_revision": self.rev,
+            "source_ref": self.ref, "source_authority": "proof-only",
+            "lock_sha256": "b" * 64, "git_executable": "/nix/store/git/bin/git",
+        }
+        self.nix = "/nix/store/nix/bin/nix"
+        self.free = 1024**4
+        for name, value in (("_native_source", self.source),
+                            ("_native_system_executable", self.nix),
+                            ("_native_free_bytes", self.free)):
+            m = patch.object(managed_build, name, return_value=value)
+            setattr(self, name, m.start())
+            self.addCleanup(m.stop)
+
+    def plan(self):
+        return managed_build.native_nix_plan(
+            self.policy, repo=self.repo, revision=self.rev, ref=self.ref, home=self.home)
+
+    def test_native_plan_fixed_target_and_no_effect(self):
+        plan = self.plan()
+        self.assertFalse(plan["blocked"])
+        self.assertFalse(Path(plan["state_root"]).exists())
+        argv = managed_build._native_build_argv(plan)
+        self.assertEqual(argv[:4], [self.nix, "--store", "daemon", "build"])
+        self.assertIn("--no-update-lock-file", argv)
+        self.assertIn("--no-write-lock-file", argv)
+        self.assertIn("allow-import-from-derivation", argv)
+        self.assertIn("rev=" + self.rev, argv[-1])
+        self.assertTrue(argv[-1].endswith("#" + managed_build.NATIVE_NIX_TARGET))
+        self.assertIn("activation_authority", plan["does_not_establish"])
+        self.assertIn("per_build_store_quota", plan["does_not_establish"])
+
+    def test_native_plan_refuses_low_free_space_or_missing_policy(self):
+        self._native_free_bytes.return_value = 1
+        self.assertTrue(self.plan()["blocked"])
+        del self.policy["native_nix_minimum_free_bytes"]
+        with self.assertRaises(managed_build.ManagedBuildError):
+            self.plan()
+
+    def test_native_source_rejects_bad_revision_and_ref(self):
+        # The real verifier is available after temporarily unpatching by
+        # invoking a separately retained original function below.
+        for rev, ref in [("HEAD", self.ref), (self.rev, "refs/heads/main?dir=evil")]:
+            with self.assertRaises(managed_build.ManagedBuildError):
+                _native_source_original(self.repo, rev, ref, self.home)
+
+    def test_native_source_exact_remote_and_lock(self):
+        def observe(remote_revision, projected_lock):
+            replies = [str(self.repo).encode(), self.rev.encode(), b"",
+                       managed_build.NATIVE_NIX_REPOSITORY.encode(),
+                       (remote_revision + "\t" + self.ref + "\n").encode(),
+                       b"lock", projected_lock]
+            with patch.object(managed_build, "_native_read", side_effect=replies):
+                return _native_source_original(self.repo, self.rev, self.ref, self.home)
+        self.assertEqual(observe(self.rev, b"lock")["source_revision"], self.rev)
+        with self.assertRaises(managed_build.ManagedBuildError):
+            observe("c" * 40, b"lock")
+        with self.assertRaises(managed_build.ManagedBuildError):
+            observe(self.rev, b"other lock")
+
+    def test_native_failed_client_retains_fence_and_blocks_retry(self):
+        plan = self.plan()
+        process = Mock(returncode=1)
+        process.poll.return_value = 1
+        with patch.object(managed_build.subprocess, "Popen", return_value=process) as popen, \
+             patch.object(managed_build, "_terminate_process_group"):
+            with self.assertRaises(managed_build.ManagedBuildError):
+                managed_build.execute_native_nix(self.policy, plan, home=self.home)
+            self.assertTrue(Path(plan["active_fence"]).exists())
+            self.assertFalse(Path(plan["receipt"]).exists())
+            with self.assertRaisesRegex(managed_build.ManagedBuildError, "reconciliation"):
+                managed_build.execute_native_nix(self.policy, plan, home=self.home)
+            self.assertEqual(popen.call_count, 1)
+
+    def test_native_budget_stops_client_and_retains_fence(self):
+        plan = self.plan()
+        process = Mock(returncode=None)
+        process.poll.return_value = None
+        self._native_free_bytes.side_effect = [self.free, 1]
+        with patch.object(managed_build.subprocess, "Popen", return_value=process), \
+             patch.object(managed_build, "_terminate_process_group") as terminate:
+            with self.assertRaisesRegex(managed_build.ManagedBuildError, "space guard"):
+                managed_build.execute_native_nix(self.policy, plan, home=self.home)
+            terminate.assert_called_once_with(process)
+            self.assertTrue(Path(plan["active_fence"]).exists())
+
+    def _metadata_fixture(self):
+        store = self.home / "store"
+        closure = store / "system"
+        etc = closure / "etc/heim-pc"
+        etc.mkdir(parents=True)
+        trust = b'{"fixture":true}'
+        (etc / "nix-trust-contract.json").write_bytes(trust)
+        inputs = {
+            "source_revision": self.rev, "lock_sha256": self.source["lock_sha256"],
+            "trust_contract_sha256": hashlib.sha256(trust).hexdigest(),
+            "nix_package": "/nix/store/nix", "nix_version": "2.34.9",
+            "nixos_version": "26.05", "system": "x86_64-linux",
+            "experimental_features": ["nix-command", "flakes"],
+        }
+        metadata = {
+            "schema_version": 1, "kind": "heim_pc.nixos_build_metadata",
+            "source_revision": self.rev, "lock_sha256": self.source["lock_sha256"],
+            "control_release_inputs": inputs,
+            "control_release_set": {"id": "nixos-executor-2026",
+                                    "digest": managed_build._sha256_json(inputs)},
+            "declared_capabilities": {"heimPc.day2Activation.enable": True},
+            "activation_authorized": False,
+        }
+        path = etc / "nixos-day2-build-metadata.json"
+        path.write_bytes(managed_build._canonical_json(metadata))
+        return store, closure, path, metadata
+
+    def test_native_metadata_binds_source_lock_trust_and_release(self):
+        store, closure, path, metadata = self._metadata_fixture()
+        def read():
+            return managed_build._native_closure_metadata(
+                self.plan(), str(closure), store_root=store)
+        self.assertEqual(read(), {
+            "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+            "value": metadata,
+        })
+        for key, changed in (
+            ("source_revision", "c" * 40), ("lock_sha256", "d" * 64),
+            ("control_release_set", {"id": "nixos-executor-2026", "digest": "e" * 64}),
+            ("activation_authorized", True), ("declared_capabilities", {}),
+        ):
+            with self.subTest(key=key):
+                path.write_bytes(managed_build._canonical_json({**metadata, key: changed}))
+                with self.assertRaises(managed_build.ManagedBuildError):
+                    read()
+        path.write_bytes(managed_build._canonical_json(metadata))
+        (path.parent / "nix-trust-contract.json").write_bytes(b"changed")
+        with self.assertRaises(managed_build.ManagedBuildError):
+            read()
+
+    def test_native_metadata_missing_is_distinct_from_unsafe_or_malformed(self):
+        store, closure, path, metadata = self._metadata_fixture()
+        def read():
+            return managed_build._native_closure_metadata(
+                self.plan(), str(closure), store_root=store)
+        path.unlink()
+        self.assertIsNone(read())
+        external = self.home / "external"
+        external.write_bytes(managed_build._canonical_json(metadata))
+        path.symlink_to(external)
+        with self.assertRaises(managed_build.ManagedBuildError):
+            read()
+        path.unlink()
+        path.symlink_to(store / "missing")
+        with self.assertRaises(managed_build.ManagedBuildError):
+            read()
+        path.unlink()
+        path.write_bytes(b'{"schema_version":1,"schema_version":1}')
+        with self.assertRaises(managed_build.ManagedBuildError):
+            read()
+
+    def test_native_success_create_only_receipt_and_readback(self):
+        plan = self.plan()
+        closure = {"system_closure": "/nix/store/" + "a"*32 + "-nixos-system-heim-pc-test",
+                   "nar_hash": "sha256-" + "A"*43 + "=", "closure_size_bytes": 100,
+                   "gc_root": plan["out_link"], "path_info_sha256": "b"*64}
+        process = Mock(returncode=0)
+        process.poll.return_value = 0
+        def start(*args, **kwargs):
+            kwargs["stdout"].write((closure["system_closure"] + "\n").encode())
+            return process
+        with patch.object(managed_build.subprocess, "Popen", side_effect=start) as popen, \
+             patch.object(managed_build, "_terminate_process_group"), \
+             patch.object(managed_build, "_native_verify_closure", return_value=closure), \
+             patch.object(managed_build, "_native_closure_metadata", return_value={"sha256": "c"*64, "value": {"fixture": True}}) as metadata_read:
+            result = managed_build.execute_native_nix(self.policy, plan, home=self.home)
+            self.assertEqual(result["status"], "success")
+            self.assertEqual(result["schema_version"], 2)
+            inputs = result["native_build_inputs"]
+            self.assertEqual(inputs["argv"], managed_build._native_build_argv(plan))
+            self.assertEqual(inputs["budgets"], {
+                "mode": "shared-store-observed-growth",
+                **{k: plan[k] for k in ("minimum_free_bytes", "observed_growth_stop_bytes",
+                                       "observed_growth_headroom_ceiling_bytes", "runtime_limit_seconds")},
+            })
+            self.assertEqual(inputs["day2_metadata"], metadata_read.return_value)
+            self.assertIn("server_task_lease_binding", result["does_not_establish"])
+            self.assertFalse(result["activation_authorized"])
+            self.assertFalse(Path(plan["active_fence"]).exists())
+            raw = Path(plan["receipt"]).read_bytes()
+            # Below admission headroom, readback must still work without launching.
+            self._native_free_bytes.return_value = 180 * 1024**3
+            replay = managed_build.execute_native_nix(self.policy, plan, home=self.home)
+            self.assertTrue(replay["idempotent_readback"])
+            self.assertEqual(raw, Path(plan["receipt"]).read_bytes())
+            self.assertEqual(popen.call_count, 1)
+            metadata_read.return_value = None
+            with self.assertRaisesRegex(managed_build.ManagedBuildError, "inputs.*drifted"):
+                managed_build.execute_native_nix(self.policy, plan, home=self.home)
+            self.assertEqual(raw, Path(plan["receipt"]).read_bytes())
+
+            # Historical receipts are immutable, not silently upgraded from
+            # today's plan or metadata. This writes only a disposable fixture.
+            legacy = dict(result)
+            legacy.pop("native_build_inputs")
+            legacy["schema_version"] = 1
+            legacy["does_not_establish"] = plan["does_not_establish"]
+            legacy_raw = managed_build._canonical_json(legacy)
+            Path(plan["receipt"]).write_bytes(legacy_raw)
+            read_count = metadata_read.call_count
+            replay = managed_build.execute_native_nix(self.policy, plan, home=self.home)
+            self.assertTrue(replay["idempotent_readback"])
+            self.assertEqual(replay["schema_version"], 1)
+            self.assertNotIn("native_build_inputs", replay)
+            self.assertEqual(metadata_read.call_count, read_count)
+            self.assertEqual(legacy_raw, Path(plan["receipt"]).read_bytes())
+            self.assertEqual(popen.call_count, 1)
+
+    def test_native_timeout_retains_uncertain_daemon_fence(self):
+        plan = self.plan()
+        process = Mock(returncode=None)
+        process.poll.return_value = None
+        with patch.object(managed_build.subprocess, "Popen", return_value=process), \
+             patch.object(managed_build.time, "monotonic", side_effect=[0, 100000]), \
+             patch.object(managed_build, "_terminate_process_group") as terminate:
+            with self.assertRaisesRegex(managed_build.ManagedBuildError, "runtime limit"):
+                managed_build.execute_native_nix(self.policy, plan, home=self.home)
+            terminate.assert_called_once_with(process)
+            self.assertTrue(Path(plan["active_fence"]).exists())
+
+    def test_native_unreceipted_gc_link_blocks_without_deletion(self):
+        plan = self.plan()
+        link = Path(plan["out_link"])
+        link.parent.mkdir(parents=True)
+        link.symlink_to("/nix/store/" + "a"*32 + "-nixos-system-heim-pc-test")
+        with patch.object(managed_build.subprocess, "Popen") as popen:
+            with self.assertRaisesRegex(managed_build.ManagedBuildError, "unreceipted"):
+                managed_build.execute_native_nix(self.policy, plan, home=self.home)
+            self.assertTrue(link.is_symlink())
+            popen.assert_not_called()
+
+    def test_native_cli_rejects_arbitrary_target_and_nix_args(self):
+        parser = managed_build._parser()
+        args = ["native-nix", "--repo", str(self.repo), "--revision", self.rev, "--ref", self.ref]
+        for extra in (["--target", "evil"], ["--", "--impure"], ["--store", "local"]):
+            with self.subTest(extra=extra), patch("sys.stderr", new_callable=io.StringIO):
+                with self.assertRaises(SystemExit):
+                    parser.parse_args(args + extra)
+
+    def test_native_prior_boot_fence_archived_without_deleting_root(self):
+        plan = self.plan()
+        fence = Path(plan["active_fence"])
+        fence.parent.mkdir(parents=True)
+        old_boot = "00000000-0000-0000-0000-000000000001"
+        new_boot = "00000000-0000-0000-0000-000000000002"
+        payload = {"schema_version": 1, "kind": "heim_pc.native_nix_active_fence",
+                   "identity_sha256": plan["identity_sha256"], "incarnation_id": "c"*64,
+                   "source_revision": self.rev, "created_at": "fixture", "boot_id": old_boot}
+        managed_build._atomic_create_json(fence, payload)
+        raw = fence.read_bytes()
+        with self.assertRaisesRegex(managed_build.ManagedBuildError, "reconciliation"):
+            managed_build._native_reconcile_prior_boot(fence, old_boot)
+        archive = fence.with_name("retired-" + "c"*64 + ".json")
+        # Simulate crash after archive link creation.
+        os.link(fence, archive)
+        managed_build._native_reconcile_prior_boot(fence, new_boot)
+        self.assertFalse(fence.exists())
+        self.assertEqual(archive.read_bytes(), raw)
+
+    def test_native_prior_boot_recovery_refuses_unreceipted_root(self):
+        plan = self.plan()
+        fence = Path(plan["active_fence"])
+        fence.parent.mkdir(parents=True)
+        managed_build._atomic_create_json(fence, {
+            "schema_version": 1, "kind": "heim_pc.native_nix_active_fence",
+            "identity_sha256": plan["identity_sha256"], "incarnation_id": "c"*64,
+            "source_revision": self.rev, "created_at": "fixture",
+            "boot_id": "00000000-0000-0000-0000-000000000001"})
+        link = Path(plan["out_link"])
+        link.parent.mkdir()
+        link.symlink_to("/nix/store/" + "a"*32 + "-nixos-system-heim-pc-test")
+        with patch.object(managed_build, "_native_boot_id", return_value="00000000-0000-0000-0000-000000000002"), \
+             patch.object(managed_build.subprocess, "Popen") as popen:
+            with self.assertRaisesRegex(managed_build.ManagedBuildError, "unreceipted"):
+                managed_build.execute_native_nix(self.policy, plan, home=self.home)
+            popen.assert_not_called()
+        self.assertFalse(fence.exists())
+        self.assertTrue(link.is_symlink())
+
+    def test_native_source_plan_drift_blocks_before_worker(self):
+        plan = self.plan()
+        self._native_source.return_value = {**self.source, "lock_sha256": "c" * 64}
+        with patch.object(managed_build.subprocess, "Popen") as popen:
+            with self.assertRaisesRegex(managed_build.ManagedBuildError, "identity drifted"):
+                managed_build.execute_native_nix(self.policy, plan, home=self.home)
+            popen.assert_not_called()
+
+
+_native_source_original = managed_build._native_source
 
 
 if __name__ == "__main__":

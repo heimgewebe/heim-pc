@@ -31,6 +31,7 @@ in
     ./nix-trust.nix
     ./nix-lifecycle.nix
     ./observability.nix
+    ./heim-pc-incident-recorder.nix
     ./day2-activation.nix
     ./grabowski-production.nix
     ./grabowski-broker-package.nix

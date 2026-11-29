@@ -2688,10 +2688,443 @@ def execute_plan(
                     os.close(lock_fd)
 
 
+
+# Native Day2 realization is deliberately distinct from Docker installation.
+NATIVE_NIX_PROFILE = "nixos-day2-native"
+NATIVE_NIX_REPOSITORY = "https://github.com/heimgewebe/heim-pc.git"
+NATIVE_NIX_TARGET = "nixosConfigurations.heim-pc-seagate-grabowski-headless-candidate.config.system.build.toplevel"
+NATIVE_NIX_REVISION_RE = re.compile(r"[0-9a-f]{40}\Z")
+NATIVE_NIX_REF_RE = re.compile(r"refs/heads/(?:main|bureau/[A-Za-z0-9_-]+/[A-Za-z0-9_-]+)\Z")
+NATIVE_NIX_CLOSURE_RE = re.compile(r"/nix/store/[0-9a-z]{32}-nixos-system-heim-pc-[A-Za-z0-9._+-]+\Z")
+
+
+def _native_system_executable(name: str) -> str:
+    """Resolve only a root-owned, non-writable executable from the active system."""
+    if name not in {"nix", "git"}:
+        raise ManagedBuildError("unsupported native system executable")
+    try:
+        path = (Path("/run/current-system/sw/bin") / name).resolve(strict=True)
+        info = path.stat()
+    except OSError as exc:
+        raise ManagedBuildError("native NixOS tool unavailable") from exc
+    if (
+        not re.fullmatch(r"/nix/store/[0-9a-z]{32}-[^/]+/bin/" + name, str(path))
+        or info.st_uid != 0 or info.st_mode & 0o022
+        or not stat.S_ISREG(info.st_mode) or not os.access(path, os.X_OK)
+    ):
+        raise ManagedBuildError("native tool is not an immutable system executable")
+    return str(path)
+
+
+def _native_environment(home: Path) -> dict[str, str]:
+    # The system daemon configuration remains authoritative. Never inherit
+    # caller-selected Nix stores, substituters, builders or Git transport hooks.
+    return {
+        "HOME": str(home), "PATH": "/run/current-system/sw/bin",
+        "LANG": "C", "LC_ALL": "C",
+        "NIX_USER_CONF_FILES": "/dev/null",
+        "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0",
+    }
+
+
+def _native_read(argv: Sequence[str], *, cwd: Path, env: dict[str, str]) -> bytes:
+    try:
+        result = subprocess.run(list(argv), cwd=cwd, env=env, check=False,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ManagedBuildError("native build observation failed") from exc
+    if result.returncode or len(result.stdout) > 1024 * 1024:
+        raise ManagedBuildError("native build observation failed or exceeded its output bound")
+    return result.stdout
+
+
+def _native_source(repo: Path, revision: str, ref: str, home: Path) -> dict[str, Any]:
+    if not NATIVE_NIX_REVISION_RE.fullmatch(revision):
+        raise ManagedBuildError("native Nix requires an exact 40-hex source revision")
+    if not NATIVE_NIX_REF_RE.fullmatch(ref):
+        raise ManagedBuildError("native Nix requires main or an exact published Bureau work branch")
+    root = repo.resolve(strict=True)
+    env = _native_environment(home)
+    git = _native_system_executable("git")
+    def read(*args: str) -> bytes:
+        return _native_read([git, "-C", str(root), *args], cwd=root, env=env)
+    if read("rev-parse", "--show-toplevel").decode().strip() != str(root):
+        raise ManagedBuildError("native build repository must be the exact checkout root")
+    if read("rev-parse", "HEAD").decode().strip() != revision or read("status", "--porcelain", "--untracked-files=all"):
+        raise ManagedBuildError("native build requires the exact clean checkout")
+    origin = read("config", "--local", "--get", "remote.origin.url").decode().strip()
+    if origin not in {NATIVE_NIX_REPOSITORY, "git@github.com:heimgewebe/heim-pc.git",
+                       "ssh://git@github.com/heimgewebe/heim-pc.git"}:
+        raise ManagedBuildError("native build repository origin is not Heim-PC")
+    # Use a fixed remote and a cwd outside the source checkout; do not let
+    # repository-local url.insteadOf or caller-selected Git configuration route this probe.
+    remote = _native_read([git, "ls-remote", "--exit-code", "--refs",
+                           NATIVE_NIX_REPOSITORY, ref], cwd=Path("/"), env=env)
+    if remote.decode().strip() != revision + "\t" + ref:
+        raise ManagedBuildError("native build source ref is not the observed exact remote commit")
+    root_lock = read("show", revision + ":flake.lock")
+    system_lock = read("show", revision + ":nixos/system/flake.lock")
+    if not root_lock or root_lock != system_lock:
+        raise ManagedBuildError("native build lock projection differs from root lock")
+    return {"repository_root": str(root), "source_revision": revision, "source_ref": ref,
+            "source_authority": "observed-main" if ref == "refs/heads/main" else "proof-only",
+            "lock_sha256": hashlib.sha256(root_lock).hexdigest(),
+            "git_executable": git}
+
+
+def _native_free_bytes() -> int:
+    try:
+        store = os.statvfs("/nix/store")
+    except OSError as exc:
+        raise ManagedBuildError("native Nix store space observation failed") from exc
+    return store.f_bavail * store.f_frsize
+
+
+def native_nix_plan(policy: dict[str, Any], *, repo: Path, revision: str,
+                    ref: str, home: Path) -> dict[str, Any]:
+    reserve = policy.get("native_nix_minimum_free_bytes")
+    if type(reserve) is not int or reserve < 1024**3:
+        raise ManagedBuildError("native Nix minimum free-space policy is missing or invalid")
+    budget = _require_nonnegative_budget(policy["nix_store_budget_bytes"], "nix_store_budget_bytes")
+    runtime = _require_nonnegative_budget(policy["nix_runtime_budget_seconds"], "nix_runtime_budget_seconds")
+    if not 0 < budget["warning"] < budget["hard"] or runtime["hard"] <= 0:
+        raise ManagedBuildError("native Nix budget is invalid")
+    source = _native_source(repo, revision, ref, home)
+    nix = _native_system_executable("nix")
+    identity = {"profile": NATIVE_NIX_PROFILE, **source,
+                "nix_executable": nix, "policy_sha256": _sha256_json(policy),
+                "target": NATIVE_NIX_TARGET}
+    key = _sha256_json(identity)
+    state = _expand_home(policy["state_root"], home) / "native-nix"
+    root = Path(source["repository_root"])
+    if state == root or root in state.parents:
+        raise ManagedBuildError("native Nix state must remain outside source repository")
+    free = _native_free_bytes()
+    # The daemon uses the shared system store. This is a conservative observed
+    # filesystem growth/space guard, NOT a per-build allocation quota.
+    return {"schema_version": 1, "kind": "heim_pc.native_nix_build_plan",
+            **identity, "identity_sha256": key, "state_root": str(state),
+            "out_link": str(state / "roots" / key),
+            "receipt": str(state / "receipts" / (key + ".json")),
+            "active_fence": str(state / "active.json"),
+            "minimum_free_bytes": reserve,
+            "observed_growth_stop_bytes": budget["warning"],
+            "observed_growth_headroom_ceiling_bytes": budget["hard"],
+            "runtime_limit_seconds": runtime["hard"],
+            "available_bytes": free, "blocked": free < reserve + budget["hard"],
+            "does_not_establish": ["execution_authority", "activation_authority",
+                                   "per_build_store_quota", "daemon_cancellation_quiescence"]}
+
+
+def _native_build_argv(plan: dict[str, Any]) -> list[str]:
+    # Fetch the exact revision from the fixed public origin. Local worktree
+    # config, mutable branch resolution and local file overrides are not inputs.
+    from urllib.parse import quote
+    source = ("git+" + NATIVE_NIX_REPOSITORY + "?ref=" +
+              quote(plan["source_ref"], safe="") + "&rev=" + plan["source_revision"] +
+              "&dir=nixos/system#" + NATIVE_NIX_TARGET)
+    return [plan["nix_executable"], "--store", "daemon", "build",
+            "--no-update-lock-file", "--no-write-lock-file",
+            "--option", "accept-flake-config", "false",
+            "--option", "allow-import-from-derivation", "false",
+            "--option", "builders", "", "--option", "max-jobs", "2",
+            "--out-link", plan["out_link"], "--print-out-paths", source]
+
+
+def _native_space_check(plan: dict[str, Any], initial: int) -> None:
+    free = _native_free_bytes()
+    if free < plan["minimum_free_bytes"] or initial - free >= plan["observed_growth_stop_bytes"]:
+        raise ManagedBuildError("native Nix shared-store space guard stopped the client")
+
+
+def _native_verify_closure(plan: dict[str, Any], home: Path) -> dict[str, Any]:
+    link = Path(plan["out_link"])
+    if not link.is_symlink():
+        raise ManagedBuildError("native Nix result GC link missing")
+    closure = str(link.resolve(strict=True))
+    if not NATIVE_NIX_CLOSURE_RE.fullmatch(closure):
+        raise ManagedBuildError("native Nix returned a non-system closure")
+    revision_file = Path(closure) / "etc/heim-pc/source-revision"
+    if revision_file.read_text(encoding="utf-8").strip() != plan["source_revision"]:
+        raise ManagedBuildError("native Nix closure embedded revision mismatch")
+    raw = _native_read([plan["nix_executable"], "--store", "daemon", "path-info",
+                        "--json", "--closure-size", closure],
+                       cwd=Path("/"), env=_native_environment(home))
+    try:
+        obj = json.loads(raw)
+        item = obj[closure]
+        nar_hash = item["narHash"]
+        closure_size = item["closureSize"]
+        if not isinstance(nar_hash, str) or not re.fullmatch(r"sha256-[A-Za-z0-9+/]{43}=", nar_hash):
+            raise ValueError("invalid NAR hash")
+        if type(closure_size) is not int or closure_size <= 0:
+            raise ValueError("invalid closure size")
+    except (ValueError, KeyError, TypeError) as exc:
+        raise ManagedBuildError("native Nix closure readback invalid") from exc
+    return {"system_closure": closure, "nar_hash": nar_hash, "closure_size_bytes": closure_size,
+            "gc_root": str(link), "path_info_sha256": _sha256_json({"closure": closure, "narHash": nar_hash, "closureSize": closure_size})}
+
+
+def _native_store_file(path: Path, store_root: Path) -> bytes:
+    """Read bounded immutable store content, allowing the normal /etc links."""
+    try:
+        resolved = path.resolve(strict=True)
+        if not resolved.is_relative_to(store_root) or resolved == store_root:
+            raise ManagedBuildError("native Nix metadata path escapes the store")
+        fd = os.open(resolved, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_size > 64 * 1024:
+                raise ManagedBuildError("native Nix metadata file is not bounded regular content")
+            with os.fdopen(os.dup(fd), "rb") as handle:
+                raw = handle.read(64 * 1024 + 1)
+            if len(raw) != info.st_size or _reconciliation_file_identity(os.fstat(fd)) != _reconciliation_file_identity(info):
+                raise ManagedBuildError("native Nix metadata file changed during read")
+            return raw
+        finally:
+            os.close(fd)
+    except (OSError, RuntimeError) as exc:
+        raise ManagedBuildError("native Nix metadata file cannot be read safely") from exc
+
+
+def _native_closure_metadata(
+    plan: dict[str, Any], closure: str, *, store_root: Path = Path("/nix/store"),
+) -> dict[str, Any] | None:
+    """Bind the actual closure projection; missing legacy metadata is not evidence."""
+    etc = Path(closure) / "etc/heim-pc"
+    path = etc / "nixos-day2-build-metadata.json"
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        # Older published source revisions legitimately lack the export.
+        return None
+    except OSError as exc:
+        raise ManagedBuildError("native Nix metadata presence cannot be established") from exc
+    raw = _native_store_file(path, store_root)
+
+    def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        value: dict[str, Any] = {}
+        for key, item in pairs:
+            if key in value:
+                raise ValueError("duplicate JSON key")
+            value[key] = item
+        return value
+
+    try:
+        metadata = json.loads(raw, object_pairs_hook=unique_object)
+        # Reject non-finite numeric values anywhere, including capabilities.
+        json.dumps(metadata, allow_nan=False)
+        if (not isinstance(metadata, dict)
+                or set(metadata) != {"schema_version", "kind", "source_revision", "lock_sha256",
+                                     "control_release_inputs", "control_release_set",
+                                     "declared_capabilities", "activation_authorized"}
+                or type(metadata["schema_version"]) is not int or metadata["schema_version"] != 1
+                or metadata["kind"] != "heim_pc.nixos_build_metadata"
+                or metadata["source_revision"] != plan["source_revision"]
+                or metadata["lock_sha256"] != plan["lock_sha256"]
+                or metadata["activation_authorized"] is not False):
+            raise ValueError("metadata identity mismatch")
+        inputs = metadata["control_release_inputs"]
+        release = metadata["control_release_set"]
+        capabilities = metadata["declared_capabilities"]
+        if (not isinstance(inputs, dict)
+                or set(inputs) != {"source_revision", "lock_sha256", "trust_contract_sha256",
+                                   "nix_package", "nix_version", "nixos_version", "system",
+                                   "experimental_features"}
+                or inputs["source_revision"] != plan["source_revision"]
+                or inputs["lock_sha256"] != plan["lock_sha256"]
+                or any(not isinstance(inputs[key], str) or not inputs[key].strip()
+                       for key in ("nix_package", "nix_version", "nixos_version", "system"))
+                or not isinstance(release, dict) or set(release) != {"id", "digest"}
+                or not isinstance(release["id"], str) or not release["id"].strip()
+                or release["digest"] != _sha256_json(inputs)
+                or not isinstance(capabilities, dict) or not capabilities):
+            raise ValueError("metadata release or capability binding mismatch")
+        trust = _native_store_file(etc / "nix-trust-contract.json", store_root)
+        if inputs["trust_contract_sha256"] != hashlib.sha256(trust).hexdigest():
+            raise ValueError("embedded trust contract mismatch")
+    except (ValueError, KeyError, TypeError, UnicodeDecodeError) as exc:
+        raise ManagedBuildError("native Nix closure metadata binding invalid") from exc
+    return {"sha256": hashlib.sha256(raw).hexdigest(), "value": metadata}
+
+
+def _native_build_inputs(plan: dict[str, Any], closure: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "argv": _native_build_argv(plan),
+        "budgets": {
+            "mode": "shared-store-observed-growth",
+            **{key: plan[key] for key in (
+                "minimum_free_bytes", "observed_growth_stop_bytes",
+                "observed_growth_headroom_ceiling_bytes", "runtime_limit_seconds",
+            )},
+        },
+        "day2_metadata": _native_closure_metadata(plan, closure["system_closure"]),
+    }
+
+
+def _native_boot_id() -> str:
+    value = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+    if not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", value):
+        raise ManagedBuildError("native Nix boot identity unavailable")
+    return value
+
+
+def _native_reconcile_prior_boot(fence: Path, boot_id: str) -> None:
+    """Only retire an old host-boot fence; never claim same-boot daemon cancellation."""
+    links = fence.lstat().st_nlink
+    if links not in (1, 2):
+        raise ManagedBuildError("native Nix fence link count is unsafe")
+    evidence = _read_reconciliation_file(fence, links=links, fence=True, durable=True)
+    prior = evidence["payload"]
+    if (set(prior) != {"schema_version", "kind", "identity_sha256", "incarnation_id",
+                       "source_revision", "created_at", "boot_id"}
+            or prior["schema_version"] != 1
+            or prior["kind"] != "heim_pc.native_nix_active_fence"
+            or not isinstance(prior["incarnation_id"], str)
+            or not re.fullmatch(r"[0-9a-f]{64}", prior["incarnation_id"])
+            or not isinstance(prior["identity_sha256"], str)
+            or not re.fullmatch(r"[0-9a-f]{64}", prior["identity_sha256"])
+            or not isinstance(prior["source_revision"], str)
+            or not NATIVE_NIX_REVISION_RE.fullmatch(prior["source_revision"])
+            or not isinstance(prior["boot_id"], str)
+            or not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", prior["boot_id"])
+            or prior["boot_id"] == boot_id):
+        raise ManagedBuildError("native Nix active fence requires explicit reconciliation")
+    # Local daemon workers from the prior kernel boot cannot still execute.
+    # Preserve the exact old fence inode; no success or cleanup is inferred.
+    archive = fence.with_name("retired-" + prior["incarnation_id"] + ".json")
+    if links == 1:
+        os.link(fence, archive, follow_symlinks=False)
+    archived = _read_reconciliation_file(archive, links=2, fence=True, durable=True)
+    active = _read_reconciliation_file(fence, links=2, fence=True, durable=True)
+    if (archived != active or active["sha256"] != evidence["sha256"]):
+        raise ManagedBuildError("native Nix prior-boot fence archive differs")
+    _fsync_directory(fence.parent)
+    fence.unlink()
+    _fsync_directory(fence.parent)
+
+
+def execute_native_nix(policy: dict[str, Any], plan: dict[str, Any], *, home: Path) -> dict[str, Any]:
+    state = Path(plan["state_root"])
+    for directory in (state, state / "roots", state / "receipts"):
+        _ensure_secure_directory(directory, home)
+        info = directory.stat()
+        if info.st_uid != os.getuid() or info.st_mode & 0o022:
+            raise ManagedBuildError("native Nix state directory must be owner controlled")
+    lock_path = state / "build.lock"
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+    fence = Path(plan["active_fence"])
+    receipt_path = Path(plan["receipt"])
+    try:
+        lock_info = os.fstat(fd)
+        if not stat.S_ISREG(lock_info.st_mode) or lock_info.st_uid != os.getuid() or lock_info.st_mode & 0o077:
+            raise ManagedBuildError("native Nix lifecycle lock is unsafe")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise ManagedBuildError("native Nix build lifecycle is busy") from exc
+        fresh = native_nix_plan(policy, repo=Path(plan["repository_root"]),
+                                revision=plan["source_revision"], ref=plan["source_ref"], home=home)
+        if any(fresh[k] != plan[k] for k in fresh if k not in {"available_bytes", "blocked"}):
+            raise ManagedBuildError("native Nix build identity drifted after planning")
+        boot_id = _native_boot_id()
+        # A local client failure cannot prove same-boot daemon quiescence.
+        # A different kernel boot is independent evidence of prior worker exit.
+        if fence.exists() or fence.is_symlink():
+            _native_reconcile_prior_boot(fence, boot_id)
+        if receipt_path.exists() or receipt_path.is_symlink():
+            info = receipt_path.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077 or info.st_size > 1024*1024:
+                raise ManagedBuildError("native Nix prior receipt is unsafe")
+            prior = _read_reconciliation_file(receipt_path)["payload"]
+            bound_keys = ("identity_sha256", "source_revision", "source_ref", "source_authority",
+                          "lock_sha256", "nix_executable", "policy_sha256", "target")
+            version = prior.get("schema_version")
+            if (any(prior.get(key) != plan[key] for key in bound_keys)
+                    or type(version) is not int or version not in (1, 2)
+                    or prior.get("kind") != "heim_pc.native_nix_build_receipt"
+                    or prior.get("status") != "success"
+                    or prior.get("activation_authorized") is not False
+                    or prior.get("argv_sha256") != _sha256_json(_native_build_argv(plan))
+                    or prior.get("closure") != _native_verify_closure(plan, home)):
+                raise ManagedBuildError("native Nix prior receipt or closure drifted")
+            if ((version == 1 and "native_build_inputs" in prior)
+                    or (version == 2 and prior.get("native_build_inputs") != _native_build_inputs(plan, prior["closure"]))):
+                raise ManagedBuildError("native Nix prior build inputs drifted")
+            return {**prior, "idempotent_readback": True}
+        # Admission headroom applies only to actual new allocation.
+        if fresh["blocked"]:
+            raise ManagedBuildError("native Nix shared-store space preflight blocked")
+        link = Path(plan["out_link"])
+        if link.exists() or link.is_symlink():
+            raise ManagedBuildError("native Nix unreceipted GC root requires reconciliation")
+        incarnation = secrets.token_hex(32)
+        _atomic_create_json(fence, {"schema_version": 1, "kind": "heim_pc.native_nix_active_fence",
+                                   "identity_sha256": plan["identity_sha256"], "incarnation_id": incarnation,
+                                   "source_revision": plan["source_revision"], "created_at": _utc_now(),
+                                   "boot_id": boot_id})
+        _fsync_directory_ancestors(state)
+        process = None
+        started = _utc_now()
+        initial = fresh["available_bytes"]
+        argv = _native_build_argv(plan)
+        try:
+            with tempfile.TemporaryFile() as output:
+                process = subprocess.Popen(argv, cwd=Path("/"), env=_native_environment(home),
+                                           stdout=output, start_new_session=True)
+                deadline = time.monotonic() + plan["runtime_limit_seconds"]
+                while process.poll() is None:
+                    _native_space_check(plan, initial)
+                    if time.monotonic() >= deadline:
+                        raise ManagedBuildError("native Nix client runtime limit reached")
+                    time.sleep(min(NIX_STORE_MONITOR_INTERVAL_SECONDS, max(0, deadline - time.monotonic())))
+                if process.returncode:
+                    raise ManagedBuildError("native Nix build client failed")
+                _terminate_process_group(process)
+                _native_space_check(plan, initial)
+                output.seek(0)
+                reported = output.read(4097).decode("utf-8").strip()
+                closure = _native_verify_closure(plan, home)
+                if reported != closure["system_closure"]:
+                    raise ManagedBuildError("native Nix stdout and GC-root closure disagree")
+            result = {"schema_version": 2, "kind": "heim_pc.native_nix_build_receipt",
+                      "status": "success", "identity_sha256": plan["identity_sha256"],
+                      "source_revision": plan["source_revision"], "source_ref": plan["source_ref"],
+                      "source_authority": plan["source_authority"], "lock_sha256": plan["lock_sha256"],
+                      "nix_executable": plan["nix_executable"], "policy_sha256": plan["policy_sha256"],
+                      "target": plan["target"], "argv_sha256": _sha256_json(argv),
+                      "incarnation_id": incarnation, "started_at": started, "finished_at": _utc_now(),
+                      "closure": closure, "available_bytes_before": initial, "available_bytes_after": _native_free_bytes(),
+                      "native_build_inputs": _native_build_inputs(plan, closure),
+                      "activation_authorized": False,
+                      "does_not_establish": [*plan["does_not_establish"], "server_task_lease_binding",
+                                             "canonical_day2_build_receipt"]}
+            _atomic_create_json(receipt_path, result)
+            _fsync_directory_ancestors(receipt_path.parent)
+            fence.unlink()
+            _fsync_directory(state)
+            return result
+        except BaseException:
+            if process is not None:
+                _terminate_process_group(process)
+            # Do NOT retire the fence: client quiescence is not daemon
+            # quiescence. Never auto-delete store objects or result roots.
+            raise
+    finally:
+        os.close(fd)
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--policy", type=Path, default=DEFAULT_POLICY_PATH)
     subparsers = parser.add_subparsers(dest="operation", required=True)
+
+    native = subparsers.add_parser("native-nix", help="plan or realize the fixed native Day2 system closure")
+    native.add_argument("--repo", type=Path, required=True)
+    native.add_argument("--revision", required=True)
+    native.add_argument("--ref", required=True)
+    native.add_argument("--dry-run", action="store_true")
 
     plan = subparsers.add_parser("plan", help="emit a read-only managed-build plan")
     plan.add_argument("--repo", type=Path, required=True)
@@ -2789,6 +3222,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         policy = load_policy(args.policy)
         home = Path(os.environ.get("HOME", "~")).expanduser().resolve()
+        if args.operation == "native-nix":
+            plan = native_nix_plan(policy, repo=args.repo, revision=args.revision, ref=args.ref, home=home)
+            if args.dry_run:
+                print(json.dumps(plan, indent=2, sort_keys=True))
+                return 3 if plan["blocked"] else 0
+            try:
+                result = execute_native_nix(policy, plan, home=home)
+            except (OSError, ValueError) as exc:
+                raise ManagedBuildError("native Nix lifecycle or readback failed") from exc
+            print(json.dumps(result, indent=2, sort_keys=True))
+            return 0
         if args.operation == "reconcile-nix":
             command = list(args.command)
             if command and command[0] == "--":

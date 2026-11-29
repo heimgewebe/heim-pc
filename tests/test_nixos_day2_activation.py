@@ -96,11 +96,21 @@ def activation_plan(receipt: dict, authority: dict) -> dict:
     )
 
 
+def persistent_boot_state(**overrides) -> dict:
+    approved_entry = "nixos-heim-pc-approved-generation-31.conf"
+    recovery_entry = "nixos-heim-pc-recovery-generation-1.conf"
+    return dict({
+        "current": PRIOR, "booted": PRIOR, "profile": PRIOR,
+        "approved": PRIOR, "recovery": PRIOR,
+        "approved_entry": approved_entry, "recovery_entry": recovery_entry,
+        "default": approved_entry, "loader_default": approved_entry,
+        "sysfail": recovery_entry, "oneshot": None,
+    }, **overrides)
+
+
 def persistent_authority(receipt: dict) -> dict:
     prior_state = executor.persistent_state_sha256(
-        target=TARGET,
-        current_closure=PRIOR,
-        profile_closure=PRIOR,
+        target=TARGET, boot_state=persistent_boot_state(),
     )
     return {
         "schema_version": 2,
@@ -186,6 +196,9 @@ def runtime(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     monkeypatch.setattr(executor, "_require_gc_root", simulated_gc_root)
 
     state = {"current": PRIOR, "profile": PRIOR}
+    monkeypatch.setattr(
+        executor, "_observe_boot_state", lambda _: persistent_boot_state(**state)
+    )
 
     def resolve(path: Path, *, label: str) -> str:
         del label
@@ -837,6 +850,338 @@ def _postboot_fixture(boot_runtime, monkeypatch):
     return state, boot, calls, candidate, receipt, observe
 
 
+@pytest.fixture
+def approved_promotion_runtime(boot_runtime, monkeypatch):
+    state, boot, calls, candidate, staged, observe = _postboot_fixture(
+        boot_runtime, monkeypatch,
+    )
+    before = executor.observe_next_boot(**observe)
+    receipt = build_receipt()
+    authority = persistent_authority(receipt)
+    authority["prior_persistent_state_sha256"] = before["persistent_state_sha256"]
+    plan = persistent_plan(receipt, authority)
+    bundle = {
+        "build-receipt.json": receipt, "authority.json": authority,
+        "plan.json": plan, "staging-receipt.json": staged,
+    }
+    effect_calls = []
+    old_entry = boot["approved_entry"]
+    new_entry = "nixos-heim-pc-approved-generation-10.conf"
+    generation = {"value": 9}
+    options = {"failure": None}
+
+    def generation_read(expected):
+        if boot["approved"] != expected:
+            raise executor.RuntimeExecutorError("simulated named Approved mismatch")
+        return generation["value"]
+
+    monkeypatch.setattr(executor, "_read_approved_generation", generation_read)
+    monkeypatch.setattr(executor, "_require_approved_generation", lambda *_: None)
+    monkeypatch.setattr(
+        executor, "_observe_boot_links_and_defaults",
+        lambda: {k: v for k, v in dict(boot, **state).items()
+                 if k not in ("approved_entry", "recovery_entry")},
+    )
+
+    def resolve(_closure, profile, expected):
+        if profile == "system":
+            assert expected == state["profile"]
+            return candidate
+        if profile == "heim-pc-approved":
+            assert expected == boot["approved"]
+            return new_entry if expected == CLOSURE else old_entry
+        if profile == "heim-pc-recovery":
+            assert expected == boot["recovery"]
+            return boot["recovery_entry"]
+        raise AssertionError(profile)
+
+    monkeypatch.setattr(executor, "_resolve_boot_entry", resolve)
+
+    def runner(argv, closure):
+        effect_calls.append(list(argv))
+        assert closure == CLOSURE
+        if "--set" in argv:
+            assert argv[-3] == str(executor.BOOT_PROFILE_ROOT / "heim-pc-approved")
+            assert argv[-1] == CLOSURE
+            generation["value"] = 10
+            boot["approved"] = CLOSURE
+            if options["failure"] == "set":
+                raise executor.RuntimeExecutorError("simulated profile set failure")
+            if options["failure"] == "foreign-drift":
+                boot["recovery"] = CLOSURE
+                raise executor.RuntimeExecutorError("simulated unrelated recovery drift")
+        elif "--switch-generation" in argv:
+            assert argv[-3] == str(executor.BOOT_PROFILE_ROOT / "heim-pc-approved")
+            assert argv[-1] == "9"
+            generation["value"] = 9
+            boot["approved"] = PRIOR
+        else:
+            assert argv == executor._switch_argv(CLOSURE, "boot")
+            entry = new_entry if boot["approved"] == CLOSURE else old_entry
+            boot.update(approved_entry=entry, default=entry, loader_default=entry)
+            if options["failure"] == "boot" and boot["approved"] == CLOSURE:
+                raise executor.RuntimeExecutorError("simulated boot install failure")
+            if options["failure"] == "recovery" and boot["approved"] == CLOSURE:
+                raise executor.RuntimeExecutorError("simulated boot install failure")
+            if options["failure"] == "recovery" and boot["approved"] == PRIOR:
+                raise executor.RuntimeExecutorError("simulated restoration failure")
+
+    args = dict(
+        request_id="promotion-testboot", request_bundle=bundle,
+        expected_staging_receipt_sha256=observe["expected_staging_receipt_sha256"],
+        expected_observed_boot_id=before["observed_boot_id"],
+        expected_source_artifact_sha256=SOURCE_ARTIFACT_DIGEST,
+        runner=runner, **bindings(receipt, authority, plan),
+    )
+    return state, boot, effect_calls, generation, options, before, args
+
+
+def test_boot_critical_promotion_uses_bound_testboot_and_named_approved_only(
+    approved_promotion_runtime,
+):
+    state, boot, calls, generation, options, before, args = approved_promotion_runtime
+    result = executor.execute_persistent_promotion(**args)
+    assert len(calls) == 2
+    assert result["named_approved_promoted"] is True
+    assert result["profile_mutated"] is False
+    assert result["boot_state_before"] == before["boot_state"]
+    assert result["boot_state_after"]["approved_entry"] == "nixos-heim-pc-approved-generation-10.conf"
+    assert result["boot_state_after"]["recovery_entry"] == boot["recovery_entry"]
+    assert result["boot_state_after"]["approved"] == CLOSURE
+    assert result["prior_approved_generation"] == 9
+    assert result["promoted_approved_generation"] == 10
+    assert result["pre_persistent_state_sha256"] != result["post_persistent_state_sha256"]
+    assert result["final_activation_receipt_established"] is False
+    assert result["independent_runtime_readback_established"] is False
+    assert result["persistent_state_observation_provenance_established"] is False
+    assert state == {"current": CLOSURE, "profile": CLOSURE}
+    assert not list(executor.GC_ROOT_DIR.iterdir())
+
+
+@pytest.mark.parametrize("failure,expected_commands", [("set", 2), ("boot", 4)])
+def test_boot_critical_promotion_failure_restores_exact_approved_generation(
+    approved_promotion_runtime, failure, expected_commands,
+):
+    state, boot, calls, generation, options, before, args = approved_promotion_runtime
+    options["failure"] = failure
+    with pytest.raises(executor.RuntimeExecutorError, match="prior boot state restored"):
+        executor.execute_persistent_promotion(**args)
+    assert generation["value"] == 9
+    assert dict(boot, **state) == before["boot_state"]
+    assert len(calls) == expected_commands
+    assert any("--switch-generation" in argv for argv in calls)
+    assert state == {"current": CLOSURE, "profile": CLOSURE}
+    assert not list(executor.GC_ROOT_DIR.iterdir())
+
+
+@pytest.mark.parametrize("failure", ["foreign-drift", "recovery"])
+def test_boot_critical_promotion_incomplete_recovery_preserves_gc_roots(
+    approved_promotion_runtime, failure,
+):
+    state, boot, calls, generation, options, before, args = approved_promotion_runtime
+    options["failure"] = failure
+    with pytest.raises(executor.RuntimeExecutorError, match="recovery is incomplete"):
+        executor.execute_persistent_promotion(**args)
+    assert state == {"current": CLOSURE, "profile": CLOSURE}
+    assert len(list(executor.GC_ROOT_DIR.iterdir())) == 2
+    if failure == "foreign-drift":
+        assert len(calls) == 1
+        assert boot["recovery"] == CLOSURE
+
+
+@pytest.mark.parametrize("drift", [
+    "staging-digest", "other-build", "same-boot", "recovery", "authority",
+    "wrong-expected-boot", "missing-expected-boot",
+])
+def test_boot_critical_promotion_rejects_unbound_successor_before_effect(
+    approved_promotion_runtime, monkeypatch, drift,
+):
+    state, boot, calls, generation, options, before, args = approved_promotion_runtime
+    if drift == "staging-digest":
+        args["expected_staging_receipt_sha256"] = "0"*64
+    elif drift == "other-build":
+        staged = args["request_bundle"]["staging-receipt.json"]
+        staged["build_receipt_sha256"] = "0"*64
+        staged.pop("receipt_sha256")
+        staged["receipt_sha256"] = executor._sha256_json(staged)
+        args["expected_staging_receipt_sha256"] = managed_nix.sha256_json(staged)
+    elif drift == "same-boot":
+        monkeypatch.setattr(executor, "_read_boot_id", lambda: before["staging_boot_id"])
+    elif drift == "recovery":
+        boot["recovery"] = CLOSURE
+    elif drift == "authority":
+        args["expected_authority_sha256"] = "0"*64
+    elif drift == "wrong-expected-boot":
+        args["expected_observed_boot_id"] = "33333333-3333-3333-3333-333333333333"
+    elif drift == "missing-expected-boot":
+        args.pop("expected_observed_boot_id")
+    with pytest.raises((executor.RuntimeExecutorError, managed_nix.ManagedNixError)):
+        executor.execute_persistent_promotion(**args)
+    assert calls == []
+    assert generation["value"] == 9
+    assert state == {"current": CLOSURE, "profile": CLOSURE}
+    assert not list(executor.GC_ROOT_DIR.iterdir())
+
+
+def test_boot_critical_promotion_rechecks_successor_after_gc_pinning(
+    approved_promotion_runtime, monkeypatch,
+):
+    state, boot, calls, generation, options, before, args = approved_promotion_runtime
+    original = executor._run_gc_root_command
+
+    def pin(argv, closure):
+        original(argv, closure)
+        boot["oneshot"] = before["selected_entry"]
+
+    monkeypatch.setattr(executor, "_run_gc_root_command", pin)
+    with pytest.raises(executor.RuntimeExecutorError, match="post-boot state"):
+        executor.execute_persistent_promotion(**args)
+    assert calls == []
+    assert generation["value"] == 9
+    assert not list(executor.GC_ROOT_DIR.iterdir())
+
+
+def test_named_approved_generation_reads_exact_retained_link(monkeypatch, tmp_path):
+    monkeypatch.setattr(executor, "BOOT_PROFILE_ROOT", tmp_path)
+    closure = tmp_path / "closure"
+    closure.mkdir()
+    generation = tmp_path / "heim-pc-approved-31-link"
+    generation.symlink_to(closure)
+    profile = tmp_path / "heim-pc-approved"
+    profile.symlink_to(generation.name)
+    assert executor._read_approved_generation(str(closure)) == 31
+    profile.unlink()
+    profile.symlink_to(closure)
+    with pytest.raises(executor.RuntimeExecutorError, match="invalid named Approved generation"):
+        executor._read_approved_generation(str(closure))
+
+
+def test_observe_approved_promotion_returns_fresh_native_evidence_without_effect(
+    approved_promotion_runtime,
+):
+    state, boot, calls, generation, options, before, args = approved_promotion_runtime
+    receipt = executor.execute_persistent_promotion(**args)
+    old_calls = list(calls)
+    result = executor.observe_approved_promotion(
+        request_id="promotion-independent-readback",
+        promotion_receipt=receipt,
+        expected_promotion_receipt_sha256=managed_nix.sha256_json(receipt),
+        expected_plan_sha256=receipt["plan_sha256"],
+        expected_target=TARGET,
+    )
+    assert result["boot_state"] == receipt["boot_state_after"]
+    assert result["observed_boot_id"] == receipt["boot_id"]
+    assert result["persistent_state_observation"]["persistent_state_sha256"] == (
+        receipt["post_persistent_state_sha256"]
+    )
+    assert result["persistent_state_observation"]["readback_evidence_sha256"] == (
+        result["native_observation_sha256"]
+    )
+    assert result["independent_runtime_readback_established"] is False
+    assert result["final_persistent_promotion_receipt_established"] is False
+    assert result["application_health_established"] is False
+    material = dict(result)
+    self_digest = material.pop("receipt_sha256")
+    assert self_digest == executor._sha256_json(material)
+    for field in ("persistent_state_observation", "independent_runtime_readback_established",
+                  "persistent_state_observation_provenance_established",
+                  "final_persistent_promotion_receipt_established", "application_health_established"):
+        material.pop(field)
+    native_digest = material.pop("native_observation_sha256")
+    assert native_digest == executor._sha256_json(material)
+    assert managed_nix.validate_persistent_state_observation(
+        result["persistent_state_observation"], now=result["observed_at"],
+    ) == result["persistent_state_observation"]
+    assert calls == old_calls
+    assert not list(executor.GC_ROOT_DIR.iterdir())
+
+
+@pytest.mark.parametrize("drift", [
+    "digest", "self-digest", "plan", "target", "same-request",
+    "boot", "selected-entry", "approved", "recovery", "oneshot",
+    "generation", "old-link", "state-digest", "before-execution",
+])
+def test_observe_approved_promotion_rejects_stale_or_unbound_readback(
+    approved_promotion_runtime, monkeypatch, drift,
+):
+    state, boot, calls, generation, options, before, args = approved_promotion_runtime
+    receipt = executor.execute_persistent_promotion(**args)
+    old_calls = list(calls)
+    observe = dict(
+        request_id="promotion-independent-readback",
+        promotion_receipt=receipt,
+        expected_promotion_receipt_sha256=managed_nix.sha256_json(receipt),
+        expected_plan_sha256=receipt["plan_sha256"],
+        expected_target=TARGET,
+    )
+    if drift == "digest":
+        observe["expected_promotion_receipt_sha256"] = "0"*64
+    elif drift == "self-digest":
+        receipt["receipt_sha256"] = "0"*64
+        observe["expected_promotion_receipt_sha256"] = managed_nix.sha256_json(receipt)
+    elif drift == "plan":
+        observe["expected_plan_sha256"] = "0"*64
+    elif drift == "target":
+        observe["expected_target"] = "wrong-target"
+    elif drift == "same-request":
+        observe["request_id"] = receipt["request_id"]
+    elif drift == "boot":
+        monkeypatch.setattr(executor, "_read_boot_id", lambda: "33333333-3333-3333-3333-333333333333")
+    elif drift == "selected-entry":
+        monkeypatch.setattr(executor, "_read_efi_entry", lambda *_args, **_kw: "nixos-generation-99.conf")
+    elif drift == "approved":
+        boot["approved"] = PRIOR
+    elif drift == "recovery":
+        boot["recovery"] = CLOSURE
+    elif drift == "oneshot":
+        boot["oneshot"] = "nixos-generation-99.conf"
+    elif drift == "generation":
+        generation["value"] = 99
+    elif drift == "old-link":
+        def lost(*_args):
+            raise executor.RuntimeExecutorError("retained generation unavailable")
+        monkeypatch.setattr(executor, "_require_approved_generation", lost)
+    elif drift == "state-digest":
+        receipt["post_persistent_state_sha256"] = "0"*64
+        receipt.pop("receipt_sha256")
+        receipt["receipt_sha256"] = executor._sha256_json(receipt)
+        observe["expected_promotion_receipt_sha256"] = managed_nix.sha256_json(receipt)
+    elif drift == "before-execution":
+        monkeypatch.setattr(executor, "_utc_now", lambda: "2000-01-01T00:00:00Z")
+    with pytest.raises((executor.RuntimeExecutorError, managed_nix.ManagedNixError)):
+        executor.observe_approved_promotion(**observe)
+    assert calls == old_calls
+    assert not list(executor.GC_ROOT_DIR.iterdir())
+
+
+def test_observe_approved_promotion_rejects_drift_between_native_observations(
+    approved_promotion_runtime, monkeypatch,
+):
+    state, boot, calls, generation, options, before, args = approved_promotion_runtime
+    receipt = executor.execute_persistent_promotion(**args)
+    old_calls = list(calls)
+    original = executor._observe_boot_state
+    reads = []
+
+    def read(target):
+        result = original(target)
+        reads.append(result)
+        if len(reads) == 1:
+            boot["oneshot"] = "nixos-generation-99.conf"
+        return result
+
+    monkeypatch.setattr(executor, "_observe_boot_state", read)
+    with pytest.raises(executor.RuntimeExecutorError, match="promoted boot state"):
+        executor.observe_approved_promotion(
+            request_id="promotion-independent-readback",
+            promotion_receipt=receipt,
+            expected_promotion_receipt_sha256=managed_nix.sha256_json(receipt),
+            expected_plan_sha256=receipt["plan_sha256"],
+            expected_target=TARGET,
+        )
+    assert calls == old_calls
+
+
 def test_postboot_observation_binds_new_boot_and_exact_entry(boot_runtime, monkeypatch):
     state, boot, calls, candidate, receipt, observe = _postboot_fixture(boot_runtime, monkeypatch)
     before = list(calls)
@@ -847,6 +1192,13 @@ def test_postboot_observation_binds_new_boot_and_exact_entry(boot_runtime, monke
     assert result["selected_entry"] == candidate
     assert result["staging_boot_id"] != result["observed_boot_id"]
     assert result["boot_state"]["approved"] == PRIOR
+    assert result["persistent_state_kind"] == "heim_pc.nixos_persistent_runtime_state_v2"
+    assert result["persistent_state_sha256"] == executor.persistent_state_sha256(
+        target=TARGET, boot_state=result["boot_state"],
+    )
+    material = dict(result)
+    digest = material.pop("receipt_sha256")
+    assert digest == executor._sha256_json(material)
     assert calls == before
 
 
@@ -1612,24 +1964,137 @@ def test_post_effect_gc_root_cleanup_failure_recovers_before_returning_error(
     assert not os.path.lexists(executor._gc_root_path(request_id, "target"))
 
 
-def test_persistent_state_digest_changes_with_runtime_state() -> None:
+def test_persistent_state_digest_distinguishes_testboot_from_approved_promotion() -> None:
+    # The current/booted/system links already point at the candidate after
+    # the testboot. Only the named Approved profile and boot defaults advance.
+    old_entry = "nixos-heim-pc-approved-generation-31.conf"
+    new_entry = "nixos-heim-pc-approved-generation-32.conf"
+    recovery_entry = "nixos-heim-pc-recovery-generation-1.conf"
+    testboot = {
+        "current": CLOSURE, "booted": CLOSURE, "profile": CLOSURE,
+        "approved": PRIOR, "recovery": PRIOR,
+        "approved_entry": old_entry, "recovery_entry": recovery_entry,
+        "default": old_entry, "loader_default": old_entry,
+        "sysfail": recovery_entry, "oneshot": None,
+    }
+    promoted = dict(testboot, approved=CLOSURE, approved_entry=new_entry,
+                    default=new_entry, loader_default=new_entry)
+    assert executor.persistent_state_sha256(target=TARGET, boot_state=testboot) != (
+        executor.persistent_state_sha256(target=TARGET, boot_state=promoted)
+    )
+
+
+@pytest.mark.parametrize("changes", [
+    {"current": CLOSURE}, {"profile": CLOSURE}, {"booted": CLOSURE},
+    {"approved": CLOSURE}, {"recovery": CLOSURE},
+    {"oneshot": "nixos-generation-42.conf"},
+    {"approved_entry": "nixos-heim-pc-approved-generation-32.conf",
+     "default": "nixos-heim-pc-approved-generation-32.conf",
+     "loader_default": "nixos-heim-pc-approved-generation-32.conf"},
+    {"recovery_entry": "nixos-heim-pc-recovery-generation-2.conf",
+     "sysfail": "nixos-heim-pc-recovery-generation-2.conf"},
+])
+def test_persistent_state_digest_changes_with_runtime_state(changes) -> None:
     prior = executor.persistent_state_sha256(
-        target=TARGET,
-        current_closure=PRIOR,
-        profile_closure=PRIOR,
+        target=TARGET, boot_state=persistent_boot_state(),
     )
-    changed_current = executor.persistent_state_sha256(
-        target=TARGET,
-        current_closure=CLOSURE,
-        profile_closure=PRIOR,
+    changed = executor.persistent_state_sha256(
+        target=TARGET, boot_state=persistent_boot_state(**changes),
     )
-    changed_profile = executor.persistent_state_sha256(
-        target=TARGET,
-        current_closure=PRIOR,
-        profile_closure=CLOSURE,
+    assert prior != changed
+
+
+@pytest.mark.parametrize("changes", [
+    {"approved": "/tmp/not-a-closure"},
+    {"default": "nixos-generation-42.conf"},
+    {"loader_default": "nixos-generation-42.conf"},
+    {"sysfail": "nixos-generation-42.conf"},
+    {"oneshot": "not-a-native-entry"},
+    {"unbound": "extra"},
+])
+def test_persistent_state_digest_rejects_invalid_boot_state(changes) -> None:
+    with pytest.raises(executor.RuntimeExecutorError):
+        executor.persistent_state_sha256(
+            target=TARGET, boot_state=persistent_boot_state(**changes),
+        )
+
+
+def test_promotion_reauthorizes_approved_preimage_after_gc_setup(runtime, monkeypatch):
+    request_root, state, _runner = runtime
+    receipt = build_receipt()
+    authority = persistent_authority(receipt)
+    plan = persistent_plan(receipt, authority)
+    request_id = "approved-preimage-drift"
+    write_request(request_root, request_id, receipt, authority, plan)
+    _allow_future_promotion(monkeypatch)
+    boot = persistent_boot_state()
+    monkeypatch.setattr(executor, "_observe_boot_state", lambda _: dict(boot, **state))
+    authorization_digests = []
+
+    def authorize(build, candidate, candidate_plan, **kwargs):
+        authorization_digests.append(kwargs["expected_prior_persistent_state_sha256"])
+        # Exercise the actual unpatched validator. Only the runtime's current
+        # universal boot-critical floor is replaced by the future-mode fixture.
+        checked = managed_nix.authorize_persistent_promotion_execution(
+            build, candidate, candidate_plan, **kwargs,
+        )
+        new_entry = "nixos-heim-pc-approved-generation-32.conf"
+        boot.update(approved=CLOSURE, approved_entry=new_entry,
+                    default=new_entry, loader_default=new_entry)
+        return checked
+
+    monkeypatch.setattr(executor.managed_nix, "authorize_persistent_promotion_execution", authorize)
+    with pytest.raises(managed_nix.ManagedNixError, match="prior persistent state does not match"):
+        executor.execute_persistent_promotion(
+            request_id=request_id,
+            expected_source_artifact_sha256=SOURCE_ARTIFACT_DIGEST,
+            runner=lambda *_args: pytest.fail("no effect after Approved drift"),
+            **bindings(receipt, authority, plan),
+        )
+    assert len(authorization_digests) == 2
+    assert authorization_digests[0] == authority["prior_persistent_state_sha256"]
+    assert authorization_digests[0] != authorization_digests[1]
+    assert state == {"current": PRIOR, "profile": PRIOR}
+    assert not list(executor.GC_ROOT_DIR.iterdir())
+
+
+def test_legacy_persistent_state_digest_cannot_authorize_new_preimage() -> None:
+    receipt = build_receipt()
+    authority = persistent_authority(receipt)
+    legacy = executor._sha256_json({
+        "schema_version": 1,
+        "kind": "heim_pc.nixos_persistent_runtime_state_v1",
+        "target": TARGET,
+        "current_closure": PRIOR,
+        "persistent_profile_closure": PRIOR,
+    })
+    authority["prior_persistent_state_sha256"] = legacy
+    with pytest.raises(managed_nix.ManagedNixError, match="prior persistent state does not match"):
+        managed_nix.validate_persistent_promotion_authority(
+            receipt, authority,
+            expected_authority_sha256=managed_nix.sha256_json(authority),
+            expected_target=TARGET,
+            expected_source_artifact_sha256=SOURCE_ARTIFACT_DIGEST,
+            expected_prior_closure=PRIOR,
+            expected_prior_persistent_state_sha256=executor.persistent_state_sha256(
+                target=TARGET, boot_state=persistent_boot_state(),
+            ),
+            now=NOW,
+        )
+
+
+@pytest.mark.parametrize("changes", [
+    {"current": CLOSURE}, {"profile": CLOSURE},
+    {"oneshot": "nixos-generation-42.conf"},
+])
+def test_persistent_preimage_rejects_drift_or_pending_oneshot(monkeypatch, changes):
+    monkeypatch.setattr(
+        executor, "_observe_boot_state", lambda _: persistent_boot_state(**changes)
     )
-    assert prior != changed_current
-    assert prior != changed_profile
+    with pytest.raises(executor.RuntimeExecutorError):
+        executor._read_persistent_state_sha256(
+            target=TARGET, current_closure=PRIOR, profile_closure=PRIOR,
+        )
 
 def test_request_files_must_be_root_boundary_equivalent(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
@@ -1707,33 +2172,39 @@ def test_runtime_contract_keeps_capability_and_observer_boundaries_separate() ->
         "external_expected_sha256_required": True,
         "effect": "request-staging-and-read-only-boot-observation",
         "promotion_authorized": False,
+        "persistent_state_kind": executor.PERSISTENT_STATE_KIND,
+    }
+    assert contract["supported_operations"]["observe-approved-promotion"] == {
+        "effect": "read-only-boot-observation",
+        "external_promotion_receipt_sha256_required": True,
+        "external_plan_sha256_required": True,
+        "same_tested_boot_required": True,
+        "persistent_state_kind": executor.PERSISTENT_STATE_KIND,
+        "observation_provenance_established_here": False,
     }
     promotion = contract["supported_operations"]["persistent-promotion"]
     assert promotion["boot_critical_requires_next_boot_successor_proof"] is True
-    assert promotion["boot_critical_execution_implemented_here"] is False
+    assert promotion["boot_critical_execution_implemented_here"] is True
+    assert promotion["named_approved_promotion_implemented_here"] is True
+    assert promotion["boot_critical_staging_receipt_file"] == "staging-receipt.json"
+    assert promotion["boot_critical_external_expected_boot_id_required"] is True
+    assert promotion["boot_critical_switch_argument"] == "boot"
     persistent_state = contract["persistent_state"]
+    assert persistent_state["schema_version"] == 2
     assert persistent_state["kind"] == executor.PERSISTENT_STATE_KIND
     assert persistent_state["algorithm"] == "canonical-json-sha256-v1"
     assert persistent_state["fields"] == [
-        "schema_version",
-        "kind",
-        "target",
-        "current_closure",
-        "persistent_profile_closure",
+        "schema_version", "kind", "target", "boot_state",
     ]
+    assert set(persistent_state["boot_state_fields"]) == set(persistent_boot_state())
     assert executor.persistent_state_sha256(
-        target=TARGET,
-        current_closure=PRIOR,
-        profile_closure=PRIOR,
-    ) == executor._sha256_json(
-        {
-            "schema_version": 1,
-            "kind": executor.PERSISTENT_STATE_KIND,
-            "target": TARGET,
-            "current_closure": PRIOR,
-            "persistent_profile_closure": PRIOR,
-        }
-    )
+        target=TARGET, boot_state=persistent_boot_state(),
+    ) == executor._sha256_json({
+        "schema_version": 2,
+        "kind": executor.PERSISTENT_STATE_KIND,
+        "target": TARGET,
+        "boot_state": persistent_boot_state(),
+    })
     assert contract["execution_receipt"]["final_activation_receipt_established"] is False
     assert (
         contract["execution_receipt"]["independent_runtime_readback_established"]
@@ -3277,3 +3748,78 @@ def test_nixos_module_installs_executor_only_for_physical_host_profiles() -> Non
     assert "runtimeExecutorContractSource = ../../deployment/runtime-executor-v1.json;" in module
     assert "../../modules/day2-activation.nix" in host
     assert "heimPc.day2Activation.enable = heimPcProfile.physical or false;" in host
+
+def test_nixos_declared_build_metadata_is_bound_to_configuration() -> None:
+    """Evaluate the actual module projection without realising any store output."""
+    import hashlib
+
+    nix = shutil.which("nix-instantiate")
+    if nix is None:
+        pytest.skip("Nix evaluator not available")
+    root = Path(__file__).parents[1]
+    module = root / "nixos/system/modules/day2-activation.nix"
+
+    def evaluate(revision: str, *, enabled: bool = True, flags: str = '[ "nix-command" "flakes" ]') -> dict | None:
+        # Only the three pure lib helpers used by the projection are needed.
+        # Full host evaluation is a separate NixOS integration check.
+        expression = f"""
+          let
+            lib = rec {{
+              mkIf = condition: value: if condition then value else {{}};
+              getVersion = pkg: pkg.version;
+              attrByPath = path: fallback: attrs:
+                if path == [] then attrs else
+                if builtins.hasAttr (builtins.head path) attrs then
+                  attrByPath (builtins.tail path) fallback
+                    (builtins.getAttr (builtins.head path) attrs)
+                else fallback;
+            }};
+            m = import (builtins.toPath {json.dumps(str(module))}) {{
+              inherit lib;
+              pkgs.stdenv.hostPlatform.system = "x86_64-linux";
+              config = {{
+                system.configurationRevision = {json.dumps(revision)};
+                system.nixos.version = "fixture-nixos";
+                nix.package = {{ outPath = "/nix/store/fixture-nix"; version = "fixture-nix"; }};
+                nix.settings.experimental-features = {flags};
+                heimPc.day2Activation.enable = {"true" if enabled else "false"};
+                heimPc.grabowskiProduction.enable = true;
+                services.openssh.enable = true;
+                services.tailscale.enable = false;
+                services.pipewire.enable = true;
+                services.xserver.videoDrivers = [ "nvidia" ];
+                boot.loader.systemd-boot.enable = true;
+                virtualisation.podman.enable = true;
+                virtualisation.docker.enable = false;
+              }};
+            }};
+            etc = m.config.environment.etc or {{}};
+          in if etc ? "heim-pc/nixos-day2-build-metadata.json" then
+            builtins.fromJSON etc."heim-pc/nixos-day2-build-metadata.json".text
+          else null
+        """
+        result = subprocess.run(
+            [nix, "--eval", "--strict", "--json", "--expr", expression],
+            check=True, capture_output=True, text=True, timeout=30,
+        )
+        return json.loads(result.stdout)
+
+    metadata = evaluate(REVISION)
+    assert metadata is not None
+    assert metadata["source_revision"] == REVISION
+    assert metadata["lock_sha256"] == hashlib.sha256((root / "flake.lock").read_bytes()).hexdigest()
+    inputs = metadata["control_release_inputs"]
+    assert inputs["trust_contract_sha256"] == hashlib.sha256(
+        (root / "nixos/production/trust-contract-v1.json").read_bytes()
+    ).hexdigest()
+    assert inputs["nix_version"] == "fixture-nix"
+    assert metadata["control_release_set"]["digest"] == managed_nix.sha256_json(inputs)
+    assert metadata["declared_capabilities"]["services.tailscale.enable"] is False
+    assert metadata["declared_capabilities"]["virtualisation.podman.enable"] is True
+    assert metadata["activation_authorized"] is False
+
+    changed = evaluate("2" * 40)
+    assert changed["control_release_set"]["digest"] != metadata["control_release_set"]["digest"]
+    changed_flags = evaluate(REVISION, flags='[ "nix-command" ]')
+    assert changed_flags["control_release_set"]["digest"] != metadata["control_release_set"]["digest"]
+    assert evaluate(REVISION, enabled=False) is None

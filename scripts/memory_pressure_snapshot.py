@@ -1,11 +1,13 @@
 #!/usr/bin/python3
 from __future__ import annotations
 
+import argparse
 import heapq
 import json
 import os
 import stat
 import tempfile
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -214,13 +216,13 @@ def bounded_history(lines: list[str], current: str) -> str:
     return b"".join(encoded).decode("utf-8")
 
 
-def atomic_write(path: Path, data: str) -> None:
+def atomic_write(path: Path, data: str, *, mode: int = 0o600) -> None:
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(STATE_DIR))
     try:
-        os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(data)
             handle.flush()
+            os.fchmod(handle.fileno(), mode)
             os.fsync(handle.fileno())
         os.replace(tmp_name, path)
     finally:
@@ -230,11 +232,35 @@ def atomic_write(path: Path, data: str) -> None:
             pass
 
 
-def main() -> int:
-    STATE_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+def runtime_identity(
+    boot_file: Path = Path("/proc/sys/kernel/random/boot_id"),
+    system_link: Path = Path("/run/current-system"),
+) -> dict[str, str | None]:
+    try:
+        boot_id = str(uuid.UUID(boot_file.read_text(encoding="ascii").strip()))
+    except (OSError, ValueError):
+        boot_id = None
+    try:
+        target = system_link.resolve(strict=True)
+        system_closure = str(target) if target.parent == Path("/nix/store") else None
+    except (OSError, RuntimeError):
+        system_closure = None
+    return {"boot_id": boot_id, "system_closure": system_closure}
+
+
+def main(*, operator_readable: bool = False) -> int:
+    directory_mode = 0o750 if operator_readable else 0o700
+    file_mode = 0o640 if operator_readable else 0o600
+    STATE_DIR.mkdir(parents=True, exist_ok=True, mode=directory_mode)
     st = STATE_DIR.lstat()
     if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode):
         raise RuntimeError("unsafe state directory")
+    if operator_readable and (
+        st.st_mode & 0o777 != 0o750
+        or st.st_gid != os.getegid()
+        or st.st_uid != os.geteuid()
+    ):
+        raise RuntimeError("operator-readable state directory must have exact mode and service group")
 
     mem = meminfo()
     psi = pressure()
@@ -318,6 +344,7 @@ def main() -> int:
     payload = {
         "schema_version": 1,
         "observed_at": datetime.now(timezone.utc).isoformat(),
+        "runtime_identity": runtime_identity(),
         "severity": severity,
         "observation_complete": not observation_errors,
         "observation_errors": observation_errors,
@@ -351,8 +378,8 @@ def main() -> int:
     }
 
     compact = json.dumps(payload, sort_keys=True, separators=(",", ":"))
-    atomic_write(HISTORY, bounded_history(validate_history(), compact))
-    atomic_write(LATEST, json.dumps(payload, sort_keys=True, indent=2) + "\n")
+    atomic_write(HISTORY, bounded_history(validate_history(), compact), mode=file_mode)
+    atomic_write(LATEST, json.dumps(payload, sort_keys=True, indent=2) + "\n", mode=file_mode)
     print(json.dumps({
         "status": "recorded",
         "severity": severity,
@@ -366,4 +393,7 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    parser = argparse.ArgumentParser(description="Collect bounded passive memory evidence")
+    parser.add_argument("--operator-readable", action="store_true")
+    args = parser.parse_args()
+    raise SystemExit(main(operator_readable=args.operator_readable))
