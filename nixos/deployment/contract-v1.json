@@ -86,7 +86,39 @@
     "activation_authorized": false,
     "receipt_validation_establishes": "exact shape and internal consistency including a digest-bound observed build-source context; provenance/authenticity belongs to the managed-build successor boundary",
     "declared_capabilities_schema": "non-empty canonical JSON object; capability taxonomy is supplied by a separate canonical hardware/facts contract rather than invented here",
-    "budget_policy": "warning and hard are non-negative integers with warning strictly below hard"
+    "budget_policy": "warning and hard are non-negative integers with warning strictly below hard",
+    "native_receipt": {
+      "schema_version": 2,
+      "profile": "native-nix",
+      "source_authority": "observed-main",
+      "budget_mode": "shared-store-observed-growth",
+      "effect_scope": "boot-critical",
+      "activation_authorized": false,
+      "receipt_fields": [
+        "schema_version",
+        "kind",
+        "profile",
+        "effect_class",
+        "result",
+        "repository",
+        "source_revision",
+        "control_release_set",
+        "nix_inputs_sha256",
+        "budgets",
+        "leases_sha256",
+        "effect_scope",
+        "system_closure",
+        "declared_capabilities",
+        "native_evidence",
+        "activation_authorized"
+      ],
+      "evidence_fields": [
+        "native_receipt",
+        "task_lifecycle",
+        "managed_output_sha256"
+      ],
+      "receipt_validation_establishes": "canonical native build projection and internal consistency of observed main, actual argv, shared-store budgets, closure metadata and terminal task lease snapshots; trusted successor must establish input provenance; not activation authority"
+    }
   },
   "activation": {
     "effect_class": "activation",
