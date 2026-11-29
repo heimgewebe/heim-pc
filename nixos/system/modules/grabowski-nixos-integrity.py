@@ -20,10 +20,10 @@ import stat
 import sys
 from typing import Any
 
-PINNED_RELEASE = "961277ae-nixos-lock264e747ad05a-contract07fba47985cb"
-PINNED_REVISION = "961277ae1d2d09a19226044fe1fa5bd13bbe5ea8"
+PINNED_RELEASE = "c8e9ad52-nixos-lock264e747ad05a-contract07fba47985cb"
+PINNED_REVISION = "c8e9ad52b252542ebd7706d5ae5993815bc20819"
 PINNED_LOCK_SHA256 = "264e747ad05a536e9ca7639c6cba5a45636b93df0fe3153b4ae040ec14d456e3"
-ROOT_RE = re.compile(r"/nix/store/[0-9a-z]{32}-grabowski-operator-961277ae\Z")
+ROOT_RE = re.compile(r"/nix/store/[0-9a-z]{32}-grabowski-operator-c8e9ad52\Z")
 REQUIRED_MODULE = "lib/python3.12/site-packages/grabowski_mcp.py"
 MANIFEST_RELATIVE = "share/grabowski/nixos-integrity-manifest.json"
 CONTRACT_RELATIVE = "share/grabowski/config/runtime-entrypoint.json"
