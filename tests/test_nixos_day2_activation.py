@@ -3748,3 +3748,78 @@ def test_nixos_module_installs_executor_only_for_physical_host_profiles() -> Non
     assert "runtimeExecutorContractSource = ../../deployment/runtime-executor-v1.json;" in module
     assert "../../modules/day2-activation.nix" in host
     assert "heimPc.day2Activation.enable = heimPcProfile.physical or false;" in host
+
+def test_nixos_declared_build_metadata_is_bound_to_configuration() -> None:
+    """Evaluate the actual module projection without realising any store output."""
+    import hashlib
+
+    nix = shutil.which("nix-instantiate")
+    if nix is None:
+        pytest.skip("Nix evaluator not available")
+    root = Path(__file__).parents[1]
+    module = root / "nixos/system/modules/day2-activation.nix"
+
+    def evaluate(revision: str, *, enabled: bool = True, flags: str = '[ "nix-command" "flakes" ]') -> dict | None:
+        # Only the three pure lib helpers used by the projection are needed.
+        # Full host evaluation is a separate NixOS integration check.
+        expression = f"""
+          let
+            lib = rec {{
+              mkIf = condition: value: if condition then value else {{}};
+              getVersion = pkg: pkg.version;
+              attrByPath = path: fallback: attrs:
+                if path == [] then attrs else
+                if builtins.hasAttr (builtins.head path) attrs then
+                  attrByPath (builtins.tail path) fallback
+                    (builtins.getAttr (builtins.head path) attrs)
+                else fallback;
+            }};
+            m = import (builtins.toPath {json.dumps(str(module))}) {{
+              inherit lib;
+              pkgs.stdenv.hostPlatform.system = "x86_64-linux";
+              config = {{
+                system.configurationRevision = {json.dumps(revision)};
+                system.nixos.version = "fixture-nixos";
+                nix.package = {{ outPath = "/nix/store/fixture-nix"; version = "fixture-nix"; }};
+                nix.settings.experimental-features = {flags};
+                heimPc.day2Activation.enable = {"true" if enabled else "false"};
+                heimPc.grabowskiProduction.enable = true;
+                services.openssh.enable = true;
+                services.tailscale.enable = false;
+                services.pipewire.enable = true;
+                services.xserver.videoDrivers = [ "nvidia" ];
+                boot.loader.systemd-boot.enable = true;
+                virtualisation.podman.enable = true;
+                virtualisation.docker.enable = false;
+              }};
+            }};
+            etc = m.config.environment.etc or {{}};
+          in if etc ? "heim-pc/nixos-day2-build-metadata.json" then
+            builtins.fromJSON etc."heim-pc/nixos-day2-build-metadata.json".text
+          else null
+        """
+        result = subprocess.run(
+            [nix, "--eval", "--strict", "--json", "--expr", expression],
+            check=True, capture_output=True, text=True, timeout=30,
+        )
+        return json.loads(result.stdout)
+
+    metadata = evaluate(REVISION)
+    assert metadata is not None
+    assert metadata["source_revision"] == REVISION
+    assert metadata["lock_sha256"] == hashlib.sha256((root / "flake.lock").read_bytes()).hexdigest()
+    inputs = metadata["control_release_inputs"]
+    assert inputs["trust_contract_sha256"] == hashlib.sha256(
+        (root / "nixos/production/trust-contract-v1.json").read_bytes()
+    ).hexdigest()
+    assert inputs["nix_version"] == "fixture-nix"
+    assert metadata["control_release_set"]["digest"] == managed_nix.sha256_json(inputs)
+    assert metadata["declared_capabilities"]["services.tailscale.enable"] is False
+    assert metadata["declared_capabilities"]["virtualisation.podman.enable"] is True
+    assert metadata["activation_authorized"] is False
+
+    changed = evaluate("2" * 40)
+    assert changed["control_release_set"]["digest"] != metadata["control_release_set"]["digest"]
+    changed_flags = evaluate(REVISION, flags='[ "nix-command" ]')
+    assert changed_flags["control_release_set"]["digest"] != metadata["control_release_set"]["digest"]
+    assert evaluate(REVISION, enabled=False) is None
