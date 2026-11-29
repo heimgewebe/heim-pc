@@ -1365,7 +1365,9 @@ def _project_native_build_receipt(evidence: Mapping[str, Any]) -> dict[str, Any]
     observed = _native_uint(lifecycle.get("observed_at_unix"), "task receipt time")
     start = _parse_time(native["started_at"], "native start").timestamp()
     finish = _parse_time(native["finished_at"], "native finish").timestamp()
-    if not start <= finish <= prepared <= revoked <= observed:
+    # Producer timestamps retain fractional seconds; lifecycle timestamps are
+    # truncated Unix seconds. Compare across the boundary at common precision.
+    if not (start <= finish and int(finish) <= prepared <= revoked <= observed):
         raise ManagedNixError("native build and task lifecycle times disagree")
     for key, raw in zip(keys, leases):
         lease = _require_object(raw, "prior lease")

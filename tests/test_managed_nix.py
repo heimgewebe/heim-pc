@@ -1980,6 +1980,36 @@ def test_native_canonical_receipt_rejects_wrong_lifecycle_even_if_resealed(chang
         managed_nix.make_native_build_receipt(native, lifecycle, native)
 
 
+def test_native_fractional_finish_in_terminalization_second():
+    native, lifecycle = _native_evidence_fixture()
+    native["finished_at"] = "2026-09-04T07:00:24.500000Z"
+    terminal = lifecycle["terminalization"]
+    terminal["prepared_at_unix"] -= 16
+    terminal["leases_revoked_at_unix"] -= 16
+    lifecycle["observed_at_unix"] -= 16
+    _seal_native_lifecycle(lifecycle)
+    result = managed_nix.make_native_build_receipt(native, lifecycle, native)
+    assert validate_build_receipt(result) == result
+
+    # A finish in the next second is not explained by precision loss.
+    native["finished_at"] = "2026-09-04T07:00:25.000001Z"
+    with pytest.raises(ManagedNixError, match="lifecycle times disagree"):
+        managed_nix.make_native_build_receipt(native, lifecycle, native)
+
+    # Exact producer ordering still holds within a single second.
+    native["started_at"] = "2026-09-04T07:00:24.900000Z"
+    native["finished_at"] = "2026-09-04T07:00:24.500000Z"
+    with pytest.raises(ManagedNixError, match="lifecycle times disagree"):
+        managed_nix.make_native_build_receipt(native, lifecycle, native)
+
+    # Expiry at the revocation second still fails closed.
+    native["started_at"] = "2026-09-04T07:00:00Z"
+    terminal["prior_leases"][0]["expires_at_unix"] = terminal["leases_revoked_at_unix"]
+    _seal_native_lifecycle(lifecycle)
+    with pytest.raises(ManagedNixError, match="lease snapshot"):
+        managed_nix.make_native_build_receipt(native, lifecycle, native)
+
+
 def test_native_profile_policy_drift_fails_closed(tmp_path, monkeypatch):
     candidate = copy.deepcopy(MANAGED_DEPLOYMENT_CONTRACT)
     candidate["build"]["native_receipt"]["effect_scope"] = "normal"
