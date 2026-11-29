@@ -272,6 +272,53 @@ class MemoryPressureSnapshotTests(unittest.TestCase):
         self.assertEqual(len(rows), cap)
         self.assertEqual(len(closed), cap)
 
+    def test_cgroup_breakdown_is_only_read_for_selected_rows(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for name, usage in (("low", 1), ("middle", 2), ("high", 3)):
+                entry = root / name
+                entry.mkdir()
+                (entry / "memory.current").write_text(str(usage))
+                (entry / "memory.stat").write_text(
+                    "anon 10\nfile 20\nkernel 30\nslab_reclaimable 4\n"
+                    "slab_unreclaimable 2\ninactive_file 15\nshmem 1\n"
+                    "unrelated_counter 99\n"
+                )
+            original = snapshot.read_text
+            reads = []
+            def observed_read(path):
+                if path.name == "memory.stat":
+                    reads.append(path.parent.name)
+                return original(path)
+            with (
+                patch.object(snapshot, "TOP_CGROUPS", 2),
+                patch.object(snapshot, "read_text", side_effect=observed_read),
+            ):
+                rows, scanned, truncated = snapshot.cgroup_rows(root)
+            self.assertEqual((scanned, truncated), (4, False))
+            self.assertEqual(reads, ["high", "middle"])
+            self.assertEqual([r["path"] for r in rows], ["/high", "/middle"])
+            self.assertEqual(rows[0]["memory_breakdown"], {
+                "status": "complete", "anon_bytes": 10, "file_bytes": 20,
+                "kernel_bytes": 30, "slab_reclaimable_bytes": 4,
+                "slab_unreclaimable_bytes": 2, "inactive_file_bytes": 15,
+                "shmem_bytes": 1,
+            })
+
+    def test_cgroup_breakdown_distinguishes_missing_partial_and_zero(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            entry = Path(temporary)
+            self.assertEqual(snapshot.cgroup_memory_breakdown(entry), {
+                "status": "unavailable",
+            })
+            (entry / "memory.stat").write_text(
+                "anon 0\nfile -1\nkernel malformed\n"
+                "slab_reclaimable 18446744073709551616\n"
+            )
+            self.assertEqual(snapshot.cgroup_memory_breakdown(entry), {
+                "status": "partial", "anon_bytes": 0,
+            })
+
     def test_cgroup_scan_at_the_exact_cap_is_complete(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
