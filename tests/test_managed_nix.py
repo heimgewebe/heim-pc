@@ -1813,3 +1813,208 @@ def test_persistent_promotion_cli_rejects_stale_rollback_observation(
     )
     assert completed.returncode == 1
     assert "stale relative to current promotion" in completed.stderr
+
+def _seal_native_lifecycle(lifecycle):
+    terminal = lifecycle["terminalization"]
+    terminal["prior_leases_sha256"] = sha256_json(terminal["prior_leases"])
+    terminal["requested_resource_keys_sha256"] = sha256_json(terminal["requested_resource_keys"])
+    lifecycle["observation_sha256"] = sha256_json(lifecycle["observation"])
+    transition = {key: terminal[key] for key in (
+        "kind", "task_projection_sha256", "requested_resource_keys_sha256",
+        "prior_leases_sha256", "revoked_resource_keys", "missing_resource_keys",
+        "prepared_at_unix", "leases_revoked_at_unix", "recovery_status")}
+    transition.update(schema_version=1, task_id=lifecycle["task_id"],
+                      attempt=lifecycle["attempt"], lease_owner_id="task:" + lifecycle["task_id"],
+                      terminal_state=lifecycle["state"], observation_sha256=lifecycle["observation_sha256"])
+    terminal["transition_sha256"] = sha256_json(transition)
+    lifecycle["receipt_sha256"] = sha256_json({k: v for k, v in lifecycle.items() if k != "receipt_sha256"})
+
+
+def _native_evidence_fixture():
+    from scripts import managed_build
+    from datetime import datetime, timezone
+
+    home = Path("/home/fixture")
+    state = home / ".local/state/heim-pc/managed-builds/native-nix"
+    producer = home / ".local/lib/heim-pc/managed-build/scripts/managed_build.py"
+    repo = home / "repos/heim-pc"
+    identity = "1" * 64
+    link = str(state / "roots" / identity)
+    target = managed_build.NATIVE_NIX_TARGET
+    nix = "/nix/store/" + "0" * 32 + "-nix-2.34.9/bin/nix"
+    argv = managed_build._native_build_argv({"source_ref": "refs/heads/main",
+              "source_revision": REVISION, "nix_executable": nix, "out_link": link})
+    release_inputs = {"source_revision": REVISION, "lock_sha256": LOCK_DIGEST,
+                      "trust_contract_sha256": "2" * 64, "nix_package": "/nix/store/nix",
+                      "nix_version": "2.34.9", "nixos_version": "26.05",
+                      "system": "x86_64-linux", "experimental_features": ["nix-command", "flakes"]}
+    metadata = {"schema_version": 1, "kind": "heim_pc.nixos_build_metadata",
+                "source_revision": REVISION, "lock_sha256": LOCK_DIGEST,
+                "control_release_inputs": release_inputs,
+                "control_release_set": {"id": "nixos-executor-2026", "digest": sha256_json(release_inputs)},
+                "declared_capabilities": {"heimPc.day2Activation.enable": True},
+                "activation_authorized": False}
+    started = "2026-09-04T07:00:00Z"
+    start = int(datetime.fromisoformat(started.replace("Z", "+00:00")).timestamp())
+    native = {"schema_version": 2, "kind": "heim_pc.native_nix_build_receipt", "status": "success",
+              "identity_sha256": identity, "incarnation_id": "3" * 64,
+              "source_revision": REVISION, "source_ref": "refs/heads/main",
+              "source_authority": "observed-main", "lock_sha256": LOCK_DIGEST,
+              "nix_executable": nix, "policy_sha256": "4" * 64, "target": target,
+              "argv_sha256": sha256_json(argv), "started_at": started,
+              "finished_at": "2026-09-04T07:00:24Z",
+              "closure": {"system_closure": CLOSURE, "gc_root": link, "closure_size_bytes": 1,
+                          "nar_hash": "sha256-" + "A" * 43 + "=", "path_info_sha256": "5" * 64},
+              "available_bytes_before": 100 * 1024**3, "available_bytes_after": 99 * 1024**3,
+              "native_build_inputs": {"argv": argv, "budgets": {
+                  "mode": "shared-store-observed-growth", "minimum_free_bytes": 10 * 1024**3,
+                  "observed_growth_stop_bytes": 2 * 1024**3,
+                  "observed_growth_headroom_ceiling_bytes": 3 * 1024**3, "runtime_limit_seconds": 5400},
+                  "day2_metadata": {"sha256": sha256_json(metadata), "value": metadata}},
+              "activation_authorized": False,
+              "does_not_establish": ["execution_authority", "activation_authority",
+                  "per_build_store_quota", "daemon_cancellation_quiescence",
+                  "server_task_lease_binding", "canonical_day2_build_receipt"]}
+    task = "a" * 24
+    keys = sorted("path:" + str(path) for path in (producer.parent.parent, repo, state))
+    leases = [{"resource_key": key, "owner_id": "task:" + task,
+               "acquired_at_unix": start - 2, "updated_at_unix": start + 10,
+               "expires_at_unix": start + 100, "metadata_sha256": "6" * 64,
+               "metadata_integrity_valid": True, "task_binding_valid": True,
+               "reclaimed_from_owner": None, "purpose": "persistent task " + task}
+              for key in keys]
+    unit = f"grabowski-task-{task}-a1.service"
+    lifecycle = {"schema_version": 2, "kind": "grabowski_task_lifecycle_receipt",
+                 "task_id": task, "attempt": 1, "state": "completed", "unit": unit,
+                 "authoritative_unit": unit, "execution_backend": "systemd-user",
+                 "systemd_scope": "user", "execution_envelope_sha256": None,
+                 "argv_sha256": sha256_json(["python3", str(producer), "native-nix",
+                                             "--repo", str(repo), "--revision", REVISION,
+                                             "--ref", "refs/heads/main"]),
+                 "resource_keys": keys, "observed_at_unix": start + 41,
+                 "observation": {"state": "completed", "properties": {"Result": "success",
+                                                                         "ExecMainStatus": "0"}},
+                 "terminalization": {"kind": "grabowski_task_terminalization",
+                                     "recovery_status": "not_recovered",
+                                     "task_projection_sha256": "7" * 64,
+                                     "requested_resource_keys": keys, "revoked_resource_keys": keys,
+                                     "missing_resource_keys": [], "prior_leases": leases,
+                                     "prepared_at_unix": start + 40, "leases_revoked_at_unix": start + 40}}
+    _seal_native_lifecycle(lifecycle)
+    return native, lifecycle
+
+
+def test_native_canonical_receipt_and_facts_keep_observed_evidence():
+    from scripts import nixos_facts
+
+    native, lifecycle = _native_evidence_fixture()
+    result = managed_nix.make_native_build_receipt(native, lifecycle, copy.deepcopy(native))
+    assert result["schema_version"] == 2 and result["kind"] == managed_nix.BUILD_RECEIPT_KIND
+    assert result["profile"] == "native-nix"
+    assert result["budgets"] == native["native_build_inputs"]["budgets"]
+    assert result["leases_sha256"] == lifecycle["terminalization"]["prior_leases_sha256"]
+    assert result["native_evidence"]["native_receipt"] == native
+    assert "build_request_sha256" not in result
+    assert result["activation_authorized"] is False
+    assert result["effect_scope"] == "boot-critical"
+    assert validate_build_receipt(result) == result
+    assert nixos_facts.declared_facts_from_build_receipt(result)["binding"]["buildReceiptSha256"] == sha256_json(result)
+    with pytest.raises(ManagedNixError, match="next-boot"):
+        validate_authority(result, authority(result, mode="test"))
+    with pytest.raises(ManagedNixError, match="externally bound"):
+        validate_authority(result, authority(result), authority_sha256="0" * 64)
+    changed = copy.deepcopy(result)
+    changed["budgets"]["runtime_limit_seconds"] += 1
+    with pytest.raises(ManagedNixError, match="projection drifted"):
+        validate_build_receipt(changed)
+    with pytest.raises(nixos_facts.FactsError, match="projection drifted"):
+        nixos_facts.declared_facts_from_build_receipt(changed)
+
+
+@pytest.mark.parametrize("change", ["proof", "legacy", "argv", "metadata", "budget", "output"])
+def test_native_canonical_receipt_rejects_wrong_build_evidence(change):
+    native, lifecycle = _native_evidence_fixture()
+    output = None
+    if change == "proof":
+        native["source_authority"] = "proof-only"
+    elif change == "legacy":
+        native["schema_version"] = 1
+    elif change == "argv":
+        native["native_build_inputs"]["argv"][3] = "run"
+        native["argv_sha256"] = sha256_json(native["native_build_inputs"]["argv"])
+    elif change == "metadata":
+        native["native_build_inputs"]["day2_metadata"]["value"]["lock_sha256"] = "0" * 64
+        native["native_build_inputs"]["day2_metadata"]["sha256"] = sha256_json(
+            native["native_build_inputs"]["day2_metadata"]["value"])
+    elif change == "budget":
+        native["native_build_inputs"]["budgets"]["mode"] = "isolated-quota"
+    else:
+        output = {**native, "idempotent_readback": True}
+    with pytest.raises(ManagedNixError):
+        managed_nix.make_native_build_receipt(native, lifecycle, output or native)
+
+
+@pytest.mark.parametrize("change", ["argv", "missing", "foreign", "expired", "late", "unbound", "recovered", "digest"])
+def test_native_canonical_receipt_rejects_wrong_lifecycle_even_if_resealed(change):
+    native, lifecycle = _native_evidence_fixture()
+    terminal = lifecycle["terminalization"]
+    lease = terminal["prior_leases"][0]
+    if change == "argv":
+        lifecycle["argv_sha256"] = "0" * 64
+    elif change == "missing":
+        terminal["missing_resource_keys"] = [lease["resource_key"]]
+    elif change == "foreign":
+        lease["owner_id"] = "task:" + "b" * 24
+    elif change == "expired":
+        lease["expires_at_unix"] = terminal["prepared_at_unix"] - 1
+    elif change == "late":
+        lease["acquired_at_unix"] += 3
+    elif change == "unbound":
+        lease["task_binding_valid"] = False
+    elif change == "recovered":
+        terminal["recovery_status"] = "recovered_legacy_row_first"
+    _seal_native_lifecycle(lifecycle)
+    if change == "digest":
+        terminal["prior_leases_sha256"] = "0" * 64
+    with pytest.raises(ManagedNixError):
+        managed_nix.make_native_build_receipt(native, lifecycle, native)
+
+
+def test_native_fractional_finish_in_terminalization_second():
+    native, lifecycle = _native_evidence_fixture()
+    native["finished_at"] = "2026-09-04T07:00:24.500000Z"
+    terminal = lifecycle["terminalization"]
+    terminal["prepared_at_unix"] -= 16
+    terminal["leases_revoked_at_unix"] -= 16
+    lifecycle["observed_at_unix"] -= 16
+    _seal_native_lifecycle(lifecycle)
+    result = managed_nix.make_native_build_receipt(native, lifecycle, native)
+    assert validate_build_receipt(result) == result
+
+    # A finish in the next second is not explained by precision loss.
+    native["finished_at"] = "2026-09-04T07:00:25.000001Z"
+    with pytest.raises(ManagedNixError, match="lifecycle times disagree"):
+        managed_nix.make_native_build_receipt(native, lifecycle, native)
+
+    # Exact producer ordering still holds within a single second.
+    native["started_at"] = "2026-09-04T07:00:24.900000Z"
+    native["finished_at"] = "2026-09-04T07:00:24.500000Z"
+    with pytest.raises(ManagedNixError, match="lifecycle times disagree"):
+        managed_nix.make_native_build_receipt(native, lifecycle, native)
+
+    # Expiry at the revocation second still fails closed.
+    native["started_at"] = "2026-09-04T07:00:00Z"
+    terminal["prior_leases"][0]["expires_at_unix"] = terminal["leases_revoked_at_unix"]
+    _seal_native_lifecycle(lifecycle)
+    with pytest.raises(ManagedNixError, match="lease snapshot"):
+        managed_nix.make_native_build_receipt(native, lifecycle, native)
+
+
+def test_native_profile_policy_drift_fails_closed(tmp_path, monkeypatch):
+    candidate = copy.deepcopy(MANAGED_DEPLOYMENT_CONTRACT)
+    candidate["build"]["native_receipt"]["effect_scope"] = "normal"
+    path = tmp_path / "contract-v1.json"
+    path.write_text(json.dumps(candidate))
+    monkeypatch.setattr(managed_nix, "_CONTRACT_PATH", path)
+    with pytest.raises(RuntimeError, match="native build receipt profile"):
+        managed_nix._load_managed_contract()

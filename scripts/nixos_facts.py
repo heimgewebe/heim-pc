@@ -100,7 +100,18 @@ def declared_facts_from_build_receipt(receipt: Mapping[str, Any]) -> dict[str, A
 
     if not isinstance(receipt, Mapping):
         raise FactsError("build receipt must be an object")
-    if receipt.get("schema_version") != 1 or receipt.get("kind") != BUILD_RECEIPT_KIND:
+    if type(receipt.get("schema_version")) is int and receipt["schema_version"] == 2:
+        # The native profile carries its original build/lifecycle evidence.
+        # Revalidate it before deriving declared (never runtime) facts.
+        if __package__:
+            from . import managed_nix
+        else:
+            import managed_nix
+        try:
+            receipt = managed_nix.validate_build_receipt(receipt)
+        except managed_nix.ManagedNixError as exc:
+            raise FactsError(f"invalid native managed NixOS build receipt: {exc}") from exc
+    elif receipt.get("schema_version") != 1 or receipt.get("kind") != BUILD_RECEIPT_KIND:
         raise FactsError("unsupported managed NixOS build receipt")
     if receipt.get("effect_class") != "build":
         raise FactsError("declared facts require a build-effect receipt")

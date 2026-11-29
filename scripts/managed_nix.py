@@ -221,6 +221,15 @@ _SUPPORTED_BUILD_SOURCE_CONTEXT_FIELDS = frozenset(
 _SUPPORTED_STORE_ROOT = "/nix/store"
 _SUPPORTED_SYSTEM_NAME_PREFIX = "nixos-system-heim-pc-"
 _SUPPORTED_NIX_BASE32_ALPHABET = "0123456789abcdfghijklmnpqrsvwxyz"
+_SUPPORTED_NATIVE_RECEIPT_FIELDS = frozenset({
+    "schema_version", "kind", "profile", "effect_class", "result", "repository",
+    "source_revision", "control_release_set", "nix_inputs_sha256", "budgets",
+    "leases_sha256", "effect_scope", "system_closure", "declared_capabilities",
+    "native_evidence", "activation_authorized",
+})
+_SUPPORTED_NATIVE_EVIDENCE_FIELDS = frozenset({
+    "native_receipt", "task_lifecycle", "managed_output_sha256",
+})
 _SUPPORTED_BUILD_EFFECT_CLASS = "build"
 _SUPPORTED_BUILD_REQUEST_KIND = "heim_pc.nixos_build_request"
 _SUPPORTED_BUILD_RECEIPT_KIND = "heim_pc.nixos_build_receipt"
@@ -377,7 +386,7 @@ def _load_managed_contract() -> dict[str, Any]:
                 "receipt_requires", "request_digest_semantics",
                 "request_digest_excludes_derived_fields", "activation_authorized",
                 "receipt_validation_establishes", "declared_capabilities_schema",
-                "budget_policy",
+                "budget_policy", "native_receipt",
             }
         ),
     )
@@ -423,6 +432,25 @@ def _load_managed_contract() -> dict[str, Any]:
         raise _contract_error("build request digest must exclude only derived effect_scope")
     if _contract_bool(build.get("activation_authorized"), "build.activation_authorized"):
         raise _contract_error("build receipts must not authorize activation")
+
+    native = _require_contract_object(
+        build.get("native_receipt"), "build.native_receipt",
+        keys=frozenset({"schema_version", "profile", "source_authority", "budget_mode",
+                        "effect_scope", "activation_authorized", "receipt_fields",
+                        "evidence_fields", "receipt_validation_establishes"}),
+    )
+    if (_contract_int(native["schema_version"], "native.schema_version") != 2
+            or native["profile"] != "native-nix"
+            or native["source_authority"] != "observed-main"
+            or native["budget_mode"] != "shared-store-observed-growth"
+            or native["effect_scope"] != "boot-critical"
+            or _contract_bool(native["activation_authorized"], "native.activation_authorized")
+            or set(_contract_strings(native["receipt_fields"], "native.receipt_fields"))
+               != _SUPPORTED_NATIVE_RECEIPT_FIELDS
+            or set(_contract_strings(native["evidence_fields"], "native.evidence_fields"))
+               != _SUPPORTED_NATIVE_EVIDENCE_FIELDS):
+        raise _contract_error("native build receipt profile contains unsupported policy drift")
+    _contract_string(native["receipt_validation_establishes"], "native.receipt_validation_establishes")
 
     activation = _require_contract_object(
         root.get("activation"),
@@ -1184,10 +1212,220 @@ def make_build_receipt(
     }
 
 
+def _native_uint(value: Any, name: str) -> int:
+    if type(value) is not int or value < 0:
+        raise ManagedNixError(f"{name} must be a non-negative integer")
+    return value
+
+
+def _project_native_build_receipt(evidence: Mapping[str, Any]) -> dict[str, Any]:
+    """Project actual native build and terminal task observations, without effects.
+
+    Like the v1 validator, this proves internal consistency, not authenticity
+    of caller-supplied evidence. The trusted successor owns that boundary.
+    """
+    _require_exact_keys(evidence, _SUPPORTED_NATIVE_EVIDENCE_FIELDS, "native evidence")
+    native = _require_object(evidence.get("native_receipt"), "native receipt")
+    lifecycle = _require_object(evidence.get("task_lifecycle"), "task lifecycle")
+    _require_exact_keys(native, frozenset({
+        "schema_version", "kind", "status", "identity_sha256", "incarnation_id",
+        "source_revision", "source_ref", "source_authority", "lock_sha256",
+        "nix_executable", "policy_sha256", "target", "argv_sha256", "started_at",
+        "finished_at", "closure", "available_bytes_before", "available_bytes_after",
+        "native_build_inputs", "activation_authorized", "does_not_establish",
+    }), "native producer receipt")
+    if (type(native["schema_version"]) is not int or native["schema_version"] != 2
+            or native["kind"] != "heim_pc.native_nix_build_receipt"
+            or native["status"] != "success"
+            or native["source_ref"] != "refs/heads/main"
+            or native["source_authority"] != "observed-main"
+            or native["activation_authorized"] is not False):
+        raise ManagedNixError("native receipt requires successful observed-main v2 evidence")
+    revision = _require_revision(native["source_revision"])
+    lock = _require_sha256(native["lock_sha256"], "native lock")
+    identity = _require_sha256(native["identity_sha256"], "native identity")
+    _require_sha256(native["incarnation_id"], "native incarnation")
+    _require_sha256(native["policy_sha256"], "native policy")
+    output_digest = _require_sha256(evidence["managed_output_sha256"], "managed output")
+    if output_digest != sha256_json(native):
+        raise ManagedNixError("managed task output does not equal native build receipt")
+
+    closure = _require_object(native["closure"], "native closure")
+    _require_exact_keys(closure, frozenset({"system_closure", "gc_root",
+                        "closure_size_bytes", "nar_hash", "path_info_sha256"}), "native closure")
+    system = _require_closure(closure["system_closure"])
+    if _native_uint(closure["closure_size_bytes"], "closure size") == 0:
+        raise ManagedNixError("native closure size must be positive")
+    _require_sha256(closure["path_info_sha256"], "native path info")
+    if not isinstance(closure["nar_hash"], str) or not re.fullmatch(r"sha256-[A-Za-z0-9+/]{43}=", closure["nar_hash"]):
+        raise ManagedNixError("native NAR hash is invalid")
+    link = PurePosixPath(_require_canonical_string(closure["gc_root"], "native GC root"))
+    if (len(link.parents) < 7 or link.as_posix() != closure["gc_root"]
+            or not link.is_absolute() or ".." in link.parts):
+        raise ManagedNixError("native GC root is not canonical")
+    home = link.parents[6]
+    if home.parent != PurePosixPath("/home") or link != home / ".local/state/heim-pc/managed-builds/native-nix/roots" / identity:
+        raise ManagedNixError("native GC root is not identity-bound")
+    producer = home / ".local/lib/heim-pc/managed-build/scripts/managed_build.py"
+    repository = home / "repos/heim-pc"
+    state = link.parent.parent
+    inputs = _require_object(native["native_build_inputs"], "native build inputs")
+    _require_exact_keys(inputs, frozenset({"argv", "budgets", "day2_metadata"}), "native build inputs")
+    target = "nixosConfigurations.heim-pc-seagate-grabowski-headless-candidate.config.system.build.toplevel"
+    nix = native["nix_executable"]
+    if (native["target"] != target or not isinstance(nix, str)
+            or not re.fullmatch(r"/nix/store/[0-9abcdfghijklmnpqrsvwxyz]{32}-nix-[A-Za-z0-9._+-]+/bin/nix", nix)):
+        raise ManagedNixError("native executable or target is not the fixed system build")
+    argv = [nix, "--store", "daemon", "build", "--no-update-lock-file",
+            "--no-write-lock-file", "--option", "accept-flake-config", "false",
+            "--option", "allow-import-from-derivation", "false", "--option", "builders", "",
+            "--option", "max-jobs", "2", "--out-link", str(link), "--print-out-paths",
+            "git+https://github.com/heimgewebe/heim-pc.git?ref=refs%2Fheads%2Fmain&rev="
+            + revision + "&dir=nixos/system#" + target]
+    if inputs["argv"] != argv or native["argv_sha256"] != sha256_json(argv):
+        raise ManagedNixError("native build argv does not match the fixed profile")
+    budgets = _require_object(inputs["budgets"], "native budgets")
+    _require_exact_keys(budgets, frozenset({"mode", "minimum_free_bytes",
+                        "observed_growth_stop_bytes", "observed_growth_headroom_ceiling_bytes",
+                        "runtime_limit_seconds"}), "native budgets")
+    minimum, stop, headroom, runtime = [
+        _native_uint(budgets[key], key) for key in ("minimum_free_bytes",
+        "observed_growth_stop_bytes", "observed_growth_headroom_ceiling_bytes", "runtime_limit_seconds")]
+    if (budgets["mode"] != "shared-store-observed-growth" or minimum < 1024**3
+            or not 0 < stop < headroom or runtime == 0
+            or _native_uint(native["available_bytes_before"], "admission free bytes") < minimum + headroom):
+        raise ManagedNixError("native shared-store budget or admission is inconsistent")
+    _native_uint(native["available_bytes_after"], "final free bytes")
+
+    projection = _require_object(inputs["day2_metadata"], "native Day2 metadata")
+    _require_exact_keys(projection, frozenset({"sha256", "value"}), "native metadata envelope")
+    metadata = _require_object(projection["value"], "native metadata")
+    _require_exact_keys(metadata, frozenset({"schema_version", "kind", "source_revision",
+                        "lock_sha256", "control_release_inputs", "control_release_set",
+                        "declared_capabilities", "activation_authorized"}), "native metadata")
+    if (type(metadata["schema_version"]) is not int or metadata["schema_version"] != 1
+            or metadata["kind"] != "heim_pc.nixos_build_metadata"
+            or metadata["source_revision"] != revision or metadata["lock_sha256"] != lock
+            or metadata["activation_authorized"] is not False
+            or projection["sha256"] != sha256_json(metadata)):
+        raise ManagedNixError("native closure metadata binding is invalid")
+    release = _require_control_release(metadata["control_release_set"])
+    release_inputs = _require_object(metadata["control_release_inputs"], "native release inputs")
+    _require_exact_keys(release_inputs, frozenset({"source_revision", "lock_sha256",
+                        "trust_contract_sha256", "nix_package", "nix_version", "nixos_version",
+                        "system", "experimental_features"}), "native release inputs")
+    _require_sha256(release_inputs["trust_contract_sha256"], "native trust contract")
+    if (release_inputs["source_revision"] != revision or release_inputs["lock_sha256"] != lock
+            or release["digest"] != sha256_json(release_inputs)):
+        raise ManagedNixError("native control release binding is invalid")
+    capabilities = _require_object(metadata["declared_capabilities"], "native capabilities")
+    if not capabilities or capabilities.get("heimPc.day2Activation.enable") is not True:
+        raise ManagedNixError("native Day2 capability declaration missing")
+
+    task = lifecycle.get("task_id")
+    attempt = lifecycle.get("attempt")
+    if (not isinstance(task, str) or not re.fullmatch(r"[0-9a-f]{24}", task)
+            or type(attempt) is not int or attempt < 1
+            or type(lifecycle.get("schema_version")) is not int or lifecycle["schema_version"] != 2
+            or lifecycle.get("kind") != "grabowski_task_lifecycle_receipt"
+            or lifecycle.get("state") != "completed"):
+        raise ManagedNixError("native build requires completed task lifecycle evidence")
+    unit = f"grabowski-task-{task}-a{attempt}.service"
+    task_argv = ["python3", str(producer), "native-nix", "--repo", str(repository),
+                 "--revision", revision, "--ref", "refs/heads/main"]
+    if (lifecycle.get("unit") != unit or lifecycle.get("authoritative_unit") != unit
+            or lifecycle.get("execution_backend") != "systemd-user"
+            or lifecycle.get("systemd_scope") != "user"
+            or lifecycle.get("argv_sha256") != sha256_json(task_argv)
+            or lifecycle.get("receipt_sha256") != sha256_json({
+                k: v for k, v in lifecycle.items() if k != "receipt_sha256"})):
+        raise ManagedNixError("native task lifecycle identity or digest mismatch")
+    observation = _require_object(lifecycle.get("observation"), "task observation")
+    properties = _require_object(observation.get("properties"), "task properties")
+    if (lifecycle.get("observation_sha256") != sha256_json(observation)
+            or observation.get("state") != "completed"
+            or properties.get("Result") != "success" or properties.get("ExecMainStatus") != "0"):
+        raise ManagedNixError("native task success observation is invalid")
+    terminal = _require_object(lifecycle.get("terminalization"), "task terminalization")
+    keys = sorted(["path:" + str(producer.parent.parent), "path:" + str(state),
+                   "path:" + str(repository)])
+    leases = terminal.get("prior_leases")
+    if (terminal.get("kind") != "grabowski_task_terminalization"
+            or terminal.get("recovery_status") != "not_recovered"
+            or lifecycle.get("resource_keys") != keys
+            or terminal.get("requested_resource_keys") != keys
+            or terminal.get("revoked_resource_keys") != keys
+            or terminal.get("missing_resource_keys") != []
+            or not isinstance(leases, list) or len(leases) != len(keys)
+            or terminal.get("prior_leases_sha256") != sha256_json(leases)
+            or terminal.get("requested_resource_keys_sha256") != sha256_json(keys)):
+        raise ManagedNixError("native task lease set is incomplete or inconsistent")
+    prepared = _native_uint(terminal.get("prepared_at_unix"), "terminalization time")
+    revoked = _native_uint(terminal.get("leases_revoked_at_unix"), "lease revocation time")
+    observed = _native_uint(lifecycle.get("observed_at_unix"), "task receipt time")
+    start = _parse_time(native["started_at"], "native start").timestamp()
+    finish = _parse_time(native["finished_at"], "native finish").timestamp()
+    # Producer timestamps retain fractional seconds; lifecycle timestamps are
+    # truncated Unix seconds. Compare across the boundary at common precision.
+    if not (start <= finish and int(finish) <= prepared <= revoked <= observed):
+        raise ManagedNixError("native build and task lifecycle times disagree")
+    for key, raw in zip(keys, leases):
+        lease = _require_object(raw, "prior lease")
+        acquired = _native_uint(lease.get("acquired_at_unix"), "lease acquisition")
+        expires = _native_uint(lease.get("expires_at_unix"), "lease expiry")
+        updated = _native_uint(lease.get("updated_at_unix"), "lease update")
+        _require_sha256(lease.get("metadata_sha256"), "lease metadata")
+        if (lease.get("resource_key") != key or lease.get("owner_id") != "task:" + task
+                or lease.get("metadata_integrity_valid") is not True
+                or lease.get("task_binding_valid") is not True
+                or not acquired <= start or not acquired <= updated <= prepared
+                or expires <= revoked):
+            raise ManagedNixError("native lease snapshot does not cover the observed build")
+    transition = {key: terminal.get(key) for key in (
+        "kind", "task_projection_sha256", "requested_resource_keys_sha256",
+        "prior_leases_sha256", "revoked_resource_keys", "missing_resource_keys",
+        "prepared_at_unix", "leases_revoked_at_unix", "recovery_status")}
+    _require_sha256(transition["task_projection_sha256"], "task projection")
+    transition.update(schema_version=1, task_id=task, attempt=attempt,
+                      lease_owner_id="task:" + task, terminal_state="completed",
+                      observation_sha256=lifecycle["observation_sha256"])
+    if terminal.get("transition_sha256") != sha256_json(transition):
+        raise ManagedNixError("native task terminalization digest mismatch")
+    return {
+        "schema_version": 2, "kind": BUILD_RECEIPT_KIND, "profile": "native-nix",
+        "effect_class": "build", "result": "succeeded", "repository": "heimgewebe/heim-pc",
+        "source_revision": revision, "control_release_set": release,
+        "nix_inputs_sha256": sha256_json({"flake.lock": lock}), "budgets": budgets,
+        "leases_sha256": terminal["prior_leases_sha256"], "effect_scope": "boot-critical",
+        "system_closure": system, "declared_capabilities": capabilities,
+        "native_evidence": _copy_json(dict(evidence), "native evidence"),
+        "activation_authorized": False,
+    }
+
+
+def make_native_build_receipt(
+    native: Mapping[str, Any], lifecycle: Mapping[str, Any], managed_output: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Compile the native profile from trusted successor observations, not a fictional v1 request."""
+    if canonical_json(dict(native)) != canonical_json(dict(managed_output)):
+        raise ManagedNixError("managed task output does not equal native build receipt")
+    return _project_native_build_receipt({
+        "native_receipt": dict(native), "task_lifecycle": dict(lifecycle),
+        "managed_output_sha256": sha256_json(dict(managed_output)),
+    })
+
+
 def validate_build_receipt(receipt: Mapping[str, Any]) -> dict[str, Any]:
     """Validate receipt shape/internal consistency, not producer authenticity."""
     if not isinstance(receipt, Mapping):
         raise ManagedNixError("build receipt must be an object")
+    if type(receipt.get("schema_version")) is int and receipt["schema_version"] == 2:
+        _require_exact_keys(receipt, _SUPPORTED_NATIVE_RECEIPT_FIELDS, "native build receipt")
+        projected = _project_native_build_receipt(
+            _require_object(receipt.get("native_evidence"), "native evidence"))
+        if canonical_json(dict(receipt)) != canonical_json(projected):
+            raise ManagedNixError("native build receipt projection drifted")
+        return projected
     _require_exact_keys(receipt, _BUILD_RECEIPT_KEYS, "build receipt")
     _require_contract_version(receipt.get("schema_version"))
     if receipt.get("kind") != BUILD_RECEIPT_KIND:
@@ -2342,6 +2580,10 @@ def build_parser() -> argparse.ArgumentParser:
     source.add_argument("--observed-source-revision", required=True)
     receipt = sub.add_parser("validate-build-receipt")
     receipt.add_argument("receipt", type=Path)
+    native = sub.add_parser("compile-native-build-receipt")
+    native.add_argument("native_receipt", type=Path)
+    native.add_argument("task_lifecycle", type=Path)
+    native.add_argument("managed_output", type=Path)
     activation = sub.add_parser("validate-activation")
     activation.add_argument("build_receipt", type=Path)
     activation.add_argument("authority", type=Path)
@@ -2410,6 +2652,9 @@ def main(argv: list[str] | None = None) -> int:
             )
         elif args.command == "validate-build-receipt":
             result = validate_build_receipt(_load(args.receipt))
+        elif args.command == "compile-native-build-receipt":
+            result = make_native_build_receipt(_load(args.native_receipt),
+                                               _load(args.task_lifecycle), _load(args.managed_output))
         elif args.command == "validate-activation":
             result = validate_activation_authority(
                 _load(args.build_receipt),
