@@ -1856,8 +1856,16 @@ PY
         trust-zones = import ./tests/trust-zones.nix { inherit pkgs; };
       };
 
-      devShells.${system}.default = pkgs.mkShell {
-        packages = with pkgs; [ git gh nodejs python3 rustc cargo jq ripgrep ];
+      devShells.${system} = {
+        default = pkgs.mkShell {
+          packages = with pkgs; [ git gh nodejs python3 rustc cargo jq ripgrep ];
+        };
+
+        # On-demand profiling, pinned by the same root lock. Do not enlarge the
+        # normal development shell or the booted host closure.
+        diagnostics = pkgs.mkShell {
+          packages = with pkgs; [ py-spy python3Packages.memray gdb perf bpftrace ];
+        };
       };
     };
 }
