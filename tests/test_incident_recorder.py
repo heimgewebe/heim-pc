@@ -144,6 +144,103 @@ class IncidentRecorderTests(unittest.TestCase):
             p.chmod(0o666)
             self.assertEqual(rec.history_samples(p)[1], "memory_history_unreadable")
 
+    def test_kernel_oom_victim_only_and_no_raw_message(self):
+        victim = {"_TRANSPORT": "kernel", "_BOOT_ID": BOOT, "__CURSOR": "kernel-cursor",
+                  "__REALTIME_TIMESTAMP": str((NOW - 20) * 1_000_000),
+                  "MESSAGE": "Out of memory: Killed process 123 (private process) total-vm:99kB, anon-rss:42kB, file-rss:3kB, shmem-rss:0kB"}
+        e = rec.oom_event_from_row(victim)
+        self.assertEqual(e["event_type"], "oom_kill")
+        self.assertEqual(e["victim_pid"], 123)
+        self.assertEqual(e["constraint"], "non_memcg_or_unknown")
+        self.assertEqual(e["victim_rss"], {"anon_rss_bytes": 43008, "file_rss_bytes": 3072, "shmem_rss_bytes": 0})
+        self.assertNotIn("private process", json.dumps(e))
+        self.assertNotIn("kernel-cursor", json.dumps(e))
+        fake = rec.oom_event_from_row({**victim, "MESSAGE": "Out of memory: Killed process 123 (anon-rss:9kB)"})
+        self.assertEqual(fake["victim_rss"], {})
+        self.assertIsNone(rec.oom_event_from_row({**victim, "_TRANSPORT": "journal"}))
+        self.assertIsNone(rec.oom_event_from_row({**victim, "MESSAGE": "oom-kill:constraint=CONSTRAINT_NONE"}))
+        self.assertIsNone(rec.oom_event_from_row({**victim, "MESSAGE": "Out of memory: Killed process 0 (bad)"}))
+        c = rec.oom_event_from_row({**victim, "MESSAGE": victim["MESSAGE"].replace("Out of memory", "Memory cgroup out of memory")})
+        self.assertEqual(c["constraint"], "memory_cgroup")
+
+    def test_kernel_scan_retains_newest_and_explicit_gaps(self):
+        rows = [{"_TRANSPORT": "kernel", "_BOOT_ID": BOOT, "__CURSOR": f"c{i}",
+                 "__REALTIME_TIMESTAMP": str((NOW - 20) * 1_000_000 + i),
+                 "MESSAGE": f"Out of memory: Killed process {i+1} (test)"}
+                for i in reversed(range(rec.MAX_SCAN + 1))]
+        events, gaps, invalid = rec.parse_oom_scan("\n".join(map(json.dumps, rows)), NOW - 60, NOW)
+        self.assertEqual(len(events), rec.MAX_SCAN)
+        self.assertEqual(events[0]["victim_pid"], rec.MAX_SCAN + 1)
+        self.assertEqual(events[-1]["victim_pid"], 2)
+        self.assertEqual(gaps, ["scan_limit_reached"])
+        self.assertEqual(invalid, 0)
+        events, gaps, invalid = rec.parse_oom_scan("{bad", NOW - 60, NOW)
+        self.assertEqual((events, gaps, invalid), ([], ["invalid_metadata"], 1))
+
+    def test_kernel_query_failure_does_not_block_systemd_or_advance_checkpoint(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            root.chmod(0o750)
+            p = root / "incidents.json"
+            system = subprocess.CompletedProcess([], 0, json.dumps(row()), "")
+            empty = subprocess.CompletedProcess([], 1, "", "")
+            error = subprocess.CompletedProcess([], 1, "", "journal access failed")
+            with patch.object(rec.subprocess, "run", side_effect=[system, empty]):
+                rec.run(root, root / "missing", "/bin/journalctl", 1000, now=NOW)
+            self.assertEqual(rec.read_state(p)["last_oom_scan"], NOW)
+            system2 = subprocess.CompletedProcess([], 0, json.dumps(row(2)), "")
+            with patch.object(rec.subprocess, "run", side_effect=[system2, error]):
+                scan = rec.run(root, root / "missing", "/bin/journalctl", 1000, now=NOW + 60)
+            state = rec.read_state(p)
+            self.assertEqual(scan["new_events"], 1)
+            self.assertFalse(scan["kernel_oom"]["query_succeeded"])
+            self.assertIn("kernel_oom:query_failed", scan["gaps"])
+            self.assertEqual(state["last_oom_scan"], NOW)
+            self.assertEqual(state["last_scan"]["until_unix"], NOW + 60)
+            self.assertEqual(len(state["events"]), 2)
+            with patch.object(rec.subprocess, "run", side_effect=[system2, subprocess.TimeoutExpired("journalctl", 6)]):
+                rec.run(root, root / "missing", "/bin/journalctl", 1000, now=NOW + 120)
+            self.assertEqual(rec.read_state(p)["last_oom_scan"], NOW)
+
+    def test_kernel_warning_preserves_checkpoint_and_reports_gap(self):
+        warning = subprocess.CompletedProcess([], 0, "", "journal diagnostic")
+        with patch.object(rec.subprocess, "run", return_value=warning):
+            events, scan, checkpoint = rec.scan_kernel_oom("/journalctl", NOW - 60, NOW)
+        self.assertEqual(events, [])
+        self.assertIn("journal_diagnostic", scan["gaps"])
+        self.assertEqual(checkpoint, NOW - 60)
+
+    def test_kernel_event_correlates_and_deduplicates_in_existing_state(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            root.chmod(0o750)
+            p = root / "incidents.json"
+            history = root / "history"
+            from datetime import datetime, timezone
+            sample = {"schema_version": 1, "runtime_identity": {"boot_id": BOOT},
+                      "observed_at": datetime.fromtimestamp(NOW - 25, timezone.utc).isoformat(),
+                      "observation_complete": True}
+            history.write_text(json.dumps(sample) + "\n")
+            old = rec.update(initial(), [], [], None, NOW - 120, NOW - 60, [], 0)
+            old.pop("last_oom_scan")  # schema-v1 state from previous release
+            rec.write_state(p, old)
+            kernel = subprocess.CompletedProcess([], 0, json.dumps({
+                "_TRANSPORT": "kernel", "_BOOT_ID": BOOT, "__CURSOR": "oom-cursor",
+                "__REALTIME_TIMESTAMP": str((NOW - 20) * 1000000),
+                "MESSAGE": "Memory cgroup out of memory: Killed process 123 (private)"}), "")
+            system = subprocess.CompletedProcess([], 0, "", "")
+            with patch.object(rec.subprocess, "run", side_effect=[system, kernel]):
+                rec.run(root, history, "/bin/journalctl", 1000, now=NOW)
+            state = rec.read_state(p)
+            self.assertEqual(len(state["events"]), 1)
+            e = state["events"][0]
+            self.assertEqual(e["memory_context"]["status"], "preceding_sample")
+            self.assertEqual(e["memory_context"]["age_us"], 5000000)
+            self.assertEqual(state["last_oom_scan"], NOW)
+            with patch.object(rec.subprocess, "run", side_effect=[system, kernel]):
+                scan = rec.run(root, history, "/bin/journalctl", 1000, now=NOW + 30)
+            self.assertEqual(scan["new_events"], 0)
+
     def test_journal_query_uses_allowlist_and_separate_manager_match(self):
         args = rec.journal_args("/journalctl", 1000, 1, 2)
         self.assertIn("_PID=1", args)
