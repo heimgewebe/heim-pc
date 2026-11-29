@@ -6,6 +6,45 @@ let
   deploymentContractSource = ../../deployment/contract-v1.json;
   persistentPromotionContractSource = ../../deployment/persistent-promotion-v2.json;
   runtimeExecutorContractSource = ../../deployment/runtime-executor-v1.json;
+  # Declare what this exact target was evaluated with, not the state of
+  # running hardware. The existing lock and trust contract remain authorities;
+  # a source revision binds the selected module graph and non-flake pins.
+  releaseInputs = {
+    source_revision = config.system.configurationRevision;
+    lock_sha256 = builtins.hashFile "sha256" ../../../flake.lock;
+    trust_contract_sha256 = builtins.hashFile "sha256" ../../production/trust-contract-v1.json;
+    nix_package = toString config.nix.package;
+    nix_version = lib.getVersion config.nix.package;
+    nixos_version = config.system.nixos.version;
+    system = pkgs.stdenv.hostPlatform.system;
+    experimental_features = config.nix.settings.experimental-features or null;
+  };
+  buildMetadata = {
+    schema_version = 1;
+    kind = "heim_pc.nixos_build_metadata";
+    source_revision = releaseInputs.source_revision;
+    lock_sha256 = releaseInputs.lock_sha256;
+    control_release_inputs = releaseInputs;
+    control_release_set = {
+      id = "nixos-executor-2026";
+      digest = builtins.hashString "sha256" (builtins.toJSON releaseInputs);
+    };
+    # Use actual NixOS option names, rather than a second hardware taxonomy.
+    # These are declarations, not live capability or readiness observations.
+    declared_capabilities = {
+      "heimPc.day2Activation.enable" = cfg.enable;
+      "heimPc.grabowskiProduction.enable" =
+        lib.attrByPath [ "heimPc" "grabowskiProduction" "enable" ] null config;
+      "services.openssh.enable" = config.services.openssh.enable;
+      "services.tailscale.enable" = config.services.tailscale.enable;
+      "services.pipewire.enable" = config.services.pipewire.enable;
+      "boot.loader.systemd-boot.enable" = config.boot.loader.systemd-boot.enable;
+      "virtualisation.podman.enable" = config.virtualisation.podman.enable;
+      "virtualisation.docker.enable" = config.virtualisation.docker.enable;
+      "services.xserver.videoDrivers" = config.services.xserver.videoDrivers;
+    };
+    activation_authorized = false;
+  };
   bundle = pkgs.runCommand "heim-pc-nixos-day2-activation-executor" {
     nativeBuildInputs = [ pkgs.makeWrapper ];
   } ''
@@ -33,6 +72,9 @@ in
 
     environment.etc."heim-pc/nixos-day2-runtime-executor-contract.json".source =
       runtimeExecutorContractSource;
+
+    environment.etc."heim-pc/nixos-day2-build-metadata.json".text =
+      builtins.toJSON buildMetadata;
 
     # These directories are intentionally root-only. The executor can stage
     # exact hash-bound request bundles within the existing privileged scope.
