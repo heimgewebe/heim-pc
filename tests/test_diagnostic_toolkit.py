@@ -59,6 +59,29 @@ def recorder(profile):
     return json.loads(result.stdout)
 
 
+def smart_export(profile):
+    expr = (
+        "c: { enabled = c.services.smartd.enable; "
+        "opts = c.services.smartd.extraOptions; "
+        "autodetect = c.services.smartd.autodetect; "
+        "autodetected = c.services.smartd.defaults.autodetected; "
+        "umask = c.systemd.services.smartd.serviceConfig.UMask or null; "
+        "tmpfiles = c.systemd.tmpfiles.rules; "
+        "rotation = c.services.logrotate.settings.heim-pc-smartd or null; "
+        "rotateEnabled = c.services.logrotate.enable; "
+        "operatorOnly = !(builtins.elem \"grabowski\" c.users.users.alex.extraGroups); }"
+    )
+    result = subprocess.run(
+        [
+            "nix", "--extra-experimental-features", "nix-command flakes",
+            "eval", "--offline", "--json", "--apply", expr,
+            f"./nixos/system#nixosConfigurations.{profile}.config",
+        ],
+        cwd=ROOT, capture_output=True, text=True, timeout=120, check=True,
+    )
+    return json.loads(result.stdout)
+
+
 @unittest.skipUnless(
     os.environ.get("HEIM_PC_DIAGNOSTIC_NIX_TEST") == "1",
     "opt-in evaluation of locked NixOS profiles",
@@ -79,6 +102,29 @@ class DiagnosticToolkitTest(unittest.TestCase):
     def test_vm_does_not_inherit_memory_recorder(self):
         actual = recorder(VM)
         self.assertFalse(actual["service"] or actual["timer"])
+
+    def test_native_smart_export_is_bounded_and_operator_read_only(self):
+        actual = smart_export(PHYSICAL)
+        self.assertTrue(actual["enabled"] and actual["autodetect"])
+        self.assertEqual(actual["autodetected"], "-a -n standby")
+        self.assertIn("--attributelog=/var/log/heim-pc-smartd/", actual["opts"])
+        self.assertEqual(actual["umask"], "0027")
+        self.assertIn("d /var/log/heim-pc-smartd 2750 root grabowski -", actual["tmpfiles"])
+        self.assertTrue(actual["operatorOnly"] and actual["rotateEnabled"])
+        rotation = actual["rotation"]
+        self.assertEqual(rotation["files"], "/var/log/heim-pc-smartd/*.csv")
+        self.assertEqual(rotation["frequency"], "daily")
+        self.assertEqual(rotation["rotate"], 7)
+        self.assertEqual(rotation["maxsize"], "1M")
+        self.assertEqual(rotation["maxage"], 14)
+        self.assertTrue(rotation["compress"] and rotation["missingok"])
+        self.assertFalse(rotation["create"])
+
+    def test_vm_does_not_inherit_smart_export(self):
+        actual = smart_export(VM)
+        self.assertNotIn("--attributelog=/var/log/heim-pc-smartd/", actual["opts"])
+        self.assertIsNone(actual["rotation"])
+        self.assertFalse(any("/var/log/heim-pc-smartd" in rule for rule in actual["tmpfiles"]))
 
     def test_vm_does_not_inherit_physical_diagnostic_payload(self):
         actual = packages(VM)

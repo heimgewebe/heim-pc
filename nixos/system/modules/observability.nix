@@ -2,6 +2,11 @@
 let
   persistentBtrfs = builtins.hasAttr "/persist" config.fileSystems
     && config.fileSystems."/persist".fsType == "btrfs";
+  # Reuse the already privileged smartd (7.5 supports NVMe attribute logs).
+  # No new device ioctl authority, polling process, or user group membership.
+  smartExport = persistentBtrfs && config.services.smartd.enable
+    && builtins.hasAttr "grabowski" config.users.groups;
+  smartLogDir = "/var/log/heim-pc-smartd";
   journalLimits = {
     # At the observed user-journal volume, 1 GiB retained only two days of
     # history, losing kernel evidence needed for storage-error diagnosis.
@@ -28,6 +33,30 @@ in
     hyperfine nix-diff nvd nix-output-monitor
     sqlite
   ]);
+
+  # smartd appends native per-device attributes at its existing check interval.
+  # The setgid directory and daemon umask keep root-owned logs readable only
+  # by the existing operator group. Ordinary user tasks remain excluded.
+  services.smartd.extraOptions = lib.mkIf smartExport [
+    "--attributelog=${smartLogDir}/"
+  ];
+  systemd.services.smartd.serviceConfig.UMask = lib.mkIf smartExport "0027";
+  systemd.tmpfiles.rules = lib.optionals smartExport [
+    "d ${smartLogDir} 2750 root grabowski -"
+  ];
+  services.logrotate.settings.heim-pc-smartd = lib.mkIf smartExport {
+    files = "${smartLogDir}/*.csv";
+    frequency = "daily";
+    rotate = 7;
+    maxsize = "1M";
+    maxage = 14;
+    missingok = true;
+    notifempty = true;
+    compress = true;
+    # smartd opens the path for each append; do not copy/truncate a writer's
+    # file or synthesize an empty current sample during rotation.
+    create = false;
+  };
 
   # Scrub checks the complete Btrfs volume, independently of its subvolumes.
   # The ext4 prototype/VM must not schedule a nonexistent Btrfs mount.

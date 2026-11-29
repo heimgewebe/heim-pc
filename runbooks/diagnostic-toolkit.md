@@ -43,6 +43,31 @@ kernel-specific perf package, profiler support and privilege requirements
 before invoking them. Never treat a successful package evaluation as proof of
 runtime accessibility.
 
+## Native SMART health export
+
+The existing smartd 7.5 already monitors both internal NVMe devices. Its
+native attribute log (NVMe support is experimental upstream in 7.5) exports
+SMART/Health values at the existing polling interval without another device
+reader or any expansion of Rootbroker capabilities. Read the newest
+complete line of the relevant root-owned CSV in
+/var/log/heim-pc-smartd/ through the operator connector; files identify
+devices by model and serial, so keep filenames local and omit serials in
+reports. Lines have a local-time timestamp followed by tab-separated
+name;value; tuples for NVMe. Do not treat an absent, empty, stale or malformed
+record, or a missing counter, as a healthy drive. Verify the actual field
+names, units, freshness and both drive identities after rollout.
+
+The directory is root:grabowski 2750 and newly created files inherit the
+group and a 0027 umask. The existing hourly logrotate service rotates these
+CSV files daily or above 1 MiB at a rotation check, retains up to seven
+rotated copies per filename, compresses them and applies a 14-day maxage
+when rotating. No immediate hard global byte limit is implied. Rotation
+renames the file; smartd creates the next active file on its next append.
+Between rotation and the next sample, use the most recent rotated CSV
+(including compressed copies) if its timestamp is still sufficiently fresh.
+Do not trigger self-tests, wake standby disks or change the existing
+monitoring/notification configuration merely to obtain a sample.
+
 ## On-demand profiling
 
 Use the repository's locked Nix inputs, not an unpinned global package install.
