@@ -49,6 +49,7 @@ let
     '';
 in
 {
+  imports = [ ./heim-pc-memory-pressure-snapshot.nix ];
   options.heimPc.hostProtection = {
     enable = lib.mkEnableOption "Heim-PC physical-host pressure and hygiene protection";
 
@@ -72,6 +73,7 @@ in
   };
 
   config = lib.mkIf cfg.enable {
+    heimPc.memoryPressureSnapshot.enable = true;
     assertions = [
       {
         assertion =
@@ -168,46 +170,6 @@ in
           OOMScoreAdjust = -900;
         };
       };
-
-    systemd.services.heim-pc-memory-pressure-snapshot = {
-      description = "Collect bounded Heim-PC memory pressure evidence";
-      serviceConfig = {
-        Type = "oneshot";
-        ExecStart =
-          "${pkgs.python3}/bin/python3 ${../../../scripts/memory_pressure_snapshot.py}";
-        User = "root";
-        Group = "root";
-        StateDirectory = "heim-pc/memory-pressure";
-        StateDirectoryMode = "0700";
-        UMask = "0077";
-        NoNewPrivileges = true;
-        PrivateTmp = true;
-        PrivateDevices = true;
-        ProtectSystem = "strict";
-        ProtectHome = true;
-        ProtectKernelTunables = true;
-        ProtectKernelModules = true;
-        ProtectControlGroups = true;
-        RestrictRealtime = true;
-        RestrictSUIDSGID = true;
-        LockPersonality = true;
-        RestrictAddressFamilies = [ "AF_UNIX" ];
-        ReadWritePaths = [ "/var/lib/heim-pc/memory-pressure" ];
-        MemoryMax = "128M";
-        Nice = 10;
-        IOSchedulingClass = "idle";
-      };
-    };
-    systemd.timers.heim-pc-memory-pressure-snapshot = {
-      description = "Collect Heim-PC memory pressure evidence every 30 seconds";
-      wantedBy = [ "timers.target" ];
-      timerConfig = {
-        OnBootSec = "30s";
-        OnUnitActiveSec = "30s";
-        AccuracySec = "2s";
-        Unit = "heim-pc-memory-pressure-snapshot.service";
-      };
-    };
 
     systemd.services.heim-pc-pytest-temp-gc = {
       description = "Remove orphaned pytest garbage residues safely";

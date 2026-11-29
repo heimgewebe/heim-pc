@@ -12,6 +12,13 @@ let
   };
 in
 {
+  imports = [ ./heim-pc-memory-pressure-snapshot.nix ];
+  heimPc.memoryPressureSnapshot.enable = lib.mkDefault (
+    persistentBtrfs && builtins.hasAttr "grabowski" config.users.groups
+  );
+  heimPc.memoryPressureSnapshot.operatorReadable = lib.mkDefault (
+    persistentBtrfs && builtins.hasAttr "grabowski" config.users.groups
+  );
   environment.systemPackages = [ pkgs.btop ] ++ lib.optionals persistentBtrfs (with pkgs; [
     # Baseline diagnostics: executable tools only, no additional daemon,
     # listener, capabilities or privilege changes.

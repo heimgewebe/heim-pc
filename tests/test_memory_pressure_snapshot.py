@@ -33,10 +33,14 @@ class MemoryPressureSnapshotTests(unittest.TestCase):
         root_events_text: str = "",
         controllers_text: str = "cpu memory io\n",
         cgroup_rows_result: tuple[list[dict[str, object]], int, bool] | None = None,
+        operator_readable: bool = False,
     ) -> dict:
         state = root / "state"
         history = state / "history.jsonl"
         latest = state / "latest.json"
+        if operator_readable:
+            state.mkdir(mode=0o750)
+            state.chmod(0o750)
         mem_values = (
             meminfo_values
             if meminfo_values is not None
@@ -77,11 +81,38 @@ class MemoryPressureSnapshotTests(unittest.TestCase):
             ),
             patch.object(snapshot, "read_text", side_effect=kernel_text.__getitem__),
         ):
-            self.assertEqual(snapshot.main(), 0)
-        self.assertEqual(state.stat().st_mode & 0o777, 0o700)
-        self.assertEqual(history.stat().st_mode & 0o777, 0o600)
-        self.assertEqual(latest.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(snapshot.main(operator_readable=operator_readable), 0)
+        self.assertEqual(state.stat().st_mode & 0o777, 0o750 if operator_readable else 0o700)
+        self.assertEqual(history.stat().st_mode & 0o777, 0o640 if operator_readable else 0o600)
+        self.assertEqual(latest.stat().st_mode & 0o777, 0o640 if operator_readable else 0o600)
         return json.loads(latest.read_text(encoding="utf-8"))
+
+    def test_runtime_identity_missing_or_invalid_is_explicit(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            boot = Path(temporary) / "boot-id"
+            link = Path(temporary) / "missing"
+            self.assertEqual(snapshot.runtime_identity(boot, link),
+                             {"boot_id": None, "system_closure": None})
+            boot.write_text("invalid")
+            self.assertIsNone(snapshot.runtime_identity(boot, link)["boot_id"])
+            boot.write_text("9e4003cc-4095-4c8f-a142-5b13c01f9f92\n")
+            self.assertEqual(snapshot.runtime_identity(boot, link)["boot_id"],
+                             "9e4003cc-4095-4c8f-a142-5b13c01f9f92")
+
+    def test_explicit_operator_readable_snapshot_remains_nonwritable(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            payload = self._run_snapshot(Path(temporary), operator_readable=True)
+        self.assertTrue(payload["observation_complete"])
+
+    def test_operator_readable_rejects_unexpected_directory_mode(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            state = Path(temporary) / "state"
+            state.mkdir(mode=0o700)
+            state.chmod(0o700)
+            with patch.object(snapshot, "STATE_DIR", state):
+                with self.assertRaisesRegex(RuntimeError, "exact mode and service group"):
+                    snapshot.main(operator_readable=True)
+            self.assertEqual(list(state.iterdir()), [])
 
     def test_critical_memory_or_swap_pressure_is_recorded(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

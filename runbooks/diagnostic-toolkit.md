@@ -3,7 +3,9 @@
 This baseline is additive and uses the existing persistent Btrfs production profile in
 `nixos/system/modules/observability.nix`. The prototype/VM keeps its original
 package set; existing Netdata, journald and scrub configuration is unchanged.
-There are no new listeners, services, timers, capabilities or privilege grants.
+The baseline package addition introduces no listener or daemon. The existing
+passive memory-pressure recorder is also wired into the production profile
+as described below; it does not restart or kill any process.
 
 ## Operator workflow
 
@@ -40,6 +42,45 @@ specialized profilers; they are not yet part of this baseline. Check the
 kernel-specific perf package, profiler support and privilege requirements
 before invoking them. Never treat a successful package evaluation as proof of
 runtime accessibility.
+
+## On-demand profiling
+
+Use the repository's locked Nix inputs, not an unpinned global package install.
+For example, from a clean canonical checkout:
+
+```sh
+nix shell --inputs-from /home/alex/repos/heim-pc nixpkgs#py-spy nixpkgs#python3Packages.memray nixpkgs#python3
+nix shell --inputs-from /home/alex/repos/heim-pc nixpkgs#perf nixpkgs#gdb
+```
+
+Profile an owned disposable workload before attaching to a live service.
+The verified user-space perf sampling route on this host is
+`perf record --no-inherit -F 99 -e cycles:u --call-graph fp --user-callchains -- COMMAND`.
+The original unrestricted call-chain attempt failed; do not lower kernel
+security settings just to make that invocation work. eBPF remains a separate
+privileged diagnostic capability, not a reason to grant arbitrary root access.
+Python Playwright from the pinned package set with the installed Chrome can
+collect isolated browser traces, CPU samples and heap metrics without adding
+Node dependencies to a project. No private browser profile is required.
+
+## Passive memory flight recorder
+
+Reuse `heim-pc-memory-pressure-snapshot.timer` and its existing one-shot.
+The actual persistent Btrfs Grabowski profile enables it; legacy physical
+profiles keep their private root-only observer and the VM stays excluded.
+It records the most significant processes and Cgroups, memory/PSI and OOM
+counters every 30 seconds; history is bounded to 240 samples and 5 MiB. Each record also includes
+boot ID and the observed NixOS system closure when available, for correlation
+with existing journals and Netdata history.
+In the Grabowski profile only, the root-owned directory is group-readable
+(0750) and atomic completed JSON files are 0640 for the existing Grabowski
+group. No new group membership, write access, or process authority is granted.
+The files are `/var/lib/heim-pc/memory-pressure/latest.json` and
+`history.jsonl`. No command lines, environment, raw logs or dumps are copied.
+Treat missing data or incomplete observations as unknown, not healthy.
+After a coordinated rollout, verify the timer is active, the last two samples
+advance, and the actual operator can read but cannot write them.
+The independent passive observer is not the mutation-capable memory guard.
 
 ## Verification
 
