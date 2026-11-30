@@ -503,6 +503,7 @@ class RootOwnedResticProbeTests(unittest.TestCase):
         self.assertIn("$EXIT_CODE", shell)
         self.assertIn("$EXIT_STATUS", shell)
         self.assertIn("/var/lib/heim-pc-restic-recovery-probe/proof.json", shell)
+        self.assertIn("/var/lib/heim-pc-restic-recovery-probe/commonthing-artifact-proof.json", shell)
         command = shutil.which("rm")
         self.assertIsNotNone(command)
         cases = (
@@ -516,13 +517,15 @@ class RootOwnedResticProbeTests(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as state:
             proof = Path(state) / "proof.json"
+            commonthing = Path(state) / "commonthing-artifact-proof.json"
             runnable = shell.replace("${pkgs.coreutils}/bin/rm", str(command)).replace(
                 "/var/lib/heim-pc-restic-recovery-probe/proof.json", str(proof)
-            )
+            ).replace("/var/lib/heim-pc-restic-recovery-probe/commonthing-artifact-proof.json", str(commonthing))
             self.assertNotIn("${pkgs.coreutils}", runnable)
             for result, exit_code, exit_status, revoke in cases:
                 with self.subTest(result=result, exit_code=exit_code, exit_status=exit_status):
                     proof.write_bytes(b"previous genuinely verified proof")
+                    commonthing.write_bytes(b"previous specific artifact proof")
                     completed = subprocess.run(
                         ["/bin/sh", "-c", runnable],
                         env={"SERVICE_RESULT": result,
@@ -532,11 +535,279 @@ class RootOwnedResticProbeTests(unittest.TestCase):
                     )
                     self.assertEqual(completed.returncode, 0, completed.stderr)
                     self.assertEqual(proof.exists(), not revoke)
+                    self.assertEqual(commonthing.exists(), not revoke)
 
     def test_non_root_execution_rejected_before_touching_proof(self) -> None:
         with patch.object(probe.os, "geteuid", return_value=1000):
             with self.assertRaisesRegex(RuntimeError, "root-only"):
                 probe.main()
+
+
+
+class CommonthingArtifactRestoreTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.now = int(probe.time.time())
+        self.snapshot_time = self.now - 600
+        self.snapshot = "b" * 64
+        self.invocation = "a" * 32
+        self.archive = "/home/alex/merges/weltgewebe-production-backups"
+        self.name = "weltgewebe-postgres-fixture"
+        self.cipher = b"synthetic encrypted fixture bytes\n"
+        self.plain_sha = "c" * 64
+        self.cipher_sha = hashlib.sha256(self.cipher).hexdigest()
+        self.stages = []
+
+    @staticmethod
+    def kv(values: dict) -> bytes:
+        return ("\n".join(f"{key}={value}" for key, value in values.items()) + "\n").encode()
+
+    def files(self) -> dict[str, bytes]:
+        created = datetime.fromtimestamp(self.snapshot_time - 300, timezone.utc).isoformat()
+        pulled = datetime.fromtimestamp(self.snapshot_time - 100, timezone.utc).isoformat()
+        cipher = self.name + ".sql.gz.age"
+        plain = self.name + ".sql.gz"
+        age = self.kv({
+            "contract": "weltgewebe-postgres-backup-age-v1",
+            "created_at": created, "file": cipher, "sha256": self.cipher_sha,
+            "bytes": len(self.cipher), "format": "age-encryption.org/v1",
+            "plaintext_file": plain, "plaintext_sha256": self.plain_sha,
+            "recipients": "fixture", "publication_sequence": 1, "git_commit": "d" * 40,
+        })
+        plaintext = self.kv({
+            "contract": "weltgewebe-postgres-backup-v1", "created_at": created,
+            "file": plain, "sha256": self.plain_sha, "bytes": 100,
+            "tables": "domain_accounts,domain_nodes,domain_edges,sessions,passkey_credentials,_sqlx_migrations",
+            "publication_sequence": 1, "git_commit": "d" * 40,
+        })
+        pull = self.kv({
+            "contract": "weltgewebe-offhost-backup-pull-v2", "pulled_at": pulled,
+            "remote_host": "commonserver-backup", "file": cipher,
+            "sha256": self.cipher_sha, "encryption": "age",
+            "plaintext_sha256": self.plain_sha, "recipients": "fixture", "result": "ok",
+        })
+        return {f"{self.archive}/{name}": data for name, data in (
+            ("latest-pull.receipt", pull), (cipher, self.cipher),
+            (self.name + ".age.sha256.manifest", age),
+            (self.name + ".sha256.manifest", plaintext),
+        )}
+
+    def exercise(self, state: Path, files: dict[str, bytes], *,
+                 bad_path: str | None = None, mode: str = "") -> dict:
+        def restic(*args, **kwargs):
+            if args[0] == "ls":
+                path = args[-1]
+                if path not in files:
+                    return ""
+                size = len(files[path])
+                if path == bad_path and mode == "oversize":
+                    size = 10**12
+                return json.dumps({"message_type": "node", "path": path,
+                                   "type": "file", "size": size})
+            if args[0] == "restore":
+                self.assertEqual(args[1], self.snapshot)
+                self.assertIn("--verify", args)
+                stage = Path(args[args.index("--target") + 1])
+                self.stages.append(stage)
+                paths = [args[i + 1] for i, value in enumerate(args) if value == "--include"]
+                self.assertTrue(paths)
+                for path in paths:
+                    self.assertIn(path, files)
+                    restored = stage / path.lstrip("/")
+                    restored.parent.mkdir(parents=True, exist_ok=True)
+                    if path == bad_path and mode == "missing":
+                        continue
+                    if path == bad_path and mode == "symlink":
+                        other = stage / "outside"
+                        other.write_bytes(files[path])
+                        restored.symlink_to(other)
+                    elif path == bad_path and mode == "corrupt":
+                        restored.write_bytes(b"x" * len(files[path]))
+                    else:
+                        restored.write_bytes(files[path])
+                return ""
+            raise AssertionError(args)
+        with patch.object(probe, "STATE", state), patch.object(probe, "_restic", side_effect=restic):
+            return probe._restore_commonthing_artifacts(
+                self.snapshot, self.snapshot_time, self.invocation,
+            )
+
+    def assert_proof(self, proof: dict, files: dict[str, bytes]) -> None:
+        self.assertEqual(set(proof), {
+            "schema_version", "kind", "result", "host", "root_execution", "repository",
+            "repository_id", "backup_uuid", "snapshot_host", "snapshot_tag",
+            "backup_invocation_id", "snapshot_id", "snapshot_created_at", "observed_at",
+            "restore_mode", "restic_restore_exit_code", "verified_by",
+            "source_latest_age_pull_receipt_sha256", "restored_files",
+        })
+        self.assertEqual(proof["kind"], "commonthing.restic-artifact-restore.v2")
+        self.assertEqual(proof["snapshot_id"], self.snapshot)
+        self.assertEqual(proof["backup_invocation_id"], self.invocation)
+        self.assertEqual(proof["result"], "pass")
+        self.assertEqual(proof["repository_id"], probe.REPOSITORY_ID)
+        self.assertEqual(proof["backup_uuid"], probe.BACKUP_UUID)
+        expected = {path: (len(data), hashlib.sha256(data).hexdigest()) for path, data in files.items()}
+        self.assertEqual({row["archive_path"]: (row["bytes"], row["sha256"])
+                          for row in proof["restored_files"]}, expected)
+        self.assertEqual(proof["source_latest_age_pull_receipt_sha256"],
+                         expected[f"{self.archive}/latest-pull.receipt"][1])
+        self.assertNotIn("gzip_verified", proof)
+        self.assertNotIn("decrypted_plaintext_sha256", proof)
+
+    def test_exact_native_artifact_proof_and_cleanup(self) -> None:
+        files = self.files()
+        with tempfile.TemporaryDirectory() as state:
+            self.assert_proof(self.exercise(Path(state), files), files)
+            self.assertEqual(list(Path(state).iterdir()), [])
+        self.assertTrue(self.stages)
+        self.assertTrue(all(not stage.exists() for stage in self.stages))
+
+    def test_missing_corrupt_symlink_and_oversize_artifact_rejected(self) -> None:
+        cipher = f"{self.archive}/{self.name}.sql.gz.age"
+        for mode in ("missing", "corrupt", "symlink", "oversize"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as state:
+                with self.assertRaises((RuntimeError, ValueError)):
+                    self.exercise(Path(state), self.files(), bad_path=cipher, mode=mode)
+                self.assertEqual(list(Path(state).iterdir()), [])
+
+    def test_unsafe_stale_and_inconsistent_metadata_rejected(self) -> None:
+        pull = f"{self.archive}/latest-pull.receipt"
+        plain = f"{self.archive}/{self.name}.sha256.manifest"
+        age = f"{self.archive}/{self.name}.age.sha256.manifest"
+        cases = [
+            (pull, b"file=" + self.name.encode() + b".sql.gz.age", b"file=../../outside.sql.gz.age"),
+            (pull, b"result=ok", b"result=failed"),
+            (pull, b"result=ok", b"result=ok\nresult=ok"),
+            (pull, b"pulled_at=" + datetime.fromtimestamp(self.snapshot_time - 100, timezone.utc).isoformat().encode(),
+             b"pulled_at=2000-01-01T00:00:00Z"),
+            (plain, b"publication_sequence=1", b"publication_sequence=2"),
+            (age, b"sha256=" + self.cipher_sha.encode(), b"sha256=" + b"0" * 64),
+        ]
+        for path, old, new in cases:
+            files = self.files()
+            self.assertIn(old, files[path])
+            files[path] = files[path].replace(old, new)
+            with self.subTest(path=path, old=old), tempfile.TemporaryDirectory() as state:
+                with self.assertRaises((RuntimeError, ValueError)):
+                    self.exercise(Path(state), files)
+                self.assertEqual(list(Path(state).iterdir()), [])
+
+
+    def test_specific_proof_failure_does_not_invalidate_host(self) -> None:
+        self.exercise_main(product_error=True, host_error=False)
+
+    def test_host_failure_revokes_both_proofs(self) -> None:
+        self.exercise_main(product_error=False, host_error=True)
+
+    def test_success_publishes_separate_exact_native_proof(self) -> None:
+        self.exercise_main(product_error=False, host_error=False)
+
+    def exercise_main(self, *, product_error: bool, host_error: bool) -> None:
+        files = self.files()
+        with tempfile.TemporaryDirectory() as state:
+            path = Path(state)
+            record = self.exercise(path, files)
+            host_file = path / "proof.json"
+            product_file = path / probe.COMMONTHING_PROOF_NAME
+            host_file.write_bytes(b"old host")
+            product_file.write_bytes(b"old product")
+            root_state = SimpleNamespace(lstat=lambda: SimpleNamespace(
+                st_mode=stat.S_IFDIR | 0o700, st_uid=0))
+            writes = []
+            def write(data, *, path=None):
+                target = host_file if path is None else path
+                writes.append(target)
+                target.write_text(json.dumps(data))
+            def check(*args, **kwargs):
+                self.assertEqual(args[0], "check")
+                self.assertEqual(host_file.read_bytes(), b"old host")
+                self.assertEqual(product_file.exists(), not product_error)
+                if host_error:
+                    raise RuntimeError("integrity check failed")
+                return ""
+            with (
+                patch.object(probe, "STATE", root_state),
+                patch.object(probe, "PROOF", host_file),
+                patch.object(probe.os, "geteuid", return_value=0),
+                patch.object(probe.sys, "argv", ["root-probe"]),
+                patch.object(probe, "_mount_identity", return_value="/dev/sda1"),
+                patch.object(probe, "_backup_timer_ready",
+                             return_value=(self.invocation, self.now-800, self.now-400, 100, 200)),
+                patch.object(probe, "_snapshot_for_backup_run", return_value=(self.snapshot, self.snapshot_time)),
+                patch.object(probe, "_restore_digest", return_value="e" * 64),
+                patch.object(probe, "_restore_commonthing_artifacts",
+                             side_effect=RuntimeError("product unavailable") if product_error else None,
+                             return_value=record),
+                patch.object(probe, "_next_check_part", return_value=1),
+                patch.object(probe, "_require_backup_run_unchanged"),
+                patch.object(probe, "_commit_check_part"),
+                patch.object(probe, "_write_proof", side_effect=write),
+                patch.object(probe, "_restic", side_effect=check),
+            ):
+                if host_error:
+                    with self.assertRaisesRegex(RuntimeError, "integrity check failed"):
+                        probe.main()
+                else:
+                    self.assertEqual(probe.main(), 0)
+            if host_error:
+                self.assertFalse(host_file.exists())
+                self.assertFalse(product_file.exists())
+                self.assertEqual(writes, [])
+            else:
+                self.assertEqual(json.loads(host_file.read_text())["kind"],
+                                 "heim_pc.nixos_restic_recovery_root_proof")
+                self.assertEqual(product_file.exists(), not product_error)
+                self.assertEqual(writes, [host_file] if product_error else [host_file, product_file])
+                if not product_error:
+                    self.assert_proof(json.loads(product_file.read_text()), files)
+
+    def test_insufficient_disk_reserve_refuses_before_restore(self) -> None:
+        files = self.files()
+        with tempfile.TemporaryDirectory() as state:
+            with patch.object(probe.shutil, "disk_usage", return_value=SimpleNamespace(free=0)):
+                with self.assertRaisesRegex(RuntimeError, "disk reserve"):
+                    self.exercise(Path(state), files)
+            self.assertEqual(self.stages, [])
+            self.assertEqual(list(Path(state).iterdir()), [])
+
+
+    def test_real_disposable_restic_repository_restore(self) -> None:
+        restic = shutil.which("restic")
+        if restic is None:
+            self.skipTest("Restic unavailable")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo = root / "repository"
+            state = root / "state"
+            state.mkdir()
+            self.archive = str(root / "archive")
+            files = self.files()
+            for name, payload in files.items():
+                target = Path(name)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(payload)
+            env = dict(os.environ, RESTIC_PASSWORD="disposable-test-only")
+            def cmd(*args):
+                return subprocess.run(
+                    [restic, "--repo", str(repo), *args], env=env, check=True,
+                    capture_output=True, timeout=60, text=True,
+                ).stdout
+            cmd("init")
+            cmd("backup", self.archive)
+            rows = json.loads(cmd("snapshots", "--json"))
+            self.assertEqual(len(rows), 1)
+            self.snapshot = rows[0]["id"]
+            self.snapshot_time = int(datetime.fromisoformat(rows[0]["time"]).timestamp())
+            # No production repo or identity is used by this test fixture.
+            def native(*args, **kwargs):
+                return cmd(*args)
+            with (patch.object(probe, "STATE", state),
+                  patch.object(probe, "COMMONTHING_ARCHIVE", Path(self.archive)),
+                  patch.object(probe, "_restic", side_effect=native)):
+                proof = probe._restore_commonthing_artifacts(
+                    self.snapshot, self.snapshot_time, self.invocation,
+                )
+            self.assert_proof(proof, files)
+            self.assertEqual(list(state.iterdir()), [])
 
 
 if __name__ == "__main__":
