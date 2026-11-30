@@ -706,7 +706,11 @@ class CommonthingArtifactRestoreTests(unittest.TestCase):
     def test_product_restore_skips_when_host_budget_is_nearly_exhausted(self) -> None:
         self.exercise_main(product_error=True, host_error=False, budget_exhausted=True)
 
-    def exercise_main(self, *, product_error: bool, host_error: bool, budget_exhausted: bool = False) -> None:
+    def test_product_restore_skips_when_snapshot_near_expiry(self) -> None:
+        self.exercise_main(product_error=True, host_error=False, freshness_exhausted=True)
+
+    def exercise_main(self, *, product_error: bool, host_error: bool,
+                      budget_exhausted: bool = False, freshness_exhausted: bool = False) -> None:
         files = self.files()
         with tempfile.TemporaryDirectory() as state:
             path = Path(state)
@@ -718,6 +722,7 @@ class CommonthingArtifactRestoreTests(unittest.TestCase):
             root_state = SimpleNamespace(lstat=lambda: SimpleNamespace(
                 st_mode=stat.S_IFDIR | 0o700, st_uid=0))
             writes = []
+            observation_time = self.snapshot_time + probe.MAX_AGE_SECONDS - 60 if freshness_exhausted else self.now
             def write(data, *, path=None):
                 target = host_file if path is None else path
                 writes.append(target)
@@ -739,6 +744,7 @@ class CommonthingArtifactRestoreTests(unittest.TestCase):
                              return_value=(self.invocation, self.now-800, self.now-400, 100, 200)),
                 patch.object(probe, "_snapshot_for_backup_run", return_value=(self.snapshot, self.snapshot_time)),
                 patch.object(probe, "_restore_digest", return_value="e" * 64),
+                patch.object(probe.time, "time", side_effect=[self.now, observation_time, observation_time]),
                 patch.object(probe.time, "monotonic", side_effect=[0, 71 * 60 if budget_exhausted else 1]),
                 patch.object(probe, "_restore_commonthing_artifacts",
                              side_effect=probe.CommonthingUnavailable("product unavailable") if product_error else None,
@@ -754,7 +760,7 @@ class CommonthingArtifactRestoreTests(unittest.TestCase):
                         probe.main()
                 else:
                     self.assertEqual(probe.main(), 0)
-            if host_error or budget_exhausted:
+            if host_error or budget_exhausted or freshness_exhausted:
                 product_restore.assert_not_called()
             else:
                 product_restore.assert_called_once_with(self.snapshot, self.snapshot_time, self.invocation)
@@ -772,7 +778,6 @@ class CommonthingArtifactRestoreTests(unittest.TestCase):
 
     def test_native_restic_failures_revoke_host_and_product_proofs(self) -> None:
         for failure in (RuntimeError("native restic restore failed"),
-                        subprocess.TimeoutExpired(["restic", "restore"], 60),
                         RuntimeError("root-owned Restic restore type or size mismatch")):
             with self.subTest(failure=failure), tempfile.TemporaryDirectory() as state:
                 path = Path(state)
@@ -818,6 +823,44 @@ class CommonthingArtifactRestoreTests(unittest.TestCase):
             with self.assertRaises(ValueError) as caught:
                 probe._commonthing_snapshot_size(self.snapshot, self.archive + "/latest-pull.receipt", 4096)
             self.assertNotIsInstance(caught.exception, probe.CommonthingUnavailable)
+
+    def test_product_only_timeout_is_not_native_integrity_failure(self) -> None:
+        with patch.object(probe, "_restic", side_effect=subprocess.TimeoutExpired(["restic", "restore"], 240)):
+            with self.assertRaisesRegex(probe.CommonthingUnavailable, "timed out"):
+                probe._commonthing_restic("restore", self.snapshot, timeout=240)
+
+    def test_stale_snapshot_and_manifest_disagreement_are_product_conditions(self) -> None:
+        with patch.object(probe.time, "time", return_value=self.snapshot_time + probe.MAX_AGE_SECONDS + 1):
+            with self.assertRaisesRegex(probe.CommonthingUnavailable, "snapshot is not fresh"):
+                probe._restore_commonthing_artifacts(self.snapshot, self.snapshot_time, self.invocation)
+        cipher = f"{self.archive}/{self.name}.sql.gz.age"
+        with tempfile.TemporaryDirectory() as state:
+            with self.assertRaisesRegex(probe.CommonthingUnavailable, "ciphertext digest mismatch"):
+                self.exercise(Path(state), self.files(), bad_path=cipher, mode="corrupt")
+
+    def test_only_owned_private_stale_stages_are_cleaned(self) -> None:
+        with tempfile.TemporaryDirectory() as state:
+            root = Path(state)
+            stale = root / "commonthing-restic-restore-abcdefgh"
+            stale.mkdir(mode=0o700)
+            target = root / "untouched"
+            target.mkdir()
+            (target / "sentinel").write_text("keep")
+            (stale / "nested-link").symlink_to(target)
+            link = root / "commonthing-restic-restore-ijklmnop"
+            link.symlink_to(target)
+            unsafe = root / "commonthing-restic-restore-qrstuvwx"
+            unsafe.mkdir(mode=0o755)
+            unsafe.chmod(0o755)
+            wrong_name = root / "commonthing-restic-restore-unrelated"
+            wrong_name.mkdir(mode=0o700)
+            with patch.object(probe, "STATE", root):
+                probe._cleanup_commonthing_stages()
+            self.assertFalse(stale.exists())
+            self.assertTrue(link.is_symlink())
+            self.assertTrue(unsafe.exists())
+            self.assertTrue(wrong_name.exists())
+            self.assertEqual((target / "sentinel").read_text(), "keep")
 
     def test_insufficient_disk_reserve_refuses_before_restore(self) -> None:
         files = self.files()

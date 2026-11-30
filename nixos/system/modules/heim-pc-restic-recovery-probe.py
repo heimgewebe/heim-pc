@@ -226,8 +226,34 @@ def _commonthing_fields(record: dict[str, str], expected: dict[str, str]) -> Non
         raise CommonthingUnavailable("Commonthing recovery metadata binding mismatch")
 
 
+def _commonthing_restic(*args: str, timeout: int) -> str:
+    """An exhausted product time budget is not a repository integrity error."""
+    try:
+        return _restic(*args, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        raise CommonthingUnavailable("Commonthing restore command timed out") from exc
+
+
+def _cleanup_commonthing_stages() -> None:
+    # Only this fixed oneshot owns the private, root-owned stage directories.
+    # Refuse unsafe candidates; never follow links or remove a generic path.
+    if not shutil.rmtree.avoids_symlink_attacks:
+        raise CommonthingUnavailable("safe Commonthing stage cleanup unavailable")
+    for path in STATE.glob("commonthing-restic-restore-*"):
+        if not re.fullmatch(r"commonthing-restic-restore-[a-z0-9_]{8}", path.name):
+            continue
+        info = path.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+                or stat.S_IMODE(info.st_mode) != 0o700):
+            continue
+        try:
+            shutil.rmtree(path)
+        except OSError as exc:
+            raise CommonthingUnavailable("Commonthing stale stage cleanup failed") from exc
+
+
 def _commonthing_snapshot_size(snapshot: str, path: str, maximum: int) -> int:
-    entries = [json.loads(row) for row in _restic(
+    entries = [json.loads(row) for row in _commonthing_restic(
         "ls", "--json", snapshot, path, timeout=30
     ).splitlines() if row.strip()]
     matching = [item for item in entries if isinstance(item, dict)
@@ -253,7 +279,8 @@ def _restore_commonthing_artifacts(
         raise RuntimeError("Commonthing snapshot or backup invocation identity invalid")
     snapshot_at = datetime.fromtimestamp(snapshot_time, timezone.utc)
     if not 0 <= time.time() - snapshot_time <= MAX_AGE_SECONDS:
-        raise RuntimeError("Commonthing snapshot is not fresh")
+        raise CommonthingUnavailable("Commonthing snapshot is not fresh")
+    _cleanup_commonthing_stages()
     pull_path = str(COMMONTHING_ARCHIVE / "latest-pull.receipt")
     pull_size = _commonthing_snapshot_size(snapshot, pull_path, COMMONTHING_METADATA_MAX_BYTES)
     if shutil.disk_usage(STATE).free < COMMONTHING_DISK_RESERVE_BYTES + pull_size:
@@ -265,8 +292,8 @@ def _restore_commonthing_artifacts(
         Path(stage).mkdir(mode=0o700)
         # The filename is selected from the restored snapshot's receipt, never
         # from a mutable live user directory. Validate it before any inclusion.
-        _restic("restore", snapshot, "--target", stage, "--include", pull_path,
-                "--verify", timeout=60)
+        _commonthing_restic("restore", snapshot, "--target", stage, "--include", pull_path,
+                            "--verify", timeout=60)
         pull_raw = _read_regular_restored_bytes(stage, pull_path, pull_size)
         pull = _commonthing_kv(pull_raw)
         cipher_name = pull.get("file", "")
@@ -297,9 +324,9 @@ def _restore_commonthing_artifacts(
         }
         if shutil.disk_usage(STATE).free < COMMONTHING_DISK_RESERVE_BYTES + sum(sizes.values()):
             raise CommonthingUnavailable("Commonthing restore disk reserve unavailable")
-        _restic("restore", snapshot, "--target", stage,
-                "--include", cipher_path, "--include", age_path, "--include", plain_path,
-                "--verify", timeout=240)
+        _commonthing_restic("restore", snapshot, "--target", stage,
+                            "--include", cipher_path, "--include", age_path, "--include", plain_path,
+                            "--verify", timeout=240)
         age_raw = _read_regular_restored_bytes(stage, age_path, sizes[age_path])
         plain_raw = _read_regular_restored_bytes(stage, plain_path, sizes[plain_path])
         age, plain = _commonthing_kv(age_raw), _commonthing_kv(plain_raw)
@@ -334,7 +361,7 @@ def _restore_commonthing_artifacts(
             stage, cipher_path, sizes[cipher_path], digest_only=True,
         )
         if actual_cipher_sha != cipher_sha:
-            raise RuntimeError("Commonthing restored ciphertext digest mismatch")
+            raise CommonthingUnavailable("Commonthing restored ciphertext digest mismatch")
         restored_files = [
             {"archive_path": path, "bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
             for path, raw in ((pull_path, pull_raw), (age_path, age_raw), (plain_path, plain_raw))
@@ -702,11 +729,15 @@ def main() -> int:
             # three minutes for local hashing and final revalidation.
             if time.monotonic() - started_monotonic > 70 * 60:
                 raise CommonthingUnavailable("Commonthing restore time budget unavailable")
+            # Preserve the pre-existing final host snapshot age check. Do not
+            # start optional work near the freshness deadline either.
+            if not 0 <= time.time() - snapshot_time <= MAX_AGE_SECONDS - 10 * 60:
+                raise CommonthingUnavailable("Commonthing snapshot freshness budget unavailable")
             commonthing_proof = _restore_commonthing_artifacts(snapshot_id, snapshot_time, backup_run[0])
         except CommonthingUnavailable as exc:
             # Only known product-data absence/incompatibility is isolated.
-            # Native Restic command failures, timeouts, malformed repository
-            # listings and restored byte/type discrepancies invalidate BOTH
+            # Native nonzero Restic exits, malformed repository listings and
+            # restored byte/type discrepancies invalidate BOTH
             # proofs through the outer handler, even if a rotating subset
             # check would have missed the affected pack.
             commonthing_path.unlink(missing_ok=True)
