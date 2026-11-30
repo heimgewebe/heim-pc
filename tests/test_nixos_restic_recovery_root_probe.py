@@ -479,6 +479,8 @@ class RootOwnedResticProbeTests(unittest.TestCase):
                     return_value=("b" * 64, 150),
                 ),
                 patch.object(probe, "_restore_digest", return_value="c" * 64),
+                patch.object(probe, "_restore_commonthing_artifacts",
+                             side_effect=probe.CommonthingUnavailable("product absent")),
                 patch.object(probe, "_next_check_part", return_value=6),
                 patch.object(
                     probe, "_restic",
@@ -701,7 +703,10 @@ class CommonthingArtifactRestoreTests(unittest.TestCase):
     def test_success_publishes_separate_exact_native_proof(self) -> None:
         self.exercise_main(product_error=False, host_error=False)
 
-    def exercise_main(self, *, product_error: bool, host_error: bool) -> None:
+    def test_product_restore_skips_when_host_budget_is_nearly_exhausted(self) -> None:
+        self.exercise_main(product_error=True, host_error=False, budget_exhausted=True)
+
+    def exercise_main(self, *, product_error: bool, host_error: bool, budget_exhausted: bool = False) -> None:
         files = self.files()
         with tempfile.TemporaryDirectory() as state:
             path = Path(state)
@@ -720,7 +725,7 @@ class CommonthingArtifactRestoreTests(unittest.TestCase):
             def check(*args, **kwargs):
                 self.assertEqual(args[0], "check")
                 self.assertEqual(host_file.read_bytes(), b"old host")
-                self.assertEqual(product_file.exists(), not product_error)
+                self.assertTrue(product_file.exists())
                 if host_error:
                     raise RuntimeError("integrity check failed")
                 return ""
@@ -734,9 +739,10 @@ class CommonthingArtifactRestoreTests(unittest.TestCase):
                              return_value=(self.invocation, self.now-800, self.now-400, 100, 200)),
                 patch.object(probe, "_snapshot_for_backup_run", return_value=(self.snapshot, self.snapshot_time)),
                 patch.object(probe, "_restore_digest", return_value="e" * 64),
+                patch.object(probe.time, "monotonic", side_effect=[0, 71 * 60 if budget_exhausted else 1]),
                 patch.object(probe, "_restore_commonthing_artifacts",
-                             side_effect=RuntimeError("product unavailable") if product_error else None,
-                             return_value=record),
+                             side_effect=probe.CommonthingUnavailable("product unavailable") if product_error else None,
+                             return_value=record) as product_restore,
                 patch.object(probe, "_next_check_part", return_value=1),
                 patch.object(probe, "_require_backup_run_unchanged"),
                 patch.object(probe, "_commit_check_part"),
@@ -748,6 +754,10 @@ class CommonthingArtifactRestoreTests(unittest.TestCase):
                         probe.main()
                 else:
                     self.assertEqual(probe.main(), 0)
+            if host_error or budget_exhausted:
+                product_restore.assert_not_called()
+            else:
+                product_restore.assert_called_once_with(self.snapshot, self.snapshot_time, self.invocation)
             if host_error:
                 self.assertFalse(host_file.exists())
                 self.assertFalse(product_file.exists())
@@ -759,6 +769,55 @@ class CommonthingArtifactRestoreTests(unittest.TestCase):
                 self.assertEqual(writes, [host_file] if product_error else [host_file, product_file])
                 if not product_error:
                     self.assert_proof(json.loads(product_file.read_text()), files)
+
+    def test_native_restic_failures_revoke_host_and_product_proofs(self) -> None:
+        for failure in (RuntimeError("native restic restore failed"),
+                        subprocess.TimeoutExpired(["restic", "restore"], 60),
+                        RuntimeError("root-owned Restic restore type or size mismatch")):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as state:
+                path = Path(state)
+                host_file = path / "proof.json"
+                product_file = path / probe.COMMONTHING_PROOF_NAME
+                host_file.write_bytes(b"old host")
+                product_file.write_bytes(b"old product")
+                root_state = SimpleNamespace(lstat=lambda: SimpleNamespace(
+                    st_mode=stat.S_IFDIR | 0o700, st_uid=0))
+                with (
+                    patch.object(probe, "STATE", root_state),
+                    patch.object(probe, "PROOF", host_file),
+                    patch.object(probe.os, "geteuid", return_value=0),
+                    patch.object(probe.sys, "argv", ["root-probe"]),
+                    patch.object(probe, "_mount_identity", return_value="/dev/sda1"),
+                    patch.object(probe, "_backup_timer_ready",
+                                 return_value=(self.invocation, self.now-800, self.now-400, 100, 200)),
+                    patch.object(probe, "_snapshot_for_backup_run", return_value=(self.snapshot, self.snapshot_time)),
+                    patch.object(probe, "_restore_digest", return_value="e" * 64),
+                    patch.object(probe, "_restore_commonthing_artifacts", side_effect=failure),
+                    patch.object(probe, "_next_check_part", return_value=1),
+                    patch.object(probe, "_restic", return_value="") as check,
+                    patch.object(probe, "_commit_check_part") as commit,
+                    patch.object(probe, "_write_proof") as write,
+                ):
+                    with self.assertRaises(type(failure)):
+                        probe.main()
+                    check.assert_called_once_with("check", "--read-data-subset=1/10", "--retry-lock", "45m", timeout=65 * 60)
+                    commit.assert_not_called()
+                    write.assert_not_called()
+                self.assertFalse(host_file.exists())
+                self.assertFalse(product_file.exists())
+
+    def test_native_restic_command_error_is_not_product_unavailability(self) -> None:
+        with patch.object(probe, "_restic", side_effect=RuntimeError("native restic ls failed")):
+            with self.assertRaisesRegex(RuntimeError, "native restic ls failed") as caught:
+                probe._commonthing_snapshot_size(self.snapshot, self.archive + "/latest-pull.receipt", 4096)
+            self.assertNotIsInstance(caught.exception, probe.CommonthingUnavailable)
+        with patch.object(probe, "_restic", return_value=""):
+            with self.assertRaises(probe.CommonthingUnavailable):
+                probe._commonthing_snapshot_size(self.snapshot, self.archive + "/latest-pull.receipt", 4096)
+        with patch.object(probe, "_restic", return_value="{invalid json"):
+            with self.assertRaises(ValueError) as caught:
+                probe._commonthing_snapshot_size(self.snapshot, self.archive + "/latest-pull.receipt", 4096)
+            self.assertNotIsInstance(caught.exception, probe.CommonthingUnavailable)
 
     def test_insufficient_disk_reserve_refuses_before_restore(self) -> None:
         files = self.files()

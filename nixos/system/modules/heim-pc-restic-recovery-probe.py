@@ -190,29 +190,40 @@ def _restore_digest(snapshot_id: str) -> str:
 
 
 
+class CommonthingUnavailable(RuntimeError):
+    """Expected product-data absence or incompatibility, not a Restic failure."""
+
+
 def _commonthing_kv(raw: bytes) -> dict[str, str]:
     if not 1 <= len(raw) <= COMMONTHING_METADATA_MAX_BYTES:
-        raise RuntimeError("Commonthing recovery metadata exceeds bounds")
+        raise CommonthingUnavailable("Commonthing recovery metadata exceeds bounds")
     fields: dict[str, str] = {}
-    for line in raw.decode("ascii").removesuffix("\n").split("\n"):
+    try:
+        lines = raw.decode("ascii").removesuffix("\n").split("\n")
+    except UnicodeError as exc:
+        raise CommonthingUnavailable("Commonthing recovery metadata is not ASCII") from exc
+    for line in lines:
         key, sep, value = line.partition("=")
         if (not sep or not re.fullmatch(r"[a-z][a-z0-9_]*", key) or key in fields
                 or not value or any(not 32 <= ord(ch) <= 126 for ch in value)):
-            raise RuntimeError("Commonthing recovery metadata is malformed")
+            raise CommonthingUnavailable("Commonthing recovery metadata is malformed")
         fields[key] = value
     return fields
 
 
 def _commonthing_stamp(value: str) -> datetime:
-    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except (ValueError, OverflowError) as exc:
+        raise CommonthingUnavailable("Commonthing recovery timestamp is invalid") from exc
     if parsed.tzinfo is None or parsed.utcoffset() is None:
-        raise RuntimeError("Commonthing recovery timestamp lacks timezone")
+        raise CommonthingUnavailable("Commonthing recovery timestamp lacks timezone")
     return parsed.astimezone(timezone.utc)
 
 
 def _commonthing_fields(record: dict[str, str], expected: dict[str, str]) -> None:
     if any(record.get(key) != value for key, value in expected.items()):
-        raise RuntimeError("Commonthing recovery metadata binding mismatch")
+        raise CommonthingUnavailable("Commonthing recovery metadata binding mismatch")
 
 
 def _commonthing_snapshot_size(snapshot: str, path: str, maximum: int) -> int:
@@ -224,7 +235,7 @@ def _commonthing_snapshot_size(snapshot: str, path: str, maximum: int) -> int:
     if (len(matching) != 1 or matching[0].get("type") != "file"
             or type(matching[0].get("size")) is not int
             or not 1 <= matching[0]["size"] <= maximum):
-        raise RuntimeError("Commonthing snapshot artifact absent, unsafe or oversized")
+        raise CommonthingUnavailable("Commonthing snapshot artifact absent, unsafe or oversized")
     return matching[0]["size"]
 
 
@@ -246,7 +257,7 @@ def _restore_commonthing_artifacts(
     pull_path = str(COMMONTHING_ARCHIVE / "latest-pull.receipt")
     pull_size = _commonthing_snapshot_size(snapshot, pull_path, COMMONTHING_METADATA_MAX_BYTES)
     if shutil.disk_usage(STATE).free < COMMONTHING_DISK_RESERVE_BYTES + pull_size:
-        raise RuntimeError("Commonthing restore disk reserve unavailable")
+        raise CommonthingUnavailable("Commonthing restore disk reserve unavailable")
     with tempfile.TemporaryDirectory(prefix="commonthing-restic-restore-", dir=str(STATE)) as private:
         # The outer 0700 root-owned directory is never a Restic target;
         # restored directory metadata cannot make its contents user-writable.
@@ -261,19 +272,19 @@ def _restore_commonthing_artifacts(
         cipher_name = pull.get("file", "")
         if (len(cipher_name) > 200 or ".." in cipher_name
                 or not re.fullmatch(r"weltgewebe-postgres-[A-Za-z0-9._-]+\.sql\.gz\.age", cipher_name)):
-            raise RuntimeError("Commonthing restored backup filename invalid")
+            raise CommonthingUnavailable("Commonthing restored backup filename invalid")
         cipher_sha = pull.get("sha256", "")
         plain_sha = pull.get("plaintext_sha256", "")
         if not (re.fullmatch(r"[0-9a-f]{64}", cipher_sha)
                 and re.fullmatch(r"[0-9a-f]{64}", plain_sha)):
-            raise RuntimeError("Commonthing recovery digest invalid")
+            raise CommonthingUnavailable("Commonthing recovery digest invalid")
         _commonthing_fields(pull, {
             "contract": "weltgewebe-offhost-backup-pull-v2",
             "remote_host": "commonserver-backup", "encryption": "age", "result": "ok",
         })
         pulled_at = _commonthing_stamp(pull.get("pulled_at", ""))
         if not 0 <= (snapshot_at - pulled_at).total_seconds() <= COMMONTHING_MAX_AGE_SECONDS:
-            raise RuntimeError("Commonthing restored pull is stale or newer than snapshot")
+            raise CommonthingUnavailable("Commonthing restored pull is stale or newer than snapshot")
         plain_name = cipher_name.removesuffix(".age")
         stem = plain_name.removesuffix(".sql.gz")
         cipher_path = str(COMMONTHING_ARCHIVE / cipher_name)
@@ -285,7 +296,7 @@ def _restore_commonthing_artifacts(
             plain_path: _commonthing_snapshot_size(snapshot, plain_path, COMMONTHING_METADATA_MAX_BYTES),
         }
         if shutil.disk_usage(STATE).free < COMMONTHING_DISK_RESERVE_BYTES + sum(sizes.values()):
-            raise RuntimeError("Commonthing restore disk reserve unavailable")
+            raise CommonthingUnavailable("Commonthing restore disk reserve unavailable")
         _restic("restore", snapshot, "--target", stage,
                 "--include", cipher_path, "--include", age_path, "--include", plain_path,
                 "--verify", timeout=240)
@@ -304,21 +315,21 @@ def _restore_commonthing_artifacts(
             "tables": "domain_accounts,domain_nodes,domain_edges,sessions,passkey_credentials,_sqlx_migrations",
         })
         if not pull.get("recipients") or not re.fullmatch(r"[1-9][0-9]{0,17}", plain.get("bytes", "")):
-            raise RuntimeError("Commonthing recovery manifest fields invalid")
+            raise CommonthingUnavailable("Commonthing recovery manifest fields invalid")
         for field in ("publication_sequence", "git_commit"):
             if age.get(field) != plain.get(field):
-                raise RuntimeError("Commonthing recovery manifest identity mismatch")
+                raise CommonthingUnavailable("Commonthing recovery manifest identity mismatch")
         if ("publication_sequence" in age
                 and not re.fullmatch(r"[1-9][0-9]{0,17}", age["publication_sequence"])):
-            raise RuntimeError("Commonthing recovery publication sequence invalid")
+            raise CommonthingUnavailable("Commonthing recovery publication sequence invalid")
         if "git_commit" in age and not re.fullmatch(r"[0-9a-f]{40}", age["git_commit"]):
-            raise RuntimeError("Commonthing recovery source identity invalid")
+            raise CommonthingUnavailable("Commonthing recovery source identity invalid")
         created_at = _commonthing_stamp(age.get("created_at", ""))
         observed_at = datetime.now(timezone.utc)
         if (created_at != _commonthing_stamp(plain.get("created_at", ""))
                 or not created_at <= pulled_at <= snapshot_at <= observed_at
                 or (observed_at - created_at).total_seconds() > COMMONTHING_MAX_AGE_SECONDS):
-            raise RuntimeError("Commonthing restored backup chronology or freshness invalid")
+            raise CommonthingUnavailable("Commonthing restored backup chronology or freshness invalid")
         actual_cipher_sha = _read_regular_restored(
             stage, cipher_path, sizes[cipher_path], digest_only=True,
         )
@@ -674,23 +685,32 @@ def main() -> int:
     commonthing_path = PROOF.with_name(COMMONTHING_PROOF_NAME)
     try:
         started_at = int(time.time())
+        started_monotonic = time.monotonic()
         mounted_device = _mount_identity()
         backup_run = _backup_timer_ready()
         snapshot_id, snapshot_time = _snapshot_for_backup_run(started_at, backup_run)
         restored_sha = _restore_digest(snapshot_id)
-        commonthing_proof = None
-        try:
-            commonthing_proof = _restore_commonthing_artifacts(snapshot_id, snapshot_time, backup_run[0])
-        except Exception as exc:
-            # Product-specific evidence may fail independently. Never claim
-            # a successful Commonthing restore from the generic host proof.
-            commonthing_path.unlink(missing_ok=True)
-            detail = str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__
-            print(f"Commonthing artifact restore unavailable: {detail}", file=sys.stderr)
         part = _next_check_part()
         # Ten successful daily partitions cover the entire repository exactly once.
         check_mode = f"--read-data-subset={part}/{CHECK_PARTS}"
         _restic("check", check_mode, "--retry-lock", "45m", timeout=65 * 60)
+        commonthing_proof = None
+        try:
+            # Four bounded listings and two restores can consume up to seven
+            # minutes. Preserve room for them and final host revalidation
+            # within the existing 80-minute systemd deadline. Leave a further
+            # three minutes for local hashing and final revalidation.
+            if time.monotonic() - started_monotonic > 70 * 60:
+                raise CommonthingUnavailable("Commonthing restore time budget unavailable")
+            commonthing_proof = _restore_commonthing_artifacts(snapshot_id, snapshot_time, backup_run[0])
+        except CommonthingUnavailable as exc:
+            # Only known product-data absence/incompatibility is isolated.
+            # Native Restic command failures, timeouts, malformed repository
+            # listings and restored byte/type discrepancies invalidate BOTH
+            # proofs through the outer handler, even if a rotating subset
+            # check would have missed the affected pack.
+            commonthing_path.unlink(missing_ok=True)
+            print(f"Commonthing artifact restore unavailable: {exc}", file=sys.stderr)
         if _mount_identity() != mounted_device:
             raise RuntimeError("backup mount identity changed while proving recovery")
         _require_backup_run_unchanged(backup_run)
