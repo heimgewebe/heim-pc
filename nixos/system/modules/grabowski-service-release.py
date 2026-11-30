@@ -62,16 +62,21 @@ def compatible_pair(base: Path, alternate: Path) -> tuple[str, str]:
             raise ValueError("package is not immutable and root-owned")
         doc = json.loads((package / MANIFEST).read_text())
         if (
-            doc.get("schema_version") != 1
-            or not RELEASE.fullmatch(doc.get("release_id", ""))
+            not isinstance(doc, dict)
+            or doc.get("schema_version") != 1
+            or not isinstance(doc.get("release_id"), str)
+            or not RELEASE.fullmatch(doc["release_id"])
             or doc["release_id"].split("-", 1)[0] != package.name.rsplit("-", 1)[-1]
-            or not re.fullmatch(r"[0-9a-f]{40}", doc.get("repo_head", ""))
+            or not isinstance(doc.get("repo_head"), str)
+            or not re.fullmatch(r"[0-9a-f]{40}", doc["repo_head"])
             or not doc["repo_head"].startswith(doc["release_id"].split("-", 1)[0])
         ):
             raise ValueError("package manifest identity mismatch")
         docs.append(doc)
     for field in ("runtime_lock_sha256", "entrypoint_contract_sha256"):
-        if not re.fullmatch(r"[0-9a-f]{64}", docs[0].get(field, "")) or docs[0][field] != docs[1].get(field):
+        if (not isinstance(docs[0].get(field), str)
+                or not re.fullmatch(r"[0-9a-f]{64}", docs[0][field])
+                or docs[0][field] != docs[1].get(field)):
             raise ValueError("incompatible " + field)
     if base == alternate or docs[0]["release_id"] == docs[1]["release_id"]:
         raise ValueError("two different releases required")
@@ -96,9 +101,13 @@ def render_bindings(
         for line in text.splitlines():
             if line.startswith("[") and line.endswith("]"):
                 section = line
-            if line.startswith(("#", ";")) or (base not in line and base_release not in line):
+            if line.startswith(("#", ";")):
                 continue
             key, sep, _ = line.partition("=")
+            if base not in line and base_release not in line:
+                if section == "[Service]" and sep and key.strip() in expected[unit] - {"Environment"}:
+                    raise ValueError("unversioned reset directive: " + unit + ":" + key)
+                continue
             if section != "[Service]" or not sep or key not in expected[unit] or key in seen:
                 raise ValueError("unexpected version binding: " + unit + ":" + key)
             seen.add(key)
