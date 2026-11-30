@@ -11,8 +11,12 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
     nixer.url = "github:heimgewebe/nixer/b229f81de906cc28b3e9cf8d29bf757232b6ed97";
+    nabu = {
+      url = "github:heimgewebe/nabu/b1507763516c7ac4711415b6b569ded498ead020";
+      flake = false;
+    };
   };
 
-  outputs = inputs@{ self, nixpkgs, microvm, nixer }:
+  outputs = inputs@{ self, nixpkgs, microvm, nixer, nabu }:
     (import ./nixos/system/flake.nix).outputs inputs;
 }
