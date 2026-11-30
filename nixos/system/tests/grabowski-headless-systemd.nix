@@ -1,4 +1,4 @@
-{ pkgs }:
+{ pkgs, serviceReleaseCandidate ? null }:
 let
   operator = import ../modules/grabowski-operator-package.nix { inherit pkgs; };
   broker = import ../modules/grabowski-broker-package.nix {
@@ -7,6 +7,40 @@ let
     packageOnly = true;
   };
   revision = "c8e9ad52-nixos-lock264e747ad05a-contract07fba47985cb";
+
+  # Explicit opt-in proof with an already reviewed compatible Nix package.
+  # No production module imports the fixture or its marker.
+  serviceReleaseGenerator = scope: pkgs.writeShellScript "ap04-vm-generator-${scope}" ''
+    exec ${pkgs.python3}/bin/python3 -B ${../modules/grabowski-service-release.py} \
+      ${scope} ${operator} ${serviceReleaseCandidate} "$1"
+  '';
+  serviceReleaseIdentity = pkgs.writeText "ap04-vm-native-identity.py" ''
+    import asyncio
+    import json
+    from pathlib import Path
+    import sys
+    from mcp import ClientSession
+    from mcp.client.streamable_http import streamablehttp_client
+
+    expected = json.loads(
+        (Path(sys.argv[1]) / "share/grabowski/nixos-integrity-manifest.json").read_text()
+    )
+    async def main():
+        async with streamablehttp_client("http://127.0.0.1:18181/mcp", timeout=10) as (r, w, *_):
+            async with ClientSession(r, w) as session:
+                await session.initialize()
+                answer = await session.call_tool(
+                    "grabowski_deployment_identity",
+                    {"reason": "isolated VM release proof", "user_intent": "AP04 regression"},
+                )
+                assert not answer.isError
+                payload = answer.structuredContent or json.loads(answer.content[0].text)
+                assert payload["integrity_contract"] == "nixos-immutable-v1", payload
+                assert all(payload["integrity"].values()), payload
+                assert payload["identity"]["repo_head"] == expected["repo_head"], payload
+                assert payload["identity"]["release_id"] == expected["release_id"], payload
+    asyncio.run(main())
+  '';
 
   # Isolated VM only: one harmless fixed command, never a production allowlist.
   benignResponse = builtins.toJSON {
@@ -331,6 +365,12 @@ pkgs.testers.runNixOSTest {
       brokerPackage = broker;
       releaseId = revision;
     };
+    systemd.generators = pkgs.lib.optionalAttrs (serviceReleaseCandidate != null) {
+      ap04-vm = serviceReleaseGenerator "system";
+    };
+    systemd.user.generators = pkgs.lib.optionalAttrs (serviceReleaseCandidate != null) {
+      ap04-vm = serviceReleaseGenerator "user";
+    };
     virtualisation.memorySize = 4096;
     virtualisation.cores = 2;
     documentation.enable = false;
@@ -338,7 +378,7 @@ pkgs.testers.runNixOSTest {
   };
 
   testScript = ''
-    machine.start()
+    machine.start(allow_reboot=${if serviceReleaseCandidate != null then "True" else "False"})
     machine.wait_for_unit("multi-user.target", timeout=240)
     for cmd in (
         "systemctl is-active persist.mount",
@@ -455,6 +495,82 @@ pkgs.testers.runNixOSTest {
             timeout=120,
         )
 
+    ${pkgs.lib.optionalString (serviceReleaseCandidate != null) ''
+      with subtest("AP04 VM-only coordinated release selection and reboot"):
+          import json
+          import shlex
+          base = "${operator}"
+          alternate = "${serviceReleaseCandidate}"
+          manifest = json.loads(machine.succeed(
+              "cat " + alternate + "/share/grabowski/nixos-integrity-manifest.json"
+          ))
+          boot = machine.succeed("readlink -f /run/current-system").strip()
+          broker_unit = machine.succeed(
+              "readlink -f /etc/systemd/system/grabowski-privileged-broker@.service"
+          ).strip()
+          def userctl(command):
+              return "su -s ${pkgs.bash}/bin/bash -c " + shlex.quote(
+                  "XDG_RUNTIME_DIR=/run/user/1000 "
+                  "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus "
+                  "systemctl --user " + command
+              ) + " alex"
+          def reload_release():
+              machine.succeed("systemctl daemon-reload")
+              machine.succeed(userctl("daemon-reload"))
+              machine.succeed("systemctl restart grabowski-operator.service")
+          def check_release(target):
+              other = alternate if target == base else base
+              units = {
+                  "system": [
+                      "grabowski-operator.service",
+                      "grabowski-ntfy-retry.service",
+                      "grabowski-recovery-refresh.service",
+                      "grabowski-repoground-post-merge-reconcile.service",
+                      "grabowski-runtime-retention.service",
+                      "grabowski-worktree-hygiene.service",
+                  ],
+                  "user": ["grabowski-client-snapshot-refresh.service"],
+              }
+              for scope, names in units.items():
+                  for name in names:
+                      command = "show -p ExecStart -p ExecStartPre -p ExecStartPost -p Environment " + name
+                      result = machine.succeed(
+                          "systemctl " + command if scope == "system" else userctl(command)
+                      )
+                      assert target in result and other not in result, (scope, name, result)
+              machine.wait_until_succeeds(
+                  "PYTHONPATH=${operator}/lib/python3.12/site-packages "
+                  "${pkgs.python312}/bin/python3 -B ${verifyMcp}", timeout=160,
+              )
+              machine.succeed(
+                  "PYTHONPATH=${operator}/lib/python3.12/site-packages "
+                  "${pkgs.python312}/bin/python3 -B ${serviceReleaseIdentity} " + target
+              )
+              assert machine.succeed("readlink -f /run/current-system").strip() == boot
+              assert machine.succeed(
+                  "readlink -f /etc/systemd/system/grabowski-privileged-broker@.service"
+              ).strip() == broker_unit
+          check_release(base)
+          machine.succeed("install -d -m 0755 /var/lib/grabowski-ap04-vm")
+          machine.succeed("echo " + shlex.quote(manifest["release_id"]) +
+                          " > /var/lib/grabowski-ap04-vm/selection")
+          machine.succeed("chmod 0644 /var/lib/grabowski-ap04-vm/selection")
+          reload_release()
+          check_release(alternate)
+          boot_id = machine.succeed("cat /proc/sys/kernel/random/boot_id").strip()
+          machine.reboot()
+          machine.wait_for_unit("multi-user.target", timeout=160)
+          machine.wait_for_unit("grabowski-operator.service", timeout=160)
+          machine.wait_for_unit("user@1000.service", timeout=120)
+          assert machine.succeed("cat /proc/sys/kernel/random/boot_id").strip() != boot_id
+          check_release(alternate)
+          machine.succeed("systemctl start grabowski-runtime-retention.service")
+          machine.succeed("test $(systemctl show -P Result grabowski-runtime-retention.service) = success")
+          machine.succeed("chmod 0666 /var/lib/grabowski-ap04-vm/selection")
+          reload_release()
+          check_release(base)
+          machine.succeed("rm /var/lib/grabowski-ap04-vm/selection")
+    ''}
     with subtest("canonical per-request root broker is fail-closed"):
         machine.succeed("${pkgs.python3}/bin/python3 ${rootBrokerNegative}")
         machine.succeed("${pkgs.python3}/bin/python3 ${wrongMainPid}")
