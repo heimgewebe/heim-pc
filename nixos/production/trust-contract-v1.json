@@ -42,6 +42,11 @@
       "owns_runtime_nixpkgs": true,
       "runtime_nixpkgs_lock_node": "nixpkgs",
       "runtime_nixpkgs_required_revision": "fa1373130d5a21c040a47c5dbe1913d59ed91808"
+    },
+    "nabu": {
+      "lock_node": "nabu",
+      "required_revision": "b1507763516c7ac4711415b6b569ded498ead020",
+      "required_nar_hash": "sha256-awdoc160yb8cGF14J5vb4s4GtbL6F7wurHEsB95DneU="
     }
   },
   "managed_nix_verifier": {
