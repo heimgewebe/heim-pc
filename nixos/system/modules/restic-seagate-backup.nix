@@ -147,7 +147,7 @@
         if [ "$SERVICE_RESULT" != "success" ] ||
            [ "$EXIT_CODE" != "exited" ] ||
            [ "$EXIT_STATUS" != "0" ]; then
-          exec ${pkgs.coreutils}/bin/rm -f -- /var/lib/heim-pc-restic-recovery-probe/proof.json
+          exec ${pkgs.coreutils}/bin/rm -f -- /var/lib/heim-pc-restic-recovery-probe/proof.json /var/lib/heim-pc-restic-recovery-probe/commonthing-artifact-proof.json
         fi
       ''}";
       Environment = [
