@@ -404,6 +404,9 @@ jobs:
       - name: Install Nix
         uses: DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25 # v22
         with:
+          # Upstream Nix 2.35.6 passed the exact NABU live-system comparison
+          # (run 46359037858); Determinate Nix repeatedly lost .drv dependencies.
+          determinate: false
           extra-conf: |
             require-sigs = true
             fallback = true
