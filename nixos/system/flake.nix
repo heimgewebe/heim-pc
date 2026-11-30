@@ -460,7 +460,7 @@
                   packageOnly = true;
                 };
                 releaseId =
-                  "c8e9ad52-nixos-lock264e747ad05a-contract07fba47985cb";
+                  "85ff7739-nixos-lock264e747ad05a-contract905c7fd9acc3";
               };
             })
           ];
@@ -566,8 +566,8 @@
               inherit pkgs;
               packageOnly = true;
             };
-            release = "c8e9ad52-nixos-lock264e747ad05a-contract07fba47985cb";
-            revision = "c8e9ad52b252542ebd7706d5ae5993815bc20819";
+            release = "85ff7739-nixos-lock264e747ad05a-contract905c7fd9acc3";
+            revision = "85ff773922da222d11f083bc9aa56912421a2741";
             lockSha256 = "264e747ad05a536e9ca7639c6cba5a45636b93df0fe3153b4ae040ec14d456e3";
           in
           assert operator.passthru.releaseId == release && broker.passthru.releaseId == release;
@@ -747,7 +747,7 @@ for argv0 in (
                          + result.stderr[-2000:] + result.stdout[-500:])
 print("Nix kernel Python and distinct operator/forged argv0 identities verified")
 PY
-            # Runtime assembly must match the full original 208-tool MCP
+            # Runtime assembly must match the full original 209-tool MCP
             # surface, not the older 53-tool core. Register tools only; no
             # MCP listener, privileged operation or production state is used.
             PYTHONPATH="${operator}/lib/python3.12/site-packages" \
@@ -761,7 +761,7 @@ if (contract.get("mode"), contract.get("module"), contract.get("source")) != (
 ):
     raise SystemExit("pinned canonical runtime module/source contract changed")
 expected = contract.get("expected_tools")
-if not isinstance(expected, list) or len(expected) != 208 or len(set(expected)) != 208:
+if not isinstance(expected, list) or len(expected) != 209 or len(set(expected)) != 209:
     raise SystemExit("canonical runtime tool list is incomplete")
 if "grabowski_chronik_full_search" not in expected:
     raise SystemExit("Chronik full-search tool missing from NixOS canonical contract")
@@ -769,14 +769,14 @@ actual = [
     tool.name
     for tool in importlib.import_module("grabowski_operator").mcp._tool_manager.list_tools()
 ]
-if len(actual) != 208 or set(actual) != set(expected):
+if len(actual) != 209 or set(actual) != set(expected):
     raise SystemExit(
-        "Nix Grabowski runtime tool surface differs from canonical 208-tool release: "
+        "Nix Grabowski runtime tool surface differs from canonical 209-tool release: "
         + str({"missing": sorted(set(expected) - set(actual)),
                "unexpected": sorted(set(actual) - set(expected))})
     )
 PY
-            # Prove the real executable reaches the canonical 208-tool MCP
+            # Prove the real executable reaches the canonical 209-tool MCP
             # surface, not just the legacy 53-tool core. No host resources
             # are mounted and no tools are invoked; only initialize/list.
             PYTHONPATH="${operator}/lib/python3.12/site-packages" \
@@ -797,8 +797,8 @@ source_contract = json.loads(
     (root / "share/grabowski/config/runtime-entrypoint.json").read_text()
 )
 expected = set(source_contract["expected_tools"])
-if len(expected) != 208:
-    raise SystemExit("canonical expected tool catalog is not exactly 208")
+if len(expected) != 209:
+    raise SystemExit("canonical expected tool catalog is not exactly 209")
 
 with tempfile.TemporaryDirectory(prefix="nixos-grabowski-mcp-") as home:
     env = {
@@ -1069,7 +1069,7 @@ PY
           assert cfg.heimPc.grabowskiProduction.operatorPackage.outPath == originalOperator.outPath;
           assert cfg.heimPc.grabowskiProduction.brokerPackage.outPath == originalBroker.outPath;
           assert cfg.heimPc.grabowskiProduction.releaseId ==
-            "c8e9ad52-nixos-lock264e747ad05a-contract07fba47985cb";
+            "85ff7739-nixos-lock264e747ad05a-contract905c7fd9acc3";
           assert cfg.system.configurationRevision == sourceRevision;
           assert cfg.system.switch.enable;
           assert cfg.fileSystems."/".device == "/dev/disk/by-label/NIXOS_STAGE0_ROOT";
@@ -1131,7 +1131,7 @@ PY
         # operator/broker artifacts fail before enabling either service.
         grabowski-production-unit-contract =
           let
-            release = "c8e9ad52-nixos-lock264e747ad05a-contract07fba47985cb";
+            release = "85ff7739-nixos-lock264e747ad05a-contract905c7fd9acc3";
             inactive = self.nixosConfigurations.heim-pc-seagate-primary-candidate.config;
             candidatePkgs = self.nixosConfigurations.heim-pc-seagate-grabowski-headless-candidate.pkgs;
             pinnedOperator = import ./modules/grabowski-operator-package.nix { pkgs = candidatePkgs; };
@@ -1176,7 +1176,7 @@ PY
           assert !inactive.heimPc.grabowskiProduction.enable;
           assert inactive.heimPc.grabowskiProduction.operatorPackage == null;
           assert inactive.heimPc.grabowskiProduction.brokerPackage.passthru.sourceRevision
-            == "c8e9ad52b252542ebd7706d5ae5993815bc20819";
+            == "85ff773922da222d11f083bc9aa56912421a2741";
           assert !(builtins.tryEval noPackages.system.build.toplevel.drvPath).success;
           assert !(builtins.tryEval wrongOperator.system.build.toplevel.drvPath).success;
           assert !(builtins.tryEval wrongBroker.system.build.toplevel.drvPath).success;

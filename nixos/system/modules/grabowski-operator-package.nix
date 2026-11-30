@@ -2,12 +2,12 @@
 let
   # Identical Git source as the already built canonical Rootbroker package.
   # Every dependency must also match the hashed upstream runtime.lock.txt.
-  sourceRevision = "c8e9ad52b252542ebd7706d5ae5993815bc20819";
-  releaseId = "c8e9ad52-nixos-lock264e747ad05a-contract07fba47985cb";
+  sourceRevision = "85ff773922da222d11f083bc9aa56912421a2741";
+  releaseId = "85ff7739-nixos-lock264e747ad05a-contract905c7fd9acc3";
   lockSha256 = "264e747ad05a536e9ca7639c6cba5a45636b93df0fe3153b4ae040ec14d456e3";
   sourceArchive = pkgs.fetchurl {
     url = "https://codeload.github.com/heimgewebe/grabowski/tar.gz/${sourceRevision}";
-    hash = "sha256-SmtkIukEfHRctMuZ6tG1cz9bZi/uEiLTvfbKA9rjNoI=";
+    hash = "sha256-4KGvc+xBIvlWtqYLbOp0Vx0ByZnM6HqhBvw6utIir0Y=";
   };
   python = pkgs.python312;
   pip = pkgs.python312Packages.pip;
@@ -41,7 +41,7 @@ let
 in
 pkgs.stdenvNoCC.mkDerivation {
   pname = "grabowski-operator";
-  version = "c8e9ad52";
+  version = "85ff7739";
   dontUnpack = true;
   nativeBuildInputs = [
     pkgs.gnutar pkgs.gzip pkgs.makeWrapper pip pkgs.coreutils
@@ -78,7 +78,7 @@ pkgs.stdenvNoCC.mkDerivation {
     export GRABOWSKI_NIXOS_GIT_BIN="$out/bin/git"
     export GRABOWSKI_NIXOS_GH_BIN="$out/bin/gh"
 
-    # Reproduce the ORIGINAL canonical 208-tool deployment entrypoint.
+    # Reproduce the ORIGINAL canonical 209-tool deployment entrypoint.
     # The source file name differs from the Python module name: the public
     # runtime-entrypoint.json intentionally maps src/grabowski_runtime.py to
     # grabowski_operator and src/grabowski_operator.py to
@@ -105,7 +105,7 @@ if not (
 ):
     raise SystemExit("unexpected upstream canonical runtime entrypoint")
 expected = contract.get("expected_tools")
-if not (isinstance(expected, list) and len(expected) == 208
+if not (isinstance(expected, list) and len(expected) == 209
         and len(set(expected)) == len(expected)):
     raise SystemExit("canonical runtime tool contract changed")
 supporting = contract.get("supporting_sources")
@@ -144,7 +144,7 @@ for entry in entries:
         content = content.replace("/usr/bin/git", os.environ["GRABOWSKI_NIXOS_GIT_BIN"])
         content = content.replace("/usr/bin/gh", os.environ["GRABOWSKI_NIXOS_GH_BIN"])
         dst.write_text(content)
-    # The copied full upstream runtime is still the canonical 208-tool
+    # The copied full upstream runtime is still the canonical 209-tool
     # entrypoint. Repair only Nix-specific argv0 and catalog discovery.
     if original == "src/grabowski_runtime.py":
         content = dst.read_text()
