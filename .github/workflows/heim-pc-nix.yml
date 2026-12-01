@@ -602,7 +602,7 @@ jobs:
           fi
           # Observe the existing build, not a new build or an activation decision.
           # Diagnostic availability must not change the required live-system gate.
-          if ! python3 - "$closure" "$GITHUB_SHA" <<'PY'
+          if ! python3 - "$closure" "$EXPECTED_SOURCE_REVISION" <<'PY'
           import json
           import subprocess
           import sys
