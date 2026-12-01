@@ -600,3 +600,37 @@ jobs:
           if grep -Ei 'ordering cycle|deleted to break.*cycle|cyclic ordering' "$log"; then
             exit 1
           fi
+          # Observe the existing build, not a new build or an activation decision.
+          # Diagnostic availability must not change the required live-system gate.
+          if ! python3 - "$closure" "$GITHUB_SHA" <<'PY'
+          import json
+          import subprocess
+          import sys
+          from pathlib import Path
+          from scripts.nixos_production_install import closure_manifest_metadata
+
+          closure, revision = sys.argv[1:]
+          if (Path(closure) / "etc/heim-pc/source-revision").read_text(
+              encoding="utf-8"
+          ).strip() != revision:
+              raise SystemExit("CI build observation: embedded revision mismatch")
+          paths = json.loads(subprocess.check_output(
+              ["nix", "path-info", "--json", "--recursive", closure],
+              timeout=120,
+          ))
+          report = {
+              "schema_version": 1,
+              "kind": "heim_pc.ci_build_observation",
+              "source_revision": revision,
+              "system_closure": closure,
+              "nar_hash": paths[closure]["narHash"],
+              **closure_manifest_metadata(paths),
+              "activation_authorized": False,
+          }
+          print("HEIM_PC_CI_BUILD_OBSERVATION_V1=" + json.dumps(
+              report, sort_keys=True, separators=(",", ":")
+          ))
+          PY
+          then
+            echo "::warning::CI build observation unavailable; no provenance report issued"
+          fi
