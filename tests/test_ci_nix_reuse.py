@@ -244,6 +244,11 @@ class QueueAdmissionTests(unittest.TestCase):
             ["gh", "api", f"repos/{REPO}/rules/branches/main?per_page=100"],
         ], calls)
 
+    def test_squash_queue_admission(self):
+        rules = self.rules()
+        rules[0]["parameters"]["merge_method"] = "SQUASH"
+        self.assertEqual("admission=true", self.select(rules=rules)[0])
+
     def test_never_admit_other_contexts(self):
         for env in (
             {"EVENT_NAME": "merge_group"}, {"EVENT_NAME": "push"},
@@ -280,7 +285,7 @@ class QueueAdmissionTests(unittest.TestCase):
                 elif case == "wrong-source":
                     rules[0]["ruleset_source"] = "other/repo"
                 elif case == "wrong-method":
-                    rules[0]["parameters"]["merge_method"] = "SQUASH"
+                    rules[0]["parameters"]["merge_method"] = "REBASE"
                 elif case == "wrong-grouping":
                     rules[0]["parameters"]["grouping_strategy"] = "HEADGREEN"
                 elif case == "loose-checks":
