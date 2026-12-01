@@ -87,6 +87,29 @@ class DecisionTests(unittest.TestCase):
         s["server_recovery"] = {"valid": False}
         self.assertEqual(refresh.decide(s, now=NOW), "refresh")
 
+    def test_boot_after_interrupted_refresh_without_unit_exit_timestamp(self):
+        # The already-triggered calendar run was interrupted by a reboot.
+        # Its old source marker remains historical, both root proofs are gone,
+        # and the new boot has no in-memory successful backup exit timestamp.
+        # The root probe must authenticate the prior completed backup itself.
+        status = current_status()
+        status["ready_for_privileged_actions"] = False
+        for key in ("local_backup_fresh", "server_recovery_fresh",
+                    "server_recovery_source_current"):
+            status["checks"][key] = False
+        status["local_backup"]["valid"] = False
+        status["server_recovery"]["valid"] = False
+        status["server_recovery_source_publication"]["current"] = False
+        self.assertEqual(
+            refresh.decide(status, now=NOW, latest_backup_finished_unix=None),
+            "refresh",
+        )
+        self.assertEqual(
+            refresh.decide(current_status(), now=NOW,
+                           latest_backup_finished_unix=None),
+            "skip",
+        )
+
     def test_invalid_previous_marker_allows_new_native_backup_probe(self):
         s = current_status()
         s["ready_for_privileged_actions"] = False
@@ -476,9 +499,10 @@ class DeclarationTests(unittest.TestCase):
         self.assertIn('RestrictAddressFamilies = [ "AF_UNIX" "AF_INET" ];', module)
         self.assertIn('CapabilityBoundingSet = [ ];', module)
 
-    def test_two_recovery_opportunities_after_native_backup(self):
+    def test_calendar_recovery_and_boot_catchup_share_one_service(self):
         module = MODULE.read_text()
         self.assertIn('OnCalendar = "*-*-* 09,21:15:00";', module)
+        self.assertIn('OnBootSec = "5min";', module)
         self.assertIn('RandomizedDelaySec = "10m";', module)
         self.assertIn('Persistent = true;', module)
         self.assertIn('Unit = "grabowski-recovery-refresh.service";', module)

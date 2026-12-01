@@ -632,6 +632,9 @@ in
       timerConfig = {
         # After the native morning/evening Restic backup opportunities.
         OnCalendar = "*-*-* 09,21:15:00";
+        # Persistent calendar timers do not retry an already-triggered run
+        # interrupted by reboot. Reuse the same idempotent refresh on boot.
+        OnBootSec = "5min";
         RandomizedDelaySec = "10m";
         Persistent = true;
         Unit = "grabowski-recovery-refresh.service";
