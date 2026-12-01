@@ -174,7 +174,7 @@ jobs:
               qp, cp = queue["parameters"], checks["parameters"]
               return (
                   qp.get("grouping_strategy") == "ALLGREEN"
-                  and qp.get("merge_method") == "MERGE"
+                  and qp.get("merge_method") in ("MERGE", "SQUASH")
                   and cp.get("strict_required_status_checks_policy") is True
                   and cp.get("do_not_enforce_on_create") is False
                   and all(
