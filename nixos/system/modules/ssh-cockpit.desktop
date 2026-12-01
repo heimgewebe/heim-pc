@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=SSH-Cockpit
+Comment=Heim-PC-Sitzungen und Werkzeuge öffnen
+Exec=/run/current-system/sw/bin/konsole --separate -e /home/alex/.local/bin/heim-cockpit
+TryExec=/home/alex/.local/bin/heim-cockpit
+Icon=utilities-terminal
+Terminal=false
+Categories=System;
+Keywords=SSH;tmux;Terminal;Cockpit;
+StartupNotify=false

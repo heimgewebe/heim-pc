@@ -26,6 +26,13 @@ in {
     services.displayManager.sddm.settings.Autologin.Relogin = true;
     services.desktopManager.plasma6.enable = true;
 
+    # Host-side desktop entry only: the existing infra release owns the CLI.
+    # Install only for the account owning the cockpit and its tmux sessions.
+    users.users.alex.packages = [
+      (pkgs.writeTextDir "share/applications/ssh-cockpit.desktop"
+        (builtins.readFile ./ssh-cockpit.desktop))
+    ];
+
     # Plasma enables the KDE native host, but Chrome only receives its manifest
     # when the Chromium-based browser policy module is enabled as well.
     programs.chromium.enable = true;
