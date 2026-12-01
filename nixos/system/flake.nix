@@ -460,7 +460,7 @@
                   packageOnly = true;
                 };
                 releaseId =
-                  "85ff7739-nixos-lock264e747ad05a-contract905c7fd9acc3";
+                  "98e9b49e-nixos-lock264e747ad05a-contract905c7fd9acc3";
               };
             })
           ];
@@ -566,8 +566,8 @@
               inherit pkgs;
               packageOnly = true;
             };
-            release = "85ff7739-nixos-lock264e747ad05a-contract905c7fd9acc3";
-            revision = "85ff773922da222d11f083bc9aa56912421a2741";
+            release = "98e9b49e-nixos-lock264e747ad05a-contract905c7fd9acc3";
+            revision = "98e9b49e6d1ba33de90b62e685a1480a9db95b32";
             lockSha256 = "264e747ad05a536e9ca7639c6cba5a45636b93df0fe3153b4ae040ec14d456e3";
           in
           assert operator.passthru.releaseId == release && broker.passthru.releaseId == release;
@@ -1069,7 +1069,7 @@ PY
           assert cfg.heimPc.grabowskiProduction.operatorPackage.outPath == originalOperator.outPath;
           assert cfg.heimPc.grabowskiProduction.brokerPackage.outPath == originalBroker.outPath;
           assert cfg.heimPc.grabowskiProduction.releaseId ==
-            "85ff7739-nixos-lock264e747ad05a-contract905c7fd9acc3";
+            "98e9b49e-nixos-lock264e747ad05a-contract905c7fd9acc3";
           assert cfg.system.configurationRevision == sourceRevision;
           assert cfg.system.switch.enable;
           assert cfg.fileSystems."/".device == "/dev/disk/by-label/NIXOS_STAGE0_ROOT";
@@ -1131,7 +1131,7 @@ PY
         # operator/broker artifacts fail before enabling either service.
         grabowski-production-unit-contract =
           let
-            release = "85ff7739-nixos-lock264e747ad05a-contract905c7fd9acc3";
+            release = "98e9b49e-nixos-lock264e747ad05a-contract905c7fd9acc3";
             inactive = self.nixosConfigurations.heim-pc-seagate-primary-candidate.config;
             candidatePkgs = self.nixosConfigurations.heim-pc-seagate-grabowski-headless-candidate.pkgs;
             pinnedOperator = import ./modules/grabowski-operator-package.nix { pkgs = candidatePkgs; };
@@ -1176,7 +1176,7 @@ PY
           assert !inactive.heimPc.grabowskiProduction.enable;
           assert inactive.heimPc.grabowskiProduction.operatorPackage == null;
           assert inactive.heimPc.grabowskiProduction.brokerPackage.passthru.sourceRevision
-            == "85ff773922da222d11f083bc9aa56912421a2741";
+            == "98e9b49e6d1ba33de90b62e685a1480a9db95b32";
           assert !(builtins.tryEval noPackages.system.build.toplevel.drvPath).success;
           assert !(builtins.tryEval wrongOperator.system.build.toplevel.drvPath).success;
           assert !(builtins.tryEval wrongBroker.system.build.toplevel.drvPath).success;
