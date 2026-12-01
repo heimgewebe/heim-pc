@@ -2018,3 +2018,72 @@ def test_native_profile_policy_drift_fails_closed(tmp_path, monkeypatch):
     monkeypatch.setattr(managed_nix, "_CONTRACT_PATH", path)
     with pytest.raises(RuntimeError, match="native build receipt profile"):
         managed_nix._load_managed_contract()
+
+
+def test_native_receipt_cli_roundtrip_preserves_build_only_evidence(tmp_path):
+    native, lifecycle = _native_evidence_fixture()
+    native_path = tmp_path / "native.json"
+    lifecycle_path = tmp_path / "lifecycle.json"
+    output_path = tmp_path / "output.json"
+    receipt_path = tmp_path / "receipt.json"
+    for path, value in (
+        (native_path, native),
+        (lifecycle_path, lifecycle),
+        (output_path, native),
+    ):
+        path.write_text(json.dumps(value), encoding="utf-8")
+
+    script = Path(__file__).parents[1] / "scripts" / "managed_nix.py"
+    command = [sys.executable, str(script), "--canonical-json"]
+    compile_command = command + [
+        "compile-native-build-receipt",
+        str(native_path),
+        str(lifecycle_path),
+        str(output_path),
+    ]
+    compiled = subprocess.run(compile_command, capture_output=True, check=False)
+    assert compiled.returncode == 0, compiled.stderr
+    assert compiled.stderr == b""
+    expected = managed_nix.make_native_build_receipt(native, lifecycle, native)
+    assert compiled.stdout == managed_nix.canonical_json(expected) + b"\n"
+    assert json.loads(compiled.stdout)["activation_authorized"] is False
+    receipt_path.write_bytes(compiled.stdout)
+
+    validate_command = command + ["validate-build-receipt", str(receipt_path)]
+    validated = subprocess.run(validate_command, capture_output=True, check=False)
+    assert validated.returncode == 0, validated.stderr
+    assert validated.stderr == b""
+    assert validated.stdout == compiled.stdout
+
+    # A distinct managed output must not produce canonical evidence.
+    changed_output = copy.deepcopy(native)
+    changed_output["source_revision"] = "0" * 40
+    output_path.write_text(json.dumps(changed_output), encoding="utf-8")
+    rejected = subprocess.run(compile_command, capture_output=True, check=False)
+    assert rejected.returncode == 1
+    assert rejected.stdout == b""
+    assert b"managed task output does not equal native build receipt" in rejected.stderr
+
+
+@pytest.mark.parametrize("field, value", [
+    ("source_revision", "0" * 40),
+    ("activation_authorized", True),
+])
+def test_native_receipt_cli_rejects_projection_tampering(tmp_path, field, value):
+    native, lifecycle = _native_evidence_fixture()
+    compiled = managed_nix.make_native_build_receipt(native, lifecycle, native)
+    assert compiled[field] != value
+    compiled[field] = value
+    receipt_path = tmp_path / "tampered-receipt.json"
+    receipt_path.write_text(json.dumps(compiled), encoding="utf-8")
+
+    script = Path(__file__).parents[1] / "scripts" / "managed_nix.py"
+    completed = subprocess.run(
+        [sys.executable, str(script), "--canonical-json",
+         "validate-build-receipt", str(receipt_path)],
+        capture_output=True,
+        check=False,
+    )
+    assert completed.returncode == 1
+    assert completed.stdout == b""
+    assert b"native build receipt projection drifted" in completed.stderr
