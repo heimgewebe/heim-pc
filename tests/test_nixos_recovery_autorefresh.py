@@ -502,7 +502,11 @@ class DeclarationTests(unittest.TestCase):
     def test_calendar_recovery_and_boot_catchup_share_one_service(self):
         module = MODULE.read_text()
         self.assertIn('OnCalendar = "*-*-* 09,21:15:00";', module)
-        self.assertIn('OnBootSec = "5min";', module)
+        # A persistent prior trigger can suppress an elapsed OnBootSec on
+        # late activation. Keep the catchup relative to timer activation.
+        self.assertIn('OnActiveSec = "5min";', module)
+        timer = module.split('systemd.timers."grabowski-recovery-refresh"', 1)[1]
+        self.assertNotIn('OnBootSec =', timer)
         self.assertIn('RandomizedDelaySec = "10m";', module)
         self.assertIn('Persistent = true;', module)
         self.assertIn('Unit = "grabowski-recovery-refresh.service";', module)

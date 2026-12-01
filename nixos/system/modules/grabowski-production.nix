@@ -632,9 +632,11 @@ in
       timerConfig = {
         # After the native morning/evening Restic backup opportunities.
         OnCalendar = "*-*-* 09,21:15:00";
-        # Persistent calendar timers do not retry an already-triggered run
-        # interrupted by reboot. Reuse the same idempotent refresh on boot.
-        OnBootSec = "5min";
+        # Persistent calendar timers do not retry an interrupted run. An
+        # already elapsed OnBootSec can also be suppressed by a saved stamp.
+        # Schedule from timer activation (including late boot or restart);
+        # the same idempotent refresh skips already-current recovery proof.
+        OnActiveSec = "5min";
         RandomizedDelaySec = "10m";
         Persistent = true;
         Unit = "grabowski-recovery-refresh.service";
