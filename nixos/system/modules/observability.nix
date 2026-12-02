@@ -32,6 +32,9 @@ in
     mtr iperf3 tcpdump bind.dnsutils openssl
     hyperfine nix-diff nvd nix-output-monitor
     sqlite
+    # Frequently used operator probes; heavier profilers remain on-demand.
+    ethtool skopeo duckdb
+    drm_info vulkan-tools mesa-demos wayland-utils
   ]);
 
   # smartd appends native per-device attributes at its existing check interval.

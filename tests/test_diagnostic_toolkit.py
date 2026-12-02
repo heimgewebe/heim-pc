@@ -16,6 +16,8 @@ EXPECTED = {
     "dmidecode", "sysstat", "lsof", "psmisc", "smem", "mtr", "iperf",
     "tcpdump", "bind", "openssl", "hyperfine", "nix-diff", "nvd",
     "nix-output-monitor", "sqlite",
+    "ethtool", "skopeo", "duckdb", "drm_info",
+    "vulkan-tools", "mesa-demos", "wayland-utils",
 }
 # bind may also be installed by unrelated VM networking dependencies.
 PHYSICAL_ONLY = EXPECTED - {"bind"}
@@ -90,6 +92,21 @@ class DiagnosticToolkitTest(unittest.TestCase):
     def test_production_has_baseline(self):
         actual = packages(PHYSICAL)
         self.assertFalse(EXPECTED - actual, sorted(EXPECTED - actual))
+
+    def test_production_toplevel_derivation_evaluates(self):
+        # Package names alone do not force transitive dependencies (e.g. CUDA
+        # license checks). Evaluate the exact toplevel derivation without a build.
+        result = subprocess.run(
+            [
+                "nix", "--extra-experimental-features", "nix-command flakes",
+                "eval", "--offline", "--raw",
+                f"./nixos/system#nixosConfigurations.{PHYSICAL}.config.system.build.toplevel.drvPath",
+            ],
+            cwd=ROOT, capture_output=True, text=True, timeout=120,
+            check=True,
+        )
+        self.assertTrue(result.stdout.startswith("/nix/store/"))
+        self.assertTrue(result.stdout.endswith(".drv"))
 
     def test_production_memory_recorder_is_enabled_and_operator_readable(self):
         actual = recorder(PHYSICAL)
