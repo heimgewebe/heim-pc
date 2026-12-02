@@ -11,8 +11,14 @@ let
     export SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt
     export HOME="$TMPDIR"
     ref="docker://docker.io/library/postgres@sha256:5db6dac2ef5dcff512f4f00a009c3c332b9f2f28f24277175bf3e4a3d02ef83a"
+    # The sandbox has no host containers policy. Only the test fixture's
+    # exact repository is accepted; the index digest and fixed-output NAR
+    # hash independently bind every retrieved byte.
+    cat > "$TMPDIR/policy.json" <<'JSON'
+    {"default":[{"type":"reject"}],"transports":{"docker":{"docker.io/library/postgres":[{"type":"insecureAcceptAnything"}]}}}
+    JSON
     mkdir -p "$out"
-    skopeo --override-os linux --override-arch amd64 copy --preserve-digests "$ref" "dir:$out"
+    skopeo --policy "$TMPDIR/policy.json" --override-os linux --override-arch amd64 copy --preserve-digests "$ref" "dir:$out"
     skopeo inspect --raw "$ref" > "$out/index.json"
     printf '%s  %s\n' 5db6dac2ef5dcff512f4f00a009c3c332b9f2f28f24277175bf3e4a3d02ef83a "$out/index.json" | sha256sum -c -
   '';
