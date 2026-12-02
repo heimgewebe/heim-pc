@@ -6,8 +6,9 @@ in
 {
   # Proven on the physical ASUS B550-F / Ryzen 5900XT on 2026-11-24.
   # No force_id, ACPI resource override, fan manual mode or background polling.
-  # This is a reversible mitigation, not a substitute for checking cooler
-  # contact and sustained high-load thermal reserve. Re-evaluate after service.
+  # The CPU cap was retired after reconnecting the exhaust fan and verifying
+  # a bounded CPU-load test. EPP and guarded automatic fan mitigation remain.
+  # Longer mixed-load thermal reserve still requires monitoring.
   boot.kernelModules = [ "nct6775" ];
 
   systemd.services.heim-pc-thermal-mitigation = {
