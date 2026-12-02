@@ -16,6 +16,8 @@ EXPECTED = {
     "dmidecode", "sysstat", "lsof", "psmisc", "smem", "mtr", "iperf",
     "tcpdump", "bind", "openssl", "hyperfine", "nix-diff", "nvd",
     "nix-output-monitor", "sqlite",
+    "ethtool", "nvtop", "skopeo", "duckdb", "drm_info",
+    "vulkan-tools", "mesa-demos", "wayland-utils",
 }
 # bind may also be installed by unrelated VM networking dependencies.
 PHYSICAL_ONLY = EXPECTED - {"bind"}
