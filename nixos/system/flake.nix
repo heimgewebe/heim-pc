@@ -554,6 +554,9 @@
       };
 
       checks.${system} = {
+        # Real protected recovery service regression with synthetic inputs.
+        commonthing-recovery-systemd =
+          import ./tests/commonthing-recovery-systemd.nix { inherit pkgs; };
         # Built artifact admission, not a live privileged-action or boot test.
         # This check forces BOTH immutable binaries into the closure, verifies
         # the complete locked operator startup import and compares the release

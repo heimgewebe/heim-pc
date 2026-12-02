@@ -1,5 +1,6 @@
 { lib, pkgs, ... }:
 {
+  imports = [ ./commonthing-recovery-service.nix ];
   # The Seagate host boots without the external backup disk. The mount is
   # mounted on demand and released after idle; a missing disk must never
   # redirect backups into the root filesystem.
