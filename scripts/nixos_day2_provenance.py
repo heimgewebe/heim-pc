@@ -10,13 +10,14 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-from pathlib import Path
 import re
 import stat
 import subprocess
 import sys
 import tempfile
-from typing import Any, Callable
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -236,6 +237,71 @@ def verify(
             "activation_authority",
         ],
     }
+
+
+
+def prepare_verified_activation_request(
+    receipt_raw: bytes, authority_raw: bytes, *,
+    expected_authority_sha256: str,
+    expected_target: str,
+    now: Callable[[], str],
+    api: Callable[[str], Any],
+    path_info: Callable[[str], dict[str, Any]],
+    embedded_revision: Callable[[str], str],
+    attest: Callable[[bytes, dict[str, Any]], Any],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Prepare existing executor arguments, not issue execution authority.
+
+    Internal integration point for an independently authorized caller. That
+    domain must own the expected authority digest, reserved target, clock
+    and independent metadata, store and cryptographic readers. Never expose
+    this as a user-supplied digest or callback based authorization surface.
+    In particular, successful verification does not authenticate same-UID
+    lifecycle files or authorize activation by itself.
+
+    The proof binds raw receipt bytes; the existing executor binds canonical
+    JSON objects. Derive both from the same immutable input, without requiring
+    the controller to translate or relay digests. No effect or staging occurs.
+    """
+    if type(receipt_raw) is not bytes or type(authority_raw) is not bytes:
+        raise ProvenanceError("immutable receipt and authority bytes required")
+    receipt = managed_nix.validate_build_receipt(_load(receipt_raw))
+    authority = _load(authority_raw)
+    # Reject missing, expired or wrongly bound authority before expensive
+    # network and cryptographic reads. Never derive the expected digest here.
+    plan = managed_nix.validate_activation_authority(
+        receipt, authority, expected_authority_sha256=expected_authority_sha256,
+        expected_target=expected_target, now=now(),
+    )
+    verified = verify(
+        receipt_raw, api=api, path_info=path_info,
+        embedded_revision=embedded_revision, attest=attest,
+    )
+    if (
+        verified["build_receipt_sha256"] != _sha(receipt_raw)
+        or verified["source_revision"] != receipt["source_revision"]
+        or verified["system_closure"] != receipt["system_closure"]
+        or verified["activation_authorized"] is not False
+    ):
+        raise ProvenanceError("verified build evidence does not bind request input")
+    # Verification can take longer than the authority lifetime. Check again
+    # using the trusted clock, leaving the executor's own lock-time gate intact.
+    plan = managed_nix.authorize_activation_plan_execution(
+        receipt, authority, plan,
+        expected_authority_sha256=expected_authority_sha256,
+        expected_target=expected_target, now=now(),
+    )
+    return {
+        "expected_build_receipt_sha256": plan["build_receipt_sha256"],
+        "expected_authority_sha256": plan["authority_sha256"],
+        "expected_plan_sha256": managed_nix.sha256_json(plan),
+        "expected_target": plan["target"],
+        "request_bundle": {
+            "build-receipt.json": receipt,
+            "authority.json": authority,
+            "plan.json": plan,
+        },
+    }, verified
 
 
 def _gh() -> str:
