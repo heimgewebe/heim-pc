@@ -12,11 +12,21 @@ let
   # compatibility CLI is fixed to this dedicated rootless engine.
   docker = pkgs.writeShellScriptBin "docker" ''
     set -eu
-    if [ "$1" = create ]; then
-      shift
-      exec ${podman}/bin/podman --cgroup-manager=cgroupfs create --log-driver=none "$@"
-    fi
-    exec ${podman}/bin/podman --cgroup-manager=cgroupfs "$@"
+    # The pinned producer and import helper use exactly these operations.
+    # A future docker run must not silently enable a persistent log driver.
+    case "$#" in 0) exit 64 ;; esac
+    case "$1" in
+      create)
+        shift
+        exec ${podman}/bin/podman --cgroup-manager=cgroupfs create --log-driver=none "$@"
+        ;;
+      start|exec|ps|rm)
+        exec ${podman}/bin/podman --cgroup-manager=cgroupfs "$@"
+        ;;
+      *)
+        exit 64
+        ;;
+    esac
   '';
   runtimePath = "/run/wrappers/bin:${lib.makeBinPath [
     docker pkgs.bash pkgs.coreutils pkgs.findutils pkgs.gawk pkgs.gnugrep
@@ -55,6 +65,11 @@ let
       assert producer.POSTGRES_IMAGE == "${image}"
       assert producer._RESTORE_PROOF_RUNNER.is_file()
       assert producer.verifier._EXTERNAL_ARCHIVE_ROOT == adapter.ARCHIVE
+      for arguments in ([], ["run"], ["volume"], ["--remote"]):
+          refused = subprocess.run(["${docker}/bin/docker", *arguments],
+              stdin=subprocess.DEVNULL, capture_output=True, timeout=5)
+          assert refused.returncode == 64
+
 
       # Tests use only synthetic inputs; no host key or container access.
       cid = "a" * 64
@@ -181,6 +196,10 @@ let
     # Rootless Podman needs newuidmap/newgidmap on a cold namespace.
     # This identity has no shell, wheel or Grabowski broker membership.
     NoNewPrivileges = false;
+    # Do not apply a service-wide capability allowlist: the fixed NixOS
+    # setuid mapping helpers and the OCI runtime need to establish a user
+    # namespace. The non-login service itself receives no ambient capabilities.
+    AmbientCapabilities = "";
     Delegate = true;
     UMask = "0077";
     LimitCORE = 0;
@@ -229,6 +248,11 @@ in
       description = "Stage exact encrypted Commonthing recovery input";
       wantedBy = [ "multi-user.target" ];
       after = [ "heim-pc-restic-recovery-probe.service" ];
+      # A new staging transaction supersedes the older restore. systemd
+      # orders producer shutdown (including cleanup) before this unit starts,
+      # because the producer is After=stage. Only a successful new stage
+      # starts the next producer; no overlapping bind-mounted tree deletion.
+      conflicts = [ "commonthing-recovery-producer.service" ];
       unitConfig = {
         ConditionPathExists = "/var/lib/heim-pc-restic-recovery-probe/commonthing-artifact-proof.json";
         RequiresMountsFor = [ "/persist" ];
@@ -263,11 +287,20 @@ in
       environment = engineEnvironment;
       serviceConfig = engineConfig // {
         Type = "oneshot";
-        RemainAfterExit = true;
-        # Clean abandoned containers after reboot even without a current proof.
-        ExecStartPre = "${adapter} cleanup ${podman}/bin/podman";
+        # Complete the preparation job, then terminate its cgroup (including
+        # the rootless pause process) before the producer creates a namespace.
+        # Keeping an active oneshot would share the wrong mount namespace.
+        RemainAfterExit = false;
+        KillMode = "control-group";
+        ProtectHome = "tmpfs";
+        ProtectSystem = "strict";
+        PrivateTmp = true;
+        ReadWritePaths = [ engineDir ];
+        # Cleanup and pull must share the same mount namespace. An ExecStartPre
+        # Podman call would otherwise create a pause process in a different one.
         ExecStart = pkgs.writeShellScript "commonthing-recovery-prepare-image" ''
           set -eu
+          ${adapter} cleanup ${podman}/bin/podman
           if ! ${podman}/bin/podman --cgroup-manager=cgroupfs image exists '${image}'; then
             ${podman}/bin/podman --cgroup-manager=cgroupfs pull '${image}' >/dev/null
           fi
@@ -301,8 +334,15 @@ in
         ];
         RuntimeDirectory = "commonthing-recovery-private";
         RuntimeDirectoryPreserve = "no";
-        ExecStartPre = "${adapter} cleanup ${podman}/bin/podman";
-        ExecStart = "${adapter} produce ${producer} ${pkgs.age}/bin/age ${pkgs.openssh}/bin/ssh-keygen";
+        # Create the rootless pause process in the very same mount namespace
+        # as the producer, not in a separate ExecStartPre invocation.
+        ExecStart = pkgs.writeShellScript "commonthing-recovery-produce" ''
+          set -eu
+          # Refuse operation on a host without the existing kernel log ACL.
+          test "$(cat /proc/sys/kernel/dmesg_restrict)" = 1
+          ${adapter} cleanup ${podman}/bin/podman
+          exec ${adapter} produce ${producer} ${pkgs.age}/bin/age ${pkgs.openssh}/bin/ssh-keygen
+        '';
         ExecStopPost = "${adapter} cleanup ${podman}/bin/podman";
         BindReadOnlyPaths = [
           "${stageDir}/archive:/home/alex/merges/weltgewebe-production-backups"
@@ -312,9 +352,13 @@ in
         ProtectSystem = "strict";
         PrivateNetwork = true;
         PrivateTmp = true;
-        ProtectKernelTunables = true;
+        # Both tunable and log masking overmount procfs. The kernel then
+        # denies the rootless OCI runtime's fresh procfs mount ("Mount too
+        # revealing"). Keep the host UID/DAC boundary, require dmesg_restrict,
+        # and retain module, filesystem, network and credential confinement.
+        ProtectKernelTunables = false;
         ProtectKernelModules = true;
-        ProtectKernelLogs = true;
+        ProtectKernelLogs = false;
         KillMode = "control-group";
         TimeoutStopSec = "90s";
       };

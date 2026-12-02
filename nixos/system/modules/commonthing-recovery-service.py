@@ -106,6 +106,18 @@ def root_input_stage(producer) -> None:
             path.chmod(0o750 if path.is_dir() else 0o640)
         os.chown(stage, 0, info.st_gid)
         stage.chmod(0o750)
+        # The encrypted generation must be durable before its publication.
+        # Root owns this fresh tree; no restored symlinks are introduced.
+        for path in stage.rglob("*"):
+            if path.is_file():
+                with path.open("rb") as stream:
+                    os.fsync(stream.fileno())
+        for directory in (receipts, stage):
+            fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
         if producer.read_native_root_receipt() != original:
             raise RuntimeError("root proof changed during input stage")
         target = INPUT / "archive"
