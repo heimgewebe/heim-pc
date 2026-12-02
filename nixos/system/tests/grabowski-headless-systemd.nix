@@ -262,6 +262,42 @@ let
         else:
             raise SystemExit("ordinary alex process bypassed systemd-only group grant")
   '';
+  # Guest-only proof: import the actual immutable installed executor and
+  # exercise only its containment and lock predicates. No activation request,
+  # boot selection, closure switch or privileged broker action is issued.
+  verifyDay2Service = pkgs.writeText "day2-guest-service-regression.py" ''
+    import importlib.util
+    import sys
+    from pathlib import Path
+
+    wrapper = Path("/run/current-system/sw/bin/heim-pc-nixos-activation-executor").resolve(strict=True)
+    source = wrapper.parent.parent / "libexec/heim-pc-nixos-day2/scripts/nixos_day2_activation.py"
+    assert source.is_file() and str(source).startswith("/nix/store/")
+    spec = importlib.util.spec_from_file_location("day2_guest_executor", source)
+    assert spec is not None and spec.loader is not None
+    executor = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = executor
+    spec.loader.exec_module(executor)
+    request, expected = sys.argv[1:]
+    executor._require_root()
+    if expected == "accept":
+        scope = executor._require_dedicated_scope(request)
+        assert scope == executor.DEDICATED_SERVICE_TEMPLATE.format(request_id=request)
+        with executor._exclusive_lock(scope):
+            assert executor._read_scope_pids(executor._scope_cgroup_dir(scope)) == {executor.os.getpid()}
+        print("DAY2-GUEST-SERVICE-ACCEPTED")
+    else:
+        messages = {"wrong-request": "dedicated transient scope",
+                    "unsafe-lifecycle": "manager identity or lifecycle mismatch"}
+        assert expected in messages
+        try:
+            executor._require_dedicated_scope(request)
+        except executor.RuntimeExecutorError as exc:
+            assert messages[expected] in str(exc), str(exc)
+            print("DAY2-GUEST-SERVICE-REJECTED " + expected)
+        else:
+            raise AssertionError("unsafe service was accepted")
+  '';
 in
 pkgs.testers.runNixOSTest {
   name = "heim-pc-grabowski-headless-systemd";
@@ -271,8 +307,11 @@ pkgs.testers.runNixOSTest {
     imports = [
       ../modules/grabowski-production.nix
       ../modules/grabowski-broker-package.nix
+      ../modules/day2-activation.nix
     ];
-    networking.hostName = "grabowski-systemd-test";
+    # Exercise the unchanged Heim-PC closure-name validator in this guest.
+    networking.hostName = "heim-pc";
+    heimPc.day2Activation.enable = true;
     system.stateVersion = "26.05";
     users.groups.alex = { };
     users.users.alex = {
@@ -455,6 +494,32 @@ pkgs.testers.runNixOSTest {
             timeout=120,
         )
 
+    with subtest("Day2 executor containment accepts only the actual safe manager service"):
+        # All commands run inside the isolated NixOS test guest, never on
+        # the physical machine. This proves admission predicates, not an
+        # authorized production launch or an activation.
+        prefix = (
+            "systemd-run --wait --collect --property=Type=exec "
+            "--property=Restart=no --property=KillMode=mixed "
+            "--property=TimeoutStopSec=infinity "
+        )
+        probe = "${pkgs.python3}/bin/python3 -I -B ${verifyDay2Service} "
+        output = machine.succeed(
+            prefix + "--unit=heim-pc-nixos-day2-vm-safe.service "
+            "--property=RuntimeMaxSec=infinity --pipe " + probe + "vm-safe accept"
+        )
+        assert "DAY2-GUEST-SERVICE-ACCEPTED" in output, output
+        output = machine.succeed(
+            prefix + "--unit=heim-pc-nixos-day2-vm-other.service "
+            "--property=RuntimeMaxSec=infinity --pipe " + probe + "vm-wrong wrong-request"
+        )
+        assert "DAY2-GUEST-SERVICE-REJECTED wrong-request" in output, output
+        output = machine.succeed(
+            prefix + "--unit=heim-pc-nixos-day2-vm-unsafe.service "
+            "--property=RuntimeMaxSec=60s --pipe " + probe + "vm-unsafe unsafe-lifecycle"
+        )
+        assert "DAY2-GUEST-SERVICE-REJECTED unsafe-lifecycle" in output, output
+        machine.succeed("test ! -e /run/heim-pc/nixos-activation/requests/vm-safe")
     with subtest("canonical per-request root broker is fail-closed"):
         machine.succeed("${pkgs.python3}/bin/python3 ${rootBrokerNegative}")
         machine.succeed("${pkgs.python3}/bin/python3 ${wrongMainPid}")
