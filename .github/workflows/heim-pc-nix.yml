@@ -8,6 +8,11 @@ on:
   pull_request:
     types: [opened, reopened, synchronize, ready_for_review]
   workflow_dispatch:
+    inputs:
+      day2_provenance_only:
+        description: Realize and attest current main without the historical manual proof matrix
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -203,7 +208,8 @@ jobs:
     # Keep these legacy builds manually runnable without doubling routine CI.
     if: >-
       always() &&
-      github.event_name == 'workflow_dispatch'
+      github.event_name == 'workflow_dispatch' &&
+      !inputs.day2_provenance_only
     runs-on: ubuntu-latest
     # Runs 39459985355 (90m) and 41052537896 (120m) exhausted the
     # heavy build budget; the latter also hit Python thread exhaustion.
@@ -375,8 +381,91 @@ jobs:
       - name: Prove untrusted signatures are rejected by substitution
         run: bash scripts/ci/check_nix_cache_signature_rejection.sh
 
+  # Separate the OIDC signing permission from all PR/build execution.
+  attest-day2:
+    needs: live-system
+    if: >-
+      github.repository == 'heimgewebe/heim-pc' &&
+      (
+        (github.event_name == 'merge_group' &&
+         github.event.merge_group.base_ref == 'refs/heads/main') ||
+        (github.event_name == 'workflow_dispatch' &&
+         github.ref == 'refs/heads/main')
+      ) &&
+      needs.live-system.outputs.observation != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Bind exact hosted live-system build observation
+        env:
+          OBSERVATION: ${{ needs.live-system.outputs.observation }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import re
+          from pathlib import Path
+
+          raw = os.environ["OBSERVATION"]
+          report = json.loads(raw)
+          fields = {
+              "schema_version", "kind", "source_revision", "system_closure",
+              "nar_hash", "closure_manifest_sha256", "closure_path_count",
+              "activation_authorized",
+          }
+          event, ref = os.environ["GITHUB_EVENT_NAME"], os.environ["GITHUB_REF"]
+          trusted_context = (
+              event == "merge_group" and
+              re.fullmatch(r"refs/heads/gh-readonly-queue/main/pr-[0-9]+-[0-9a-f]{40}", ref)
+          ) or (event == "workflow_dispatch" and ref == "refs/heads/main")
+          if (not trusted_context or set(report) != fields or type(report["schema_version"]) is not int
+              or report["schema_version"] != 1
+              or report["kind"] != "heim_pc.ci_build_observation"
+              or report["source_revision"] != os.environ["GITHUB_SHA"]
+              or report["activation_authorized"] is not False
+              or not re.fullmatch(r"[0-9a-f]{40}", report["source_revision"])
+              or not re.fullmatch(r"/nix/store/[0-9a-z]{32}-nixos-system-heim-pc-[A-Za-z0-9._+-]+", report["system_closure"])
+              or not re.fullmatch(r"sha256-[A-Za-z0-9+/]{43}=", report["nar_hash"])
+              or not re.fullmatch(r"[0-9a-f]{64}", report["closure_manifest_sha256"])
+              or type(report["closure_path_count"]) is not int
+              or report["closure_path_count"] < 1):
+              raise SystemExit("invalid hosted build observation")
+          material = (json.dumps(report, sort_keys=True, separators=(",", ":")) + "\n").encode()
+          directory = Path(os.environ["RUNNER_TEMP"])
+          (directory / "day2-build-observation.json").write_bytes(material)
+          predicate = {
+              "schema_version": 1,
+              "kind": "heim_pc.day2_ci_build_attestation",
+              "observation_sha256": hashlib.sha256(material).hexdigest(),
+              "source_revision": report["source_revision"],
+              "source_ref": os.environ["GITHUB_REF"],
+              "run_id": int(os.environ["GITHUB_RUN_ID"]),
+              "run_attempt": int(os.environ["GITHUB_RUN_ATTEMPT"]),
+              "build_job": "live-system",
+              "activation_authorized": False,
+          }
+          (directory / "day2-build-predicate.json").write_text(
+              json.dumps(predicate, sort_keys=True, separators=(",", ":")) + "\n",
+              encoding="utf-8",
+          )
+          PY
+      - name: Attest the hosted Day2 build observation
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/day2-build-observation.json
+          predicate-type: https://heimgewebe.local/attestations/nixos-day2-ci-build/v1
+          predicate-path: ${{ runner.temp }}/day2-build-predicate.json
+
   live-system:
     needs: detect
+    outputs:
+      observation: ${{ steps.live-build.outputs.observation }}
     permissions:
       contents: read
       actions: read
@@ -517,7 +606,12 @@ jobs:
               jobs = complete_inventory(api(
                   f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100"
               ), "jobs")
-              if sorted(j.get("name") for j in jobs) != ["detect", "live-system", "nix"]:
+              # Build reuse is not an attestation; the independent verifier
+              # separately requires a successful signing job.
+              if sorted(j.get("name") for j in jobs) not in (
+                  ["detect", "live-system", "nix"],
+                  ["attest-day2", "detect", "live-system", "nix"],
+              ):
                   return False
               for job in jobs:
                   if not (
@@ -528,6 +622,10 @@ jobs:
                       return False
                   if job["name"] == "nix":
                       if job.get("conclusion") != "skipped":
+                          return False
+                      continue
+                  if job["name"] == "attest-day2":
+                      if job.get("conclusion") not in {"success", "skipped"}:
                           return False
                       continue
                   if job.get("conclusion") != "success":
@@ -564,6 +662,7 @@ jobs:
           print(f"Exact merge-group build reuse: {reuse}")
 
       - name: Build deployed live closure and execute both systemd VM proofs
+        id: live-build
         if: >-
           steps.reuse.outputs.reuse != 'true' &&
           (needs.detect.result != 'success' || needs.detect.outputs.admission != 'true') &&
@@ -612,8 +711,9 @@ jobs:
           fi
           # Observe the existing build, not a new build or an activation decision.
           # Diagnostic hash availability must not change the required live-system gate.
-          if ! python3 - "$closure" "$EXPECTED_SOURCE_REVISION" <<'PY'
+          if ! DAY2_OBSERVATION_OUTPUT="${GITHUB_OUTPUT:-}" python3 - "$closure" "$EXPECTED_SOURCE_REVISION" <<'PY'
           import json
+          import os
           import subprocess
           import sys
           from scripts.nixos_production_install import closure_manifest_metadata
@@ -632,9 +732,11 @@ jobs:
               "nar_hash": paths[closure]["narHash"],
               "activation_authorized": False,
           }
-          print("HEIM_PC_CI_BUILD_OBSERVATION_V1=" + json.dumps(
-              report, sort_keys=True, separators=(",", ":")
-          ))
+          material = json.dumps(report, sort_keys=True, separators=(",", ":"))
+          print("HEIM_PC_CI_BUILD_OBSERVATION_V1=" + material)
+          if os.environ.get("DAY2_OBSERVATION_OUTPUT"):
+              with open(os.environ["DAY2_OBSERVATION_OUTPUT"], "a", encoding="utf-8") as output:
+                  print("observation=" + material, file=output)
           PY
           then
             echo "::warning::CI build observation unavailable; no provenance report issued"
