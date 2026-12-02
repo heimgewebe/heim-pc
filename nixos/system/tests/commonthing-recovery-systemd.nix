@@ -53,15 +53,29 @@ in pkgs.testers.runNixOSTest {
     security.sudo.extraRules = [{
       users = [ "ctbackup" ];
       commands = [{
-        command = "${pkgs.python3}/bin/python3 -I -B /etc/recovery-fixture.py receive";
+        command = "${pkgs.python3}/bin/python3 -I -B /usr/local/libexec/weltgewebe-recovery-import-verifier --import-external-recovery";
         options = [ "NOPASSWD" ];
       }];
     }];
     environment.etc."recovery-test-ssh-command".source = pkgs.writeShellScript "recovery-test-ssh-command" ''
       set -eu
       test "$SSH_ORIGINAL_COMMAND" = "/usr/bin/sudo -n /usr/bin/python3 -I -B /usr/local/libexec/weltgewebe-recovery-import-verifier --import-external-recovery"
-      exec /run/wrappers/bin/sudo -n ${pkgs.python3}/bin/python3 -I -B /etc/recovery-fixture.py receive
+      exec /run/wrappers/bin/sudo -n ${pkgs.python3}/bin/python3 -I -B /usr/local/libexec/weltgewebe-recovery-import-verifier --import-external-recovery
     '';
+    # Exact upstream CLI bytes, using the same installed location as commonserver.
+    # Only the disposable VM provides the Debian-style ssh-keygen path.
+    systemd.tmpfiles.rules = [
+      "d /usr/bin 0755 root root -"
+      "L+ /usr/bin/ssh-keygen - - - - ${pkgs.openssh}/bin/ssh-keygen"
+      "d /usr/local/libexec 0755 root root -"
+      "L+ /usr/local/libexec/weltgewebe-recovery-import-verifier - - - - ${source}/scripts/ops/verify_production_hold_release.py"
+    ];
+    # Accelerate only the backoff durations; keep production restart count,
+    # backoff steps and disabled start limit unchanged.
+    systemd.services.commonthing-recovery-transport.serviceConfig = {
+      RestartSec = lib.mkForce "1s";
+      RestartMaxDelaySec = lib.mkForce "3s";
+    };
     environment.etc."recovery-transport.py".source = ../modules/commonthing-recovery-transport.py;
     heimPc.commonthingRecovery.enable = true;
     environment.systemPackages = [ pkgs.age pkgs.openssh pkgs.python3 pkgs.podman pkgs.util-linux ];
@@ -124,6 +138,10 @@ in pkgs.testers.runNixOSTest {
     machine.succeed("python3 -I -B /etc/recovery-fixture.py normal")
     machine.wait_for_unit("sshd.service", timeout=60)
     machine.succeed("python3 -I -B /etc/recovery-fixture.py prepare-transport")
+    # Prove delivery survives more failures than the old three-start budget.
+    # No new backup, producer execution, manual transport start or reboot.
+    machine.succeed("systemctl stop sshd.service")
+    machine.fail("systemctl is-active --quiet sshd.service")
     machine.succeed("systemctl start " + stage)
     machine.wait_until_succeeds("test -s " + envelope + " || systemctl is-failed " + producer, timeout=120)
     print(machine.succeed("journalctl -u " + producer + " --no-pager -n 25"))
@@ -135,8 +153,12 @@ in pkgs.testers.runNixOSTest {
     machine.fail("runuser -u alex -- test -r /persist/secrets/commonthing-recovery/age-identity")
     machine.fail("runuser -u alex -- test -r /persist/secrets/commonthing-recovery/signing-key")
     print("CANDIDATE_COLD_RESTORE_AND_NO_PAUSE_PASS")
-    # Real SSH, pinned host key, restricted account, actual signed upstream
-    # importer and root-owned readback. The sender is the actual system unit.
+    machine.wait_until_succeeds("test $(systemctl show -p NRestarts --value commonthing-recovery-transport.service) -ge 5", timeout=60)
+    machine.fail("test -e /etc/weltgewebe/production-external-recovery.json")
+    machine.succeed("systemctl start sshd.service")
+    print("CANDIDATE_TRANSPORT_OUTAGE_EXCEEDS_OLD_LIMIT_PASS")
+    # Real SSH, pinned host key, restricted account, unchanged upstream CLI
+    # stdout and root-owned readback. The sender is the actual system unit.
     machine.wait_until_succeeds("test -s /etc/weltgewebe/production-external-recovery.json", timeout=60)
     machine.succeed("python3 -I -B /etc/recovery-fixture.py verify-import")
     machine.succeed("journalctl -u commonthing-recovery-transport.service --no-pager | grep -F commonthing_recovery_transport=imported")

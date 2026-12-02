@@ -389,15 +389,18 @@ in
       after = [ "network-online.target" "commonthing-recovery-producer.service" ];
       unitConfig = {
         ConditionPathExists = "${outputDir}/signed-envelope.json";
-        StartLimitIntervalSec = "30min";
-        StartLimitBurst = 3;
+        # A long receiver outage must not permanently exhaust delivery.
+        # Retry spacing is bounded below and above in the service policy.
+        StartLimitIntervalSec = 0;
       };
       serviceConfig = {
         Type = "oneshot";
         User = "alex";
         ExecStart = "${pkgs.python3}/bin/python3 -I -B ${./commonthing-recovery-transport.py} ${pkgs.openssh}/bin/ssh";
         Restart = "on-failure";
-        RestartSec = "5min";
+        RestartSec = "1min";
+        RestartSteps = 4;
+        RestartMaxDelaySec = "15min";
         TimeoutStartSec = "4min";
         MemoryMax = "128M";
         UMask = "0077";

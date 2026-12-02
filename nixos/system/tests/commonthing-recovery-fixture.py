@@ -49,15 +49,6 @@ if sys.argv[1]=="prepare-transport":
     signer.chmod(0o600)
     print("SYNTHETIC SSH RECEIVER READY")
     sys.exit(0)
-if sys.argv[1]=="receive":
-    import shutil
-    assert os.geteuid()==0
-    evidence=fmod.verifier.import_external_recovery_evidence(
-        sys.stdin.buffer.read(131073),root=Path("/etc"),
-        ssh_keygen=shutil.which("ssh-keygen"),
-    )
-    print(json.dumps({**evidence,"status":"evidence_imported","release_authorized":False},sort_keys=True))
-    sys.exit(0)
 if sys.argv[1]=="verify-import":
     import shutil
     target=Path("/etc/weltgewebe/production-external-recovery.json")
