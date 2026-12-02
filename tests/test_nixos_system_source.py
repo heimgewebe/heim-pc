@@ -775,6 +775,12 @@ class T(unittest.TestCase):
         self.assertNotIn('security.polkit.extraConfig', module)
         self.assertNotIn('polkit.addRule', module)
 
+    def test_audio_module_provides_alsa_enumeration_tools(self):
+        module = (SOURCE / "modules/audio.nix").read_text()
+        self.assertIn("environment.systemPackages = [ pkgs.alsa-utils ];", module)
+        self.assertIn("alsa.enable = true;", module)
+        self.assertIn("pulse.enable = true;", module)
+
     def test_canonical_source_layout(self):
         for relative in (
             "flake.nix", "README.md", "hosts/heim-pc/default.nix",
