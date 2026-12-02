@@ -90,6 +90,7 @@ SELF_CGROUP_PATH = Path("/proc/self/cgroup")
 CGROUP_ROOT = Path("/sys/fs/cgroup")
 GC_ROOT_DIR = Path("/nix/var/nix/gcroots/heim-pc-day2")
 DEDICATED_SCOPE_TEMPLATE = "/system.slice/heim-pc-nixos-day2-{request_id}.scope"
+DEDICATED_SERVICE_TEMPLATE = "/system.slice/heim-pc-nixos-day2-{request_id}.service"
 MAX_FILE_BYTES = 1024 * 1024
 MAX_CGROUP_BYTES = 4096
 MAX_CGROUP_PROCS_BYTES = 64 * 1024
@@ -221,6 +222,9 @@ def _load_contract() -> dict[str, Any]:
         "self_cgroup_path": str(SELF_CGROUP_PATH),
         "cgroup_root": str(CGROUP_ROOT),
         "required_systemd_scope_template": DEDICATED_SCOPE_TEMPLATE,
+        "alternative_systemd_service_template": DEDICATED_SERVICE_TEMPLATE,
+        "service_manager_identity_required": True,
+        "service_manager_quiescent_lifecycle_required": True,
         "scope_peer_quiescence_required": True,
         "transaction_gc_root_directory": str(GC_ROOT_DIR),
         "transaction_gc_root_roles": ["prior", "target"],
@@ -669,13 +673,16 @@ def _expected_dedicated_scope(request_id: str) -> str:
     return DEDICATED_SCOPE_TEMPLATE.format(request_id=request_id)
 
 
-def _scope_cgroup_dir(scope_path: str) -> Path:
-    if (
-        not scope_path.startswith("/system.slice/")
-        or not scope_path.endswith(".scope")
-        or "\x00" in scope_path
-    ):
+def _require_dedicated_unit_path(scope_path: str) -> None:
+    prefix = "/system.slice/heim-pc-nixos-day2-"
+    name, separator, suffix = scope_path.removeprefix(prefix).rpartition(".")
+    if (not scope_path.startswith(prefix) or separator != "."
+            or suffix not in {"scope", "service"} or REQUEST_ID_RE.fullmatch(name) is None):
         raise RuntimeExecutorError("dedicated transient scope path is invalid")
+
+
+def _scope_cgroup_dir(scope_path: str) -> Path:
+    _require_dedicated_unit_path(scope_path)
     relative = Path(scope_path.lstrip("/"))
     if not relative.parts or any(part in {"", ".", ".."} for part in relative.parts):
         raise RuntimeExecutorError("dedicated transient scope path is invalid")
@@ -764,8 +771,73 @@ def _require_scope_self_only(scope_path: str) -> Path:
     return cgroup_dir
 
 
+def _require_manager_service_identity(cgroup: str) -> None:
+    """Verify the manager-owned lifecycle, not only the cgroup name."""
+    _require_dedicated_unit_path(cgroup)
+    if not cgroup.endswith(".service") or os.getppid() != 1:
+        raise RuntimeExecutorError("dedicated service must be parented by PID 1")
+    current = managed_nix._require_closure(
+        _resolve_link(CURRENT_SYSTEM_LINK, label="current system for service readback")
+    )
+    systemctl = _require_executable(
+        Path(current) / "sw/bin/systemctl", label="current systemctl for service readback"
+    )
+    busctl = _require_executable(
+        Path(current) / "sw/bin/busctl", label="current busctl for service readback"
+    )
+    unit = Path(cgroup).name
+    required = {
+        "Id": unit, "Type": "exec", "Transient": "yes",
+        "MainPID": str(os.getpid()), "ControlGroup": cgroup,
+        "Restart": "no", "ControlPID": "0", "ActiveState": "active",
+        "SubState": "running", "RuntimeMaxUSec": "infinity",
+        "TimeoutStopUSec": "infinity", "WatchdogUSec": "0",
+        "RemainAfterExit": "no", "Delegate": "no", "KillMode": "mixed",
+    }
+    hooks = ("ExecStartPre", "ExecStartPost", "ExecStop", "ExecStopPost",
+             "ExecReload", "ExecCondition")
+    # The validated ASCII unit name has only alphanumerics, hyphens and a dot.
+    # systemd's D-Bus object path encodes punctuation as _hh.
+    encoded_unit = "".join(ch if ch.isalnum() else f"_{ord(ch):02x}" for ch in unit)
+    def read(argv: Sequence[str]) -> list[str]:
+        try:
+            result = subprocess.run(
+                argv, env=_minimal_env(current), stdin=subprocess.DEVNULL,
+                capture_output=True, check=False, timeout=10,
+            )
+            if result.returncode or len(result.stdout) > MAX_CGROUP_BYTES:
+                raise RuntimeExecutorError("dedicated service manager readback failed")
+            return result.stdout.decode("utf-8", errors="strict").splitlines()
+        except (OSError, UnicodeError, subprocess.SubprocessError) as exc:
+            raise RuntimeExecutorError("dedicated service manager readback unavailable") from exc
+    lines = read([str(systemctl), "--system", "--no-pager", "--all", "show", unit,
+                  *(f"--property={key}" for key in required)])
+    expected = {f"{key}={value}" for key, value in required.items()}
+    if len(lines) != len(expected) or set(lines) != expected:
+        raise RuntimeExecutorError("dedicated service manager identity or lifecycle mismatch")
+    # systemctl show omits unset complex Exec properties on the installed
+    # systemd. Read typed arrays directly: omission is never proof of emptiness.
+    hook_lines = read([str(busctl), "--system", "--json=short", "get-property",
+                       "org.freedesktop.systemd1",
+                       "/org/freedesktop/systemd1/unit/" + encoded_unit,
+                       "org.freedesktop.systemd1.Service", *hooks, "RestartForceExitStatus"])
+    try:
+        hook_values = [json.loads(line) for line in hook_lines]
+    except (ValueError, UnicodeError) as exc:
+        raise RuntimeExecutorError("dedicated service manager hook readback invalid") from exc
+    if len(hook_values) != len(hooks) + 1 or any(
+        value != {"type": "a(sasbttttuii)", "data": []} for value in hook_values[:-1]
+    ):
+        raise RuntimeExecutorError("dedicated service manager lifecycle hooks must be empty")
+    # RestartForceExitStatus overrides Restart=no; a restart would replay a
+    # partially completed transaction after the old executor has died.
+    if hook_values[-1] != {"type": "(aiai)", "data": [[], []]}:
+        raise RuntimeExecutorError("dedicated service manager forced-restart status must be empty")
+
+
 def _require_dedicated_scope(request_id: str) -> str:
     expected = _expected_dedicated_scope(request_id)
+    service = DEDICATED_SERVICE_TEMPLATE.format(request_id=request_id)
     try:
         raw = SELF_CGROUP_PATH.read_bytes()
     except OSError as exc:
@@ -783,14 +855,17 @@ def _require_dedicated_scope(request_id: str) -> str:
         parts = line.split(":", 2)
         if len(parts) == 3 and parts[0] == "0" and parts[1] == "":
             unified.append(parts[2])
-    if unified != [expected]:
+    if unified not in ([expected], [service]):
         observed = unified[0] if len(unified) == 1 else "<ambiguous>"
         raise RuntimeExecutorError(
             "runtime activation executor must run in dedicated transient scope "
-            f"{expected}; observed {observed}"
+            f"{expected} or manager-started service {service}; observed {observed}"
         )
-    _require_scope_self_only(expected)
-    return expected
+    observed = unified[0]
+    if observed == service:
+        _require_manager_service_identity(service)
+    _require_scope_self_only(observed)
+    return observed
 
 
 Runner = Callable[[Sequence[str], str], None]
@@ -1282,6 +1357,8 @@ def _pinned_transaction_closures(
 def _exclusive_lock(scope_path: str | None = None) -> Iterator[None]:
     # Repeat the self-only cgroup proof immediately before lock acquisition so
     # request parsing cannot hide a peer that entered the scope in between.
+    if scope_path is not None and scope_path.endswith(".service"):
+        _require_manager_service_identity(scope_path)
     scope_cgroup = None if scope_path is None else _require_scope_self_only(scope_path)
     flags = os.O_RDWR | os.O_CREAT | os.O_CLOEXEC
     if hasattr(os, "O_NOFOLLOW"):

@@ -1368,6 +1368,139 @@ def test_dedicated_scope_rejects_peer_before_mutation(
         executor._require_dedicated_scope(request_id)
 
 
+def test_manager_service_requires_exact_request_cgroup_and_manager_identity(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    request_id = "activation-service"
+    expected = executor.DEDICATED_SERVICE_TEMPLATE.format(request_id=request_id)
+    root = tmp_path / "cgroup"
+    unit_dir = root / expected.lstrip("/")
+    unit_dir.mkdir(parents=True)
+    (unit_dir / "cgroup.procs").write_text(f"{os.getpid()}\n", encoding="ascii")
+    membership = tmp_path / "membership"
+    membership.write_text(f"0::{expected}\n", encoding="utf-8")
+    monkeypatch.setattr(executor, "CGROUP_ROOT", root)
+    monkeypatch.setattr(executor, "SELF_CGROUP_PATH", membership)
+    identities = []
+    monkeypatch.setattr(executor, "_require_manager_service_identity", identities.append)
+    assert executor._require_dedicated_scope(request_id) == expected
+    assert identities == [expected]
+    for wrong in (
+        "/system.slice/heim-pc-nixos-day2-other.service",
+        "/user.slice/heim-pc-nixos-day2-activation-service.service",
+        expected + "\n0::" + expected,
+    ):
+        membership.write_text(f"0::{wrong}\n", encoding="utf-8")
+        with pytest.raises(executor.RuntimeExecutorError, match="dedicated transient scope"):
+            executor._require_dedicated_scope(request_id)
+    assert identities == [expected]
+    membership.write_text(f"0::{expected}\n", encoding="utf-8")
+    peer = unit_dir / "peer"
+    peer.mkdir()
+    (peer / "cgroup.procs").write_text("424242\n", encoding="ascii")
+    with pytest.raises(executor.RuntimeExecutorError, match="only the executor"):
+        executor._require_dedicated_scope(request_id)
+
+
+def test_manager_service_readback_is_exact_and_fail_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    cgroup = executor.DEDICATED_SERVICE_TEMPLATE.format(request_id="activation-service")
+    unit = Path(cgroup).name
+    prior = "/nix/store/" + "a" * 32 + "-nixos-system-heim-pc-fixture"
+    monkeypatch.setattr(executor.os, "getppid", lambda: 1)
+    monkeypatch.setattr(executor, "_resolve_link", lambda *a, **k: prior)
+    monkeypatch.setattr(executor, "_require_executable", lambda p, **k: p)
+    good = [f"Id={unit}", "Type=exec", "Transient=yes", f"MainPID={os.getpid()}",
+            f"ControlGroup={cgroup}", "Restart=no", "ControlPID=0", "ActiveState=active",
+            "SubState=running", "RuntimeMaxUSec=infinity", "TimeoutStopUSec=infinity",
+            "WatchdogUSec=0", "RemainAfterExit=no", "Delegate=no", "KillMode=mixed"]
+    hooks = [json.dumps({"type": "a(sasbttttuii)", "data": []})] * 6
+    empty_force = json.dumps({"type": "(aiai)", "data": [[], []]})
+    lifecycle = hooks + [empty_force]
+    responses = []
+
+    def run(argv, **kwargs):
+        if argv[0].endswith("/systemctl"):
+            assert argv[:6] == [prior + "/sw/bin/systemctl", "--system", "--no-pager", "--all", "show", unit]
+            assert set(argv[6:]) == {"--property=" + line.split("=", 1)[0] for line in good}
+        else:
+            assert argv == [prior + "/sw/bin/busctl", "--system", "--json=short", "get-property",
+                            "org.freedesktop.systemd1", "/org/freedesktop/systemd1/unit/heim_2dpc_2dnixos_2dday2_2dactivation_2dservice_2eservice",
+                            "org.freedesktop.systemd1.Service", "ExecStartPre", "ExecStartPost", "ExecStop",
+                            "ExecStopPost", "ExecReload", "ExecCondition", "RestartForceExitStatus"]
+        assert kwargs["env"] == executor._minimal_env(prior)
+        assert kwargs["timeout"] == 10
+        return responses.pop(0)
+
+    monkeypatch.setattr(executor.subprocess, "run", run)
+    def response(lines, code=0):
+        return SimpleNamespace(returncode=code, stdout=("\n".join(lines) + "\n").encode())
+    responses.extend([response(good), response(lifecycle)])
+    executor._require_manager_service_identity(cgroup)
+    for key, value in (
+        ("Transient", "no"), ("Type", "forking"), ("MainPID", "0"),
+        ("ControlGroup", "/system.slice/other.service"), ("Restart", "on-failure"),
+        ("ControlPID", "123"), ("ActiveState", "activating"), ("SubState", "start-post"),
+        ("RuntimeMaxUSec", "1min"), ("TimeoutStopUSec", "1s"), ("WatchdogUSec", "1s"),
+        ("RemainAfterExit", "yes"), ("Delegate", "yes"), ("KillMode", "process"),
+    ):
+        lines = [f"{key}={value}" if line.startswith(key + "=") else line for line in good]
+        responses.append(response(lines))
+        with pytest.raises(executor.RuntimeExecutorError, match="service manager"):
+            executor._require_manager_service_identity(cgroup)
+    for lines in (good + [good[0]], good[:-1], ["x" * (executor.MAX_CGROUP_BYTES + 1)]):
+        responses.append(response(lines))
+        with pytest.raises(executor.RuntimeExecutorError, match="service manager"):
+            executor._require_manager_service_identity(cgroup)
+    for index in range(len(hooks)):
+        bad = hooks.copy()
+        bad[index] = json.dumps({"type": "a(sasbttttuii)", "data": [["unexpected-hook"]]})
+        responses.extend([response(good), response(bad + [empty_force])])
+        with pytest.raises(executor.RuntimeExecutorError, match="lifecycle hooks"):
+            executor._require_manager_service_identity(cgroup)
+    for forced in ({"type": "(aiai)", "data": [[1], []]},
+                   {"type": "(aiai)", "data": [[], [15]]}):
+        responses.extend([response(good), response(hooks + [json.dumps(forced)])])
+        with pytest.raises(executor.RuntimeExecutorError, match="forced-restart status"):
+            executor._require_manager_service_identity(cgroup)
+    for bad in (lifecycle[:-1], lifecycle + [hooks[0]], ["{}"] * 7, ["not-json"] * 7):
+        responses.extend([response(good), response(bad)])
+        with pytest.raises(executor.RuntimeExecutorError, match="service manager"):
+            executor._require_manager_service_identity(cgroup)
+    responses.append(response(good, 1))
+    with pytest.raises(executor.RuntimeExecutorError, match="readback failed"):
+        executor._require_manager_service_identity(cgroup)
+    responses.extend([response(good), response(lifecycle, 1)])
+    with pytest.raises(executor.RuntimeExecutorError, match="readback failed"):
+        executor._require_manager_service_identity(cgroup)
+    monkeypatch.setattr(executor.os, "getppid", lambda: 2)
+    with pytest.raises(executor.RuntimeExecutorError, match="parented by PID 1"):
+        executor._require_manager_service_identity(cgroup)
+    assert not responses
+
+
+def test_scope_cgroup_resolver_rejects_unrelated_or_malformed_units() -> None:
+    for path in ("/system.slice/unrelated.service", "/system.slice/unrelated.scope",
+                 "/system.slice/heim-pc-nixos-day2-.service", "/system.slice/heim-pc-nixos-day2-x/y.service"):
+        with pytest.raises(executor.RuntimeExecutorError, match="scope path is invalid"):
+            executor._scope_cgroup_dir(path)
+
+
+def test_service_lock_revalidates_manager_before_effect(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    cgroup = executor.DEDICATED_SERVICE_TEMPLATE.format(request_id="activation-service")
+    lock = tmp_path / "activation.lock"
+    monkeypatch.setattr(executor, "LOCK_PATH", lock)
+    def reject(path):
+        assert path == cgroup
+        raise executor.RuntimeExecutorError("manager lifecycle changed")
+    monkeypatch.setattr(executor, "_require_manager_service_identity", reject)
+    with pytest.raises(executor.RuntimeExecutorError, match="manager lifecycle changed"):
+        with executor._exclusive_lock(cgroup):
+            pytest.fail("must not acquire lock or mutate")
+    assert not lock.exists()
+
+
 def test_active_scope_quiescence_waits_for_escaped_peer(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -2149,6 +2282,11 @@ def test_runtime_contract_keeps_capability_and_observer_boundaries_separate() ->
     assert runtime["required_systemd_scope_template"] == (
         "/system.slice/heim-pc-nixos-day2-{request_id}.scope"
     )
+    assert runtime["alternative_systemd_service_template"] == (
+        "/system.slice/heim-pc-nixos-day2-{request_id}.service"
+    )
+    assert runtime["service_manager_identity_required"] is True
+    assert runtime["service_manager_quiescent_lifecycle_required"] is True
     assert runtime["transaction_gc_root_directory"] == (
         "/nix/var/nix/gcroots/heim-pc-day2"
     )
@@ -3709,6 +3847,15 @@ def test_runtime_contract_loader_rejects_security_boundary_drift(
         ),
         lambda value: value["runtime"].__setitem__(
             "required_systemd_scope_template", "/system.slice/unsafe.scope"
+        ),
+        lambda value: value["runtime"].__setitem__(
+            "alternative_systemd_service_template", "/system.slice/unsafe.service"
+        ),
+        lambda value: value["runtime"].__setitem__(
+            "service_manager_identity_required", False
+        ),
+        lambda value: value["runtime"].__setitem__(
+            "service_manager_quiescent_lifecycle_required", False
         ),
         lambda value: value["runtime"].__setitem__(
             "target_gc_root_directory", "/tmp/gcroots"
