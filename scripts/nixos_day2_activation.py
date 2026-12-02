@@ -90,6 +90,7 @@ SELF_CGROUP_PATH = Path("/proc/self/cgroup")
 CGROUP_ROOT = Path("/sys/fs/cgroup")
 GC_ROOT_DIR = Path("/nix/var/nix/gcroots/heim-pc-day2")
 DEDICATED_SCOPE_TEMPLATE = "/system.slice/heim-pc-nixos-day2-{request_id}.scope"
+DEDICATED_SERVICE_TEMPLATE = "/system.slice/heim-pc-nixos-day2-{request_id}.service"
 MAX_FILE_BYTES = 1024 * 1024
 MAX_CGROUP_BYTES = 4096
 MAX_CGROUP_PROCS_BYTES = 64 * 1024
@@ -221,6 +222,8 @@ def _load_contract() -> dict[str, Any]:
         "self_cgroup_path": str(SELF_CGROUP_PATH),
         "cgroup_root": str(CGROUP_ROOT),
         "required_systemd_scope_template": DEDICATED_SCOPE_TEMPLATE,
+        "alternative_systemd_service_template": DEDICATED_SERVICE_TEMPLATE,
+        "service_manager_identity_required": True,
         "scope_peer_quiescence_required": True,
         "transaction_gc_root_directory": str(GC_ROOT_DIR),
         "transaction_gc_root_roles": ["prior", "target"],
@@ -672,7 +675,7 @@ def _expected_dedicated_scope(request_id: str) -> str:
 def _scope_cgroup_dir(scope_path: str) -> Path:
     if (
         not scope_path.startswith("/system.slice/")
-        or not scope_path.endswith(".scope")
+        or not scope_path.endswith((".scope", ".service"))
         or "\x00" in scope_path
     ):
         raise RuntimeExecutorError("dedicated transient scope path is invalid")
@@ -764,8 +767,39 @@ def _require_scope_self_only(scope_path: str) -> Path:
     return cgroup_dir
 
 
+def _require_manager_service_identity(cgroup: str) -> None:
+    """A service must be a transient direct child owned by the system manager."""
+    if os.getppid() != 1:
+        raise RuntimeExecutorError("dedicated service must be parented by PID 1")
+    current = managed_nix._require_closure(
+        _resolve_link(CURRENT_SYSTEM_LINK, label="current system for service readback")
+    )
+    systemctl = _require_executable(
+        Path(current) / "sw/bin/systemctl", label="current systemctl for service readback"
+    )
+    unit = Path(cgroup).name
+    try:
+        result = subprocess.run(
+            [str(systemctl), "--system", "--no-pager", "show", unit,
+             "--property=Id", "--property=Type", "--property=Transient",
+             "--property=MainPID", "--property=ControlGroup"],
+            env=_minimal_env(current), stdin=subprocess.DEVNULL,
+            capture_output=True, check=False, timeout=10,
+        )
+        if result.returncode or len(result.stdout) > MAX_CGROUP_BYTES:
+            raise RuntimeExecutorError("dedicated service manager readback failed")
+        lines = result.stdout.decode("utf-8", errors="strict").splitlines()
+    except (OSError, UnicodeError, subprocess.SubprocessError) as exc:
+        raise RuntimeExecutorError("dedicated service manager readback unavailable") from exc
+    required = {f"Id={unit}", "Type=exec", "Transient=yes",
+                f"MainPID={os.getpid()}", f"ControlGroup={cgroup}"}
+    if len(lines) != len(required) or set(lines) != required:
+        raise RuntimeExecutorError("dedicated service manager identity mismatch")
+
+
 def _require_dedicated_scope(request_id: str) -> str:
     expected = _expected_dedicated_scope(request_id)
+    service = DEDICATED_SERVICE_TEMPLATE.format(request_id=request_id)
     try:
         raw = SELF_CGROUP_PATH.read_bytes()
     except OSError as exc:
@@ -783,14 +817,17 @@ def _require_dedicated_scope(request_id: str) -> str:
         parts = line.split(":", 2)
         if len(parts) == 3 and parts[0] == "0" and parts[1] == "":
             unified.append(parts[2])
-    if unified != [expected]:
+    if unified not in ([expected], [service]):
         observed = unified[0] if len(unified) == 1 else "<ambiguous>"
         raise RuntimeExecutorError(
             "runtime activation executor must run in dedicated transient scope "
-            f"{expected}; observed {observed}"
+            f"{expected} or manager-started service {service}; observed {observed}"
         )
-    _require_scope_self_only(expected)
-    return expected
+    observed = unified[0]
+    if observed == service:
+        _require_manager_service_identity(service)
+    _require_scope_self_only(observed)
+    return observed
 
 
 Runner = Callable[[Sequence[str], str], None]

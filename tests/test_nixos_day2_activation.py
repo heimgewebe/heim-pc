@@ -1368,6 +1368,81 @@ def test_dedicated_scope_rejects_peer_before_mutation(
         executor._require_dedicated_scope(request_id)
 
 
+def test_manager_service_requires_exact_request_cgroup_and_manager_identity(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    request_id = "activation-service"
+    expected = executor.DEDICATED_SERVICE_TEMPLATE.format(request_id=request_id)
+    root = tmp_path / "cgroup"
+    unit_dir = root / expected.lstrip("/")
+    unit_dir.mkdir(parents=True)
+    (unit_dir / "cgroup.procs").write_text(f"{os.getpid()}\n", encoding="ascii")
+    membership = tmp_path / "membership"
+    membership.write_text(f"0::{expected}\n", encoding="utf-8")
+    monkeypatch.setattr(executor, "CGROUP_ROOT", root)
+    monkeypatch.setattr(executor, "SELF_CGROUP_PATH", membership)
+    identities = []
+    monkeypatch.setattr(executor, "_require_manager_service_identity", identities.append)
+    assert executor._require_dedicated_scope(request_id) == expected
+    assert identities == [expected]
+    for wrong in (
+        "/system.slice/heim-pc-nixos-day2-other.service",
+        "/user.slice/heim-pc-nixos-day2-activation-service.service",
+        expected + "\n0::" + expected,
+    ):
+        membership.write_text(f"0::{wrong}\n", encoding="utf-8")
+        with pytest.raises(executor.RuntimeExecutorError, match="dedicated transient scope"):
+            executor._require_dedicated_scope(request_id)
+    assert identities == [expected]
+    membership.write_text(f"0::{expected}\n", encoding="utf-8")
+    peer = unit_dir / "peer"
+    peer.mkdir()
+    (peer / "cgroup.procs").write_text("424242\n", encoding="ascii")
+    with pytest.raises(executor.RuntimeExecutorError, match="only the executor"):
+        executor._require_dedicated_scope(request_id)
+
+
+def test_manager_service_readback_is_exact_and_fail_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    cgroup = executor.DEDICATED_SERVICE_TEMPLATE.format(request_id="activation-service")
+    unit = Path(cgroup).name
+    prior = "/nix/store/" + "a" * 32 + "-nixos-system-heim-pc-fixture"
+    monkeypatch.setattr(executor.os, "getppid", lambda: 1)
+    monkeypatch.setattr(executor, "_resolve_link", lambda *a, **k: prior)
+    monkeypatch.setattr(executor, "_require_executable", lambda p, **k: p)
+    good = [f"Id={unit}", "Type=exec", "Transient=yes", f"MainPID={os.getpid()}", f"ControlGroup={cgroup}"]
+    responses = []
+    def run(argv, **kwargs):
+        assert argv[0] == prior + "/sw/bin/systemctl"
+        assert argv[1:5] == ["--system", "--no-pager", "show", unit]
+        assert kwargs["env"] == executor._minimal_env(prior)
+        assert kwargs["timeout"] == 10
+        return responses.pop(0)
+    monkeypatch.setattr(executor.subprocess, "run", run)
+    def response(lines, code=0):
+        return SimpleNamespace(returncode=code, stdout=("\n".join(lines) + "\n").encode())
+    responses.append(response(good))
+    executor._require_manager_service_identity(cgroup)
+    for lines in (
+        good[:2] + ["Transient=no"] + good[3:],
+        good[:1] + ["Type=forking"] + good[2:],
+        good[:3] + ["MainPID=0"] + good[4:],
+        good[:-1] + ["ControlGroup=/system.slice/other.service"],
+        good + [good[0]], good[:-1], ["x" * (executor.MAX_CGROUP_BYTES + 1)],
+    ):
+        responses.append(response(lines))
+        with pytest.raises(executor.RuntimeExecutorError, match="service manager"):
+            executor._require_manager_service_identity(cgroup)
+    responses.append(response(good, 1))
+    with pytest.raises(executor.RuntimeExecutorError, match="readback failed"):
+        executor._require_manager_service_identity(cgroup)
+    monkeypatch.setattr(executor.os, "getppid", lambda: 2)
+    with pytest.raises(executor.RuntimeExecutorError, match="parented by PID 1"):
+        executor._require_manager_service_identity(cgroup)
+    assert not responses
+
+
 def test_active_scope_quiescence_waits_for_escaped_peer(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -2149,6 +2224,10 @@ def test_runtime_contract_keeps_capability_and_observer_boundaries_separate() ->
     assert runtime["required_systemd_scope_template"] == (
         "/system.slice/heim-pc-nixos-day2-{request_id}.scope"
     )
+    assert runtime["alternative_systemd_service_template"] == (
+        "/system.slice/heim-pc-nixos-day2-{request_id}.service"
+    )
+    assert runtime["service_manager_identity_required"] is True
     assert runtime["transaction_gc_root_directory"] == (
         "/nix/var/nix/gcroots/heim-pc-day2"
     )
@@ -3709,6 +3788,12 @@ def test_runtime_contract_loader_rejects_security_boundary_drift(
         ),
         lambda value: value["runtime"].__setitem__(
             "required_systemd_scope_template", "/system.slice/unsafe.scope"
+        ),
+        lambda value: value["runtime"].__setitem__(
+            "alternative_systemd_service_template", "/system.slice/unsafe.service"
+        ),
+        lambda value: value["runtime"].__setitem__(
+            "service_manager_identity_required", False
         ),
         lambda value: value["runtime"].__setitem__(
             "target_gc_root_directory", "/tmp/gcroots"
