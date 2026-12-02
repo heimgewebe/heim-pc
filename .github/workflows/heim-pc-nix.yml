@@ -8,6 +8,11 @@ on:
   pull_request:
     types: [opened, reopened, synchronize, ready_for_review]
   workflow_dispatch:
+    inputs:
+      day2_provenance_only:
+        description: Realize and attest current main without the historical manual proof matrix
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -203,7 +208,8 @@ jobs:
     # Keep these legacy builds manually runnable without doubling routine CI.
     if: >-
       always() &&
-      github.event_name == 'workflow_dispatch'
+      github.event_name == 'workflow_dispatch' &&
+      !inputs.day2_provenance_only
     runs-on: ubuntu-latest
     # Runs 39459985355 (90m) and 41052537896 (120m) exhausted the
     # heavy build budget; the latter also hit Python thread exhaustion.
@@ -380,8 +386,12 @@ jobs:
     needs: live-system
     if: >-
       github.repository == 'heimgewebe/heim-pc' &&
-      github.event_name == 'merge_group' &&
-      github.event.merge_group.base_ref == 'refs/heads/main' &&
+      (
+        (github.event_name == 'merge_group' &&
+         github.event.merge_group.base_ref == 'refs/heads/main') ||
+        (github.event_name == 'workflow_dispatch' &&
+         github.ref == 'refs/heads/main')
+      ) &&
       needs.live-system.outputs.observation != ''
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -409,13 +419,17 @@ jobs:
               "nar_hash", "closure_manifest_sha256", "closure_path_count",
               "activation_authorized",
           }
-          if (set(report) != fields or type(report["schema_version"]) is not int
+          event, ref = os.environ["GITHUB_EVENT_NAME"], os.environ["GITHUB_REF"]
+          trusted_context = (
+              event == "merge_group" and
+              re.fullmatch(r"refs/heads/gh-readonly-queue/main/pr-[0-9]+-[0-9a-f]{40}", ref)
+          ) or (event == "workflow_dispatch" and ref == "refs/heads/main")
+          if (not trusted_context or set(report) != fields or type(report["schema_version"]) is not int
               or report["schema_version"] != 1
               or report["kind"] != "heim_pc.ci_build_observation"
               or report["source_revision"] != os.environ["GITHUB_SHA"]
               or report["activation_authorized"] is not False
               or not re.fullmatch(r"[0-9a-f]{40}", report["source_revision"])
-              or not re.fullmatch(r"refs/heads/gh-readonly-queue/main/pr-[0-9]+-[0-9a-f]{40}", os.environ["GITHUB_REF"])
               or not re.fullmatch(r"/nix/store/[0-9a-z]{32}-nixos-system-heim-pc-[A-Za-z0-9._+-]+", report["system_closure"])
               or not re.fullmatch(r"sha256-[A-Za-z0-9+/]{43}=", report["nar_hash"])
               or not re.fullmatch(r"[0-9a-f]{64}", report["closure_manifest_sha256"])

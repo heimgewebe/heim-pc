@@ -83,16 +83,23 @@ def _main_matches(branch: Any, revision: str) -> bool:
             and branch["commit"].get("sha") == revision)
 
 
+def _source_ref(run: dict[str, Any]) -> str | None:
+    branch, event = run.get("head_branch"), run.get("event")
+    if event == "workflow_dispatch" and branch == "main":
+        return "refs/heads/main"
+    if event == "merge_group" and isinstance(branch, str) and QUEUE_BRANCH.fullmatch(branch):
+        return "refs/heads/" + branch
+    return None
+
+
 def _run_matches(run: dict[str, Any], revision: str) -> bool:
-    return (run.get("event") == "merge_group" and run.get("head_sha") == revision
+    return (_source_ref(run) is not None and run.get("head_sha") == revision
             and run.get("workflow_id") == WORKFLOW_ID and run.get("path") == WORKFLOW
             and run.get("status") == "completed" and run.get("conclusion") == "success"
             and isinstance(run.get("repository"), dict)
             and run["repository"].get("full_name") == REPO
             and isinstance(run.get("head_repository"), dict)
             and run["head_repository"].get("full_name") == REPO
-            and isinstance(run.get("head_branch"), str)
-            and QUEUE_BRANCH.fullmatch(run["head_branch"]) is not None
             and _positive(run.get("id")) and _positive(run.get("run_attempt")))
 
 
@@ -103,10 +110,14 @@ def _jobs(jobs: Any, run: dict[str, Any]) -> tuple[int, int]:
         raise ProvenanceError("incomplete or ambiguous hosted job set")
     by_name = {j["name"]: j for j in inventory}
     for name, job in by_name.items():
+        conclusions = (
+            {"skipped", "success"} if name == "nix" and run["event"] == "workflow_dispatch"
+            else {"skipped"} if name == "nix" else {"success"}
+        )
         if (job.get("head_sha") != run["head_sha"] or job.get("run_id") != run["id"]
                 or job.get("run_attempt") != run["run_attempt"]
                 or job.get("status") != "completed" or not _positive(job.get("id"))
-                or job.get("conclusion") != ("skipped" if name == "nix" else "success")):
+                or job.get("conclusion") not in conclusions):
             raise ProvenanceError("hosted job identity or conclusion mismatch")
     for name, step_name in (("live-system", BUILD_STEP), ("attest-day2", SIGN_STEP)):
         steps = by_name[name].get("steps")
@@ -125,7 +136,7 @@ def _predicate(run: dict[str, Any], material: bytes) -> dict[str, Any]:
         "kind": "heim_pc.day2_ci_build_attestation",
         "observation_sha256": _sha(material),
         "source_revision": run["head_sha"],
-        "source_ref": "refs/heads/" + run["head_branch"],
+        "source_ref": _source_ref(run),
         "run_id": run["id"],
         "run_attempt": run["run_attempt"],
         "build_job": "live-system",
@@ -188,7 +199,7 @@ def verify(
     ), "workflow_runs")
     matches = [r for r in runs if _run_matches(r, revision)]
     if not matches:
-        raise ProvenanceError("no successful exact protected merge-group run")
+        raise ProvenanceError("no successful exact merge-group or protected main dispatch run")
     # Prefer newest attempt; do not silently fall back after invalid evidence.
     identities = [(r["id"], r["run_attempt"]) for r in matches]
     if len(set(identities)) != len(identities):

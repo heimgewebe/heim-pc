@@ -7,7 +7,6 @@ import subprocess
 import tempfile
 import textwrap
 import unittest
-from unittest.mock import patch
 
 import yaml
 
@@ -100,6 +99,31 @@ class ProvenanceTests(unittest.TestCase):
         self.assertFalse(result["activation_authorized"])
         self.assertFalse(self.report["activation_authorized"])
         self.assertEqual(self.calls[0], self.calls[-1])
+
+    def test_main_dispatch_recovers_after_documentation_only_group(self):
+        old = copy.deepcopy(self.run)
+        self.run.update(id=124, event="workflow_dispatch", head_branch="main")
+        self.runs = {"total_count": 2, "workflow_runs": [old, self.run]}
+        for job in self.jobs["jobs"]:
+            job["run_id"] = 124
+        result = self.verify()
+        self.assertEqual(124, result["run_id"])
+        self.assertEqual("refs/heads/main",
+                         self.verified[0]["verificationResult"]["statement"]["predicate"]["source_ref"])
+        self.assertFalse(result["activation_authorized"])
+        # The existing optional manual proof matrix may also complete; it is
+        # not required for the explicit Day2-only on-demand dispatch.
+        self.jobs["jobs"][1]["conclusion"] = "success"
+        self.assertEqual(124, self.verify()["run_id"])
+
+    def test_dispatch_from_non_main_or_unsigned_is_not_provenance(self):
+        self.run.update(event="workflow_dispatch", head_branch="topic")
+        with self.assertRaises(provenance.ProvenanceError):
+            self.verify()
+        self.run["head_branch"] = "main"
+        self.jobs["jobs"][3]["conclusion"] = "skipped"
+        with self.assertRaises(provenance.ProvenanceError):
+            self.verify()
 
     def test_rejects_source_or_run_mismatch(self):
         for field, value in (
@@ -207,6 +231,12 @@ class ProvenanceTests(unittest.TestCase):
         self.assertEqual("live-system", signer["needs"])
         self.assertIn("github.event_name == 'merge_group'", signer["if"])
         self.assertIn("github.event.merge_group.base_ref == 'refs/heads/main'", signer["if"])
+        self.assertIn("github.event_name == 'workflow_dispatch'", signer["if"])
+        self.assertIn("github.ref == 'refs/heads/main'", signer["if"])
+        self.assertIn("!inputs.day2_provenance_only", workflow["jobs"]["nix"]["if"])
+        # PyYAML's YAML 1.1 parser treats the unquoted 'on' key as True.
+        event_config = workflow.get("on", workflow.get(True))
+        self.assertFalse(event_config["workflow_dispatch"]["inputs"]["day2_provenance_only"]["default"])
         self.assertNotIn("id-token", build["permissions"])
         self.assertNotIn("attestations", build["permissions"])
         self.assertEqual("write", signer["permissions"]["id-token"])
@@ -218,6 +248,7 @@ class ProvenanceTests(unittest.TestCase):
                 env=dict(os.environ, OBSERVATION=json.dumps(self.report),
                          RUNNER_TEMP=directory, GITHUB_SHA=self.revision,
                          GITHUB_REF="refs/heads/" + self.run["head_branch"],
+                         GITHUB_EVENT_NAME="merge_group",
                          GITHUB_RUN_ID=str(self.run["id"]), GITHUB_RUN_ATTEMPT="1"),
                 capture_output=True, text=True,
             )
@@ -232,7 +263,31 @@ class ProvenanceTests(unittest.TestCase):
                 env=dict(os.environ, OBSERVATION=json.dumps(bad),
                          RUNNER_TEMP=directory, GITHUB_SHA=self.revision,
                          GITHUB_REF="refs/heads/" + self.run["head_branch"],
+                         GITHUB_EVENT_NAME="merge_group",
                          GITHUB_RUN_ID="123", GITHUB_RUN_ATTEMPT="1"),
                 capture_output=True, text=True,
             )
             self.assertNotEqual(0, result.returncode)
+
+            # Exercise the actual on-demand signer script, not a separate
+            # reconstruction of its source/event/ref policy.
+            self.run.update(id=124, event="workflow_dispatch", head_branch="main")
+            for event, ref, expected in (
+                ("workflow_dispatch", "refs/heads/main", 0),
+                ("workflow_dispatch", "refs/heads/topic", 1),
+                ("pull_request", "refs/heads/main", 1),
+                ("merge_group", "refs/heads/main", 1),
+            ):
+                with self.subTest(event=event, ref=ref):
+                    result = subprocess.run(
+                        ["bash", "-eu", "-o", "pipefail", "-c", signer["steps"][0]["run"]],
+                        env=dict(os.environ, OBSERVATION=json.dumps(self.report),
+                                 RUNNER_TEMP=directory, GITHUB_SHA=self.revision,
+                                 GITHUB_EVENT_NAME=event, GITHUB_REF=ref,
+                                 GITHUB_RUN_ID="124", GITHUB_RUN_ATTEMPT="1"),
+                        capture_output=True, text=True,
+                    )
+                    self.assertEqual(expected, result.returncode, result.stderr)
+                    if expected == 0:
+                        predicate = json.loads((Path(directory) / "day2-build-predicate.json").read_bytes())
+                        self.assertEqual(provenance._predicate(self.run, material), predicate)
