@@ -2,12 +2,12 @@
 let
   # Identical Git source as the already built canonical Rootbroker package.
   # Every dependency must also match the hashed upstream runtime.lock.txt.
-  sourceRevision = "98e9b49e6d1ba33de90b62e685a1480a9db95b32";
-  releaseId = "98e9b49e-nixos-lock264e747ad05a-contract905c7fd9acc3";
+  sourceRevision = "5a044977bf650d45f9e32c4f2f76f55c4f54ab0e";
+  releaseId = "5a044977-nixos-lock264e747ad05a-contractec6d5b625cf5";
   lockSha256 = "264e747ad05a536e9ca7639c6cba5a45636b93df0fe3153b4ae040ec14d456e3";
   sourceArchive = pkgs.fetchurl {
     url = "https://codeload.github.com/heimgewebe/grabowski/tar.gz/${sourceRevision}";
-    hash = "sha256-KvRMp0FXYhRxyB+GVzYY90AwuCfWBuQX0FovKG/L2NI=";
+    hash = "sha256-ymN0n0cxbRoKEuL2DX3juYA6n5vm1I2y2HgjB9wHIyE=";
   };
   python = pkgs.python312;
   pip = pkgs.python312Packages.pip;
@@ -41,7 +41,7 @@ let
 in
 pkgs.stdenvNoCC.mkDerivation {
   pname = "grabowski-operator";
-  version = "98e9b49e";
+  version = "5a044977";
   dontUnpack = true;
   nativeBuildInputs = [
     pkgs.gnutar pkgs.gzip pkgs.makeWrapper pip pkgs.coreutils
@@ -109,23 +109,31 @@ if not (isinstance(expected, list) and len(expected) == 209
         and len(set(expected)) == len(expected)):
     raise SystemExit("canonical runtime tool contract changed")
 supporting = contract.get("supporting_sources")
-if not isinstance(supporting, list) or len(supporting) != 134:
+if not isinstance(supporting, list) or len(supporting) != 138:
     raise SystemExit("canonical runtime module mapping changed")
 entries = [{"module": contract["module"], "source": contract["source"]}, *supporting]
+review_tools = {
+    "pr_review_gate": "tools/pr_review_gate.py",
+    "review_evidence_schemas": "tools/review_evidence_schemas.py",
+    "plain_llm_review_contract": "tools/plain_llm_review_contract.py",
+    "external_review_plain": "tools/external_review_plain.py",
+}
 seen = set()
 for entry in entries:
     name = entry.get("module")
     original = entry.get("source")
     if not (
         isinstance(name, str) and name.isidentifier()
-        and isinstance(original, str) and original.startswith("src/")
+        and isinstance(original, str)
+        and (original == review_tools[name] if name in review_tools else original.startswith("src/"))
         and original.endswith(".py") and ".." not in Path(original).parts
         and name not in seen
     ):
         raise SystemExit("unsafe or duplicate canonical runtime module mapping")
     seen.add(name)
     src = (root / original).resolve(strict=True)
-    if not src.is_relative_to(root / "src") or not src.is_file():
+    source_dir = root / ("tools" if name in review_tools else "src")
+    if not src.is_relative_to(source_dir) or not src.is_file():
         raise SystemExit("runtime module source escaped pinned source tree")
     dst = site / (name + ".py")
     shutil.copyfile(src, dst)
@@ -233,6 +241,8 @@ for entry in entries:
             raise SystemExit("unexpected pinned fleet cleanup Python guard")
         dst.write_text(content.replace(old, new, 1))
     dst.chmod(0o444)
+if not review_tools.keys() <= seen:
+    raise SystemExit("canonical PR review helper mapping incomplete")
 for item in contract.get("runtime_assets", []):
     original = item.get("source")
     dest = item.get("destination")
@@ -267,11 +277,8 @@ PY
     install -m 0444 extracted/tools/grabowski_transport_ingress.py \
       "$out/lib/python3.12/site-packages/grabowski_transport_ingress.py"
 
-    # Reuse the pinned PR review CLI with the installed immutable validator.
-    # Its parser imports the three sibling helpers even for local-only reviews.
-    for helper in pr_review_gate.py review_evidence_schemas.py plain_llm_review_contract.py external_review_plain.py; do
-      install -m 0444 "extracted/tools/$helper" "$out/lib/python3.12/site-packages/$helper"
-    done
+    # The canonical runtime source contract above now installs all four
+    # PR review helper modules; no second out-of-contract copy is needed.
     makeWrapper "$out/bin/python3" "$out/bin/grabowski-pr-review-gate" \
       --prefix PATH : "$out/bin:${pkgs.openssh}/bin:${pkgs.coreutils}/bin" \
       --add-flags "-I -B -m pr_review_gate"
