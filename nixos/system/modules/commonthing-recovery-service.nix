@@ -336,6 +336,7 @@ in
           "/persist/secrets/commonthing-recovery/signing-key"
         ];
         RequiresMountsFor = [ "/persist" ];
+        OnSuccess = [ "commonthing-recovery-transport.service" ];
       };
       serviceConfig = engineConfig // {
         Type = "oneshot";
@@ -374,6 +375,42 @@ in
         ProtectKernelLogs = false;
         KillMode = "control-group";
         TimeoutStopSec = "90s";
+      };
+    };
+
+    # Separate network-enabled transport. It uses the existing backup SSH
+    # identity of alex/ctbackup and has no access to the producer credentials.
+    # Only the receiver can authenticate and persist evidence; this unit can
+    # neither release HOLD nor modify the production deployment.
+    systemd.services.commonthing-recovery-transport = {
+      description = "Deliver signed Commonthing recovery evidence";
+      wantedBy = [ "multi-user.target" ];
+      wants = [ "network-online.target" ];
+      after = [ "network-online.target" "commonthing-recovery-producer.service" ];
+      unitConfig = {
+        ConditionPathExists = "${outputDir}/signed-envelope.json";
+        # A long receiver outage must not permanently exhaust delivery.
+        # Retry spacing is bounded below and above in the service policy.
+        StartLimitIntervalSec = 0;
+      };
+      serviceConfig = {
+        Type = "oneshot";
+        User = "alex";
+        ExecStart = "${pkgs.python3}/bin/python3 -I -B ${./commonthing-recovery-transport.py} ${pkgs.openssh}/bin/ssh";
+        Restart = "on-failure";
+        RestartSec = "1min";
+        RestartSteps = 4;
+        RestartMaxDelaySec = "15min";
+        TimeoutStartSec = "4min";
+        MemoryMax = "128M";
+        UMask = "0077";
+        PrivateTmp = true;
+        ProtectHome = "read-only";
+        ProtectSystem = "strict";
+        NoNewPrivileges = true;
+        RestrictSUIDSGID = true;
+        RestrictAddressFamilies = [ "AF_UNIX" "AF_INET" "AF_INET6" ];
+        LimitCORE = 0;
       };
     };
   };
