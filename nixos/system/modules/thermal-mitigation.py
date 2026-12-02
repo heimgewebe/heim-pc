@@ -13,7 +13,6 @@ from pathlib import Path
 
 BOARD = "ROG STRIX B550-F GAMING"
 CPU = "AMD Ryzen 9 5900XT 16-Core Processor"
-CAP_KHZ = 4_200_000
 CPU_READBACK_TIMEOUT_SECONDS = 0.25
 CPU_READBACK_INTERVAL_SECONDS = 0.015
 FAN_CURVES = {
@@ -68,7 +67,7 @@ def fan_layout(device: Path, channel: int) -> bool:
 
 
 def plan(root: Path) -> list[dict[str, str]]:
-    """Resolve the known hardware; keep existing stricter caps/higher fan curves."""
+    """Resolve the known hardware; leave frequency limits and higher fan curves intact."""
     if not matches(root):
         print("thermal-mitigation: different hardware; no changes")
         return []
@@ -84,11 +83,9 @@ def plan(root: Path) -> list[dict[str, str]]:
     for p in cpu_policies:
         if read(p / "scaling_driver") != "amd-pstate-epp":
             raise RuntimeError("unexpected CPU frequency driver")
-        maximum = int(read(p / "scaling_max_freq"))
-        minimum = int(read(p / "scaling_min_freq"))
-        if minimum > CAP_KHZ:
-            raise RuntimeError("CPU minimum exceeds thermal cap")
-        add(p / "scaling_max_freq", str(maximum), str(min(maximum, CAP_KHZ)))
+        # The reconnected exhaust fan and updated firmware curves restored
+        # cooling capacity. Leave boost limits to the driver/firmware and
+        # preserve any independently selected frequency restriction.
         epp = p / "energy_performance_preference"
         # Do not override another explicitly selected power profile.
         preference = read(epp)
@@ -118,6 +115,8 @@ def plan(root: Path) -> list[dict[str, str]]:
 
 
 def allowed_paths(root: Path) -> set[str]:
+    # Keep frequency readback/restore compatibility for a pre-upgrade state.
+    # New apply plans never own frequency limits.
     allowed = {
         str((p / name).relative_to(root))
         for p in policies(root) if read(p / "scaling_driver") == "amd-pstate-epp"

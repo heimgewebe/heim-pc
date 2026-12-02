@@ -1,5 +1,6 @@
 """Exercise the sysfs mutation contract without accessing real hardware."""
 import importlib.util
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -49,7 +50,7 @@ class ThermalMitigationTest(unittest.TestCase):
 
     def test_apply_restore(self):
         thermal.apply(self.root, self.state)
-        self.assertEqual(self.value(self.policy + "scaling_max_freq"), "4200000")
+        self.assertEqual(self.value(self.policy + "scaling_max_freq"), "4981510")
         self.assertEqual(self.value(self.policy + "energy_performance_preference"), "balance_power")
         self.assertEqual(self.value(self.fan + "pwm2_auto_point2_pwm"), "230")
         self.assertEqual(self.value(self.fan + "pwm3_auto_point1_pwm"), "102")
@@ -111,37 +112,51 @@ class ThermalMitigationTest(unittest.TestCase):
         self.assertEqual(self.value(self.fan + "pwm2_auto_point2_pwm"), "114")
         self.assertFalse(self.state.exists())
 
-    def test_stricter_cap_selected_during_planning_is_not_increased(self):
+    def test_apply_never_reads_or_writes_frequency_limits(self):
         original_read = thermal.read
-        changed = False
+        original_write = thermal.write
 
-        def intervene(path):
-            nonlocal changed
-            value = original_read(path)
-            if path.name == "scaling_max_freq" and not changed:
-                changed = True
-                self.put(self.policy + "scaling_max_freq", "3800000")
-            return value
+        def guarded_read(path):
+            if path.name in ("scaling_max_freq", "scaling_min_freq"):
+                self.fail("apply must not read frequency limits")
+            return original_read(path)
 
-        with patch.object(thermal, "read", side_effect=intervene):
-            with self.assertRaisesRegex(RuntimeError, "concurrent setting change"):
+        def guarded_write(path, value):
+            if path.name in ("scaling_max_freq", "scaling_min_freq"):
+                self.fail("apply must not write frequency limits")
+            return original_write(path, value)
+
+        with patch.object(thermal, "read", side_effect=guarded_read):
+            with patch.object(thermal, "write", side_effect=guarded_write):
                 thermal.apply(self.root, self.state)
-        self.assertEqual(self.value(self.policy + "scaling_max_freq"), "3800000")
-        self.assertFalse(self.state.exists())
+                thermal.restore(self.root, self.state)
+        self.assertEqual(self.value(self.policy + "scaling_max_freq"), "4981510")
+
+    def test_legacy_frequency_state_restored_only_if_still_owned(self):
+        key = self.policy + "scaling_max_freq"
+        for current, expected in (("4200000", "4981510"), ("3800000", "3800000")):
+            with self.subTest(current=current):
+                self.put(key, current)
+                self.state.write_text(json.dumps([{"path": key, "old": "4981510",
+                                                   "new": "4200000"}]))
+                thermal.restore(self.root, self.state)
+                self.assertEqual(self.value(key), expected)
+                self.assertFalse(self.state.exists())
 
     def test_rollback_does_not_restore_unattempted_external_target(self):
         original_write = thermal.write
 
         def intervene(path, value):
             original_write(path, value)
-            if path.name == "scaling_max_freq" and value == "4200000":
-                self.put(self.policy + "energy_performance_preference", "balance_power")
+            if path.name == "energy_performance_preference" and value == "balance_power":
+                self.put(self.fan + "pwm2_auto_point2_pwm", "230")
 
         with patch.object(thermal, "write", side_effect=intervene):
             with self.assertRaisesRegex(RuntimeError, "concurrent setting change"):
                 thermal.apply(self.root, self.state)
         self.assertEqual(self.value(self.policy + "scaling_max_freq"), "4981510")
-        self.assertEqual(self.value(self.policy + "energy_performance_preference"), "balance_power")
+        self.assertEqual(self.value(self.policy + "energy_performance_preference"), "balance_performance")
+        self.assertEqual(self.value(self.fan + "pwm2_auto_point2_pwm"), "230")
         self.assertFalse(self.state.exists())
 
     def test_cpu_frequency_readback_can_converge_after_write(self):
@@ -163,10 +178,11 @@ class ThermalMitigationTest(unittest.TestCase):
                 thermal.write(path, "128")
         self.assertEqual(observed.call_count, 1)
 
-    def test_missing_fan_device_keeps_cpu_mitigation(self):
+    def test_missing_fan_device_keeps_cpu_energy_preference(self):
         (self.root / self.fan / "name").unlink()
         thermal.apply(self.root, self.state)
-        self.assertEqual(self.value(self.policy + "scaling_max_freq"), "4200000")
+        self.assertEqual(self.value(self.policy + "scaling_max_freq"), "4981510")
+        self.assertEqual(self.value(self.policy + "energy_performance_preference"), "balance_power")
 
 
 if __name__ == "__main__":
