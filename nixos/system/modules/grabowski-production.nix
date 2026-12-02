@@ -10,8 +10,8 @@ let
     inherit lib pkgs;
     packageOnly = true;
   };
-  expectedReleaseId = "98e9b49e-nixos-lock264e747ad05a-contract905c7fd9acc3";
-  expectedRevision = "98e9b49e6d1ba33de90b62e685a1480a9db95b32";
+  expectedReleaseId = "0e115c5d-nixos-lock264e747ad05a-contractec6d5b625cf5";
+  expectedRevision = "0e115c5d52cc47b81883b7b6c7916c3d86201013";
   expectedLockSha256 = "264e747ad05a536e9ca7639c6cba5a45636b93df0fe3153b4ae040ec14d456e3";
   # systemd After=grabowski-operator.service waits for process start, not
   # the MCP listener. A GET without MCP session legitimately returns HTTP 406

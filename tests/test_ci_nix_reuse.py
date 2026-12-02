@@ -170,6 +170,68 @@ class ExactMergeGroupReuseTests(unittest.TestCase):
         self.assertIn("nixer-headless-systemd-vm-proof", build)
 
 
+class BuildObservationTests(unittest.TestCase):
+    @staticmethod
+    def observation():
+        workflow = (ROOT / ".github/workflows/heim-pc-nix.yml").read_text()
+        start = workflow.index("          # A wrong embedded revision")
+        return textwrap.dedent(workflow[start:].split("\n      - name:", 1)[0])
+
+    def test_revision_integrity_is_not_optional_diagnostics(self):
+        for revision, exit_code, expected, invoked in (
+            (SHA, 0, "python-invoked", True),
+            (SHA, 1, "::warning::CI build observation unavailable", True),
+            ("b" * 40, 0, "::error::Built closure embedded revision mismatch", False),
+            (None, 0, "::error::Built closure source revision unavailable", False),
+        ):
+            with self.subTest(revision=revision, exit_code=exit_code):
+                with tempfile.TemporaryDirectory() as directory:
+                    revision_file = Path(directory) / "etc/heim-pc/source-revision"
+                    if revision is not None:
+                        revision_file.parent.mkdir(parents=True)
+                        revision_file.write_text(revision + "\n")
+                    result = subprocess.run(
+                        ["bash", "-eu", "-o", "pipefail", "-c",
+                         'python3() { echo python-invoked; return "$OBSERVATION_EXIT"; }\n'
+                         + self.observation()],
+                        env=dict(os.environ, closure=directory,
+                                 EXPECTED_SOURCE_REVISION=SHA,
+                                 OBSERVATION_EXIT=str(exit_code)),
+                        text=True, capture_output=True, check=False,
+                    )
+                self.assertEqual(0 if invoked else 1, result.returncode)
+                self.assertIn(expected, result.stdout)
+                self.assertEqual(invoked, "python-invoked" in result.stdout)
+                if not invoked:
+                    self.assertNotIn("::warning::", result.stdout)
+
+    def test_actual_observation_payload(self):
+        from scripts.nixos_production_install import closure_manifest_metadata
+
+        script = self.observation().split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+        closure = "/nix/store/" + "a" * 32 + "-system"
+        nar_hash = "sha256-" + "A" * 43 + "="
+        paths = {closure: {"narHash": nar_hash, "narSize": 10, "references": []}}
+        with patch("sys.argv", ["-", closure, SHA]), patch(
+            "subprocess.check_output", return_value=json.dumps(paths).encode()
+        ) as path_info, patch("sys.stdout", new_callable=io.StringIO) as stdout:
+            exec(compile(script, "<workflow build observation>", "exec"), {})
+            marker, payload = stdout.getvalue().strip().split("=", 1)
+        self.assertEqual("HEIM_PC_CI_BUILD_OBSERVATION_V1", marker)
+        self.assertEqual({
+            **closure_manifest_metadata(paths),
+            "schema_version": 1,
+            "kind": "heim_pc.ci_build_observation",
+            "source_revision": SHA,
+            "system_closure": closure,
+            "nar_hash": nar_hash,
+            "activation_authorized": False,
+        }, json.loads(payload))
+        path_info.assert_called_once_with(
+            ["nix", "path-info", "--json", "--recursive", closure], timeout=120
+        )
+
+
 class QueueAdmissionTests(unittest.TestCase):
     BASE = "b" * 40
 
