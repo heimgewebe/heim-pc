@@ -23,7 +23,11 @@ interactive desktop PATH. Prefer native machine-readable output, e.g.:
 | TLS | `openssl s_client -connect HOST:443 -servername HOST -brief </dev/null` with a timeout |
 | Runtime regression | `hyperfine --warmup 1 --runs 5 --export-json FILE COMMAND` for a disposable deterministic workload |
 | Nix closure delta | `nvd diff OLD NEW`, `nix-diff OLD.drv NEW.drv` |
-| Local evidence | `sqlite3 -readonly DB QUERY` |
+| Local evidence | `sqlite3 -readonly DB QUERY`, `duckdb -readonly DB` (local files only) |
+| Ethernet | `ethtool INTERFACE`, `ethtool -S INTERFACE` (read-only statistics; access may be restricted) |
+| GPU | `nvidia-smi --query-gpu=name,temperature.gpu,utilization.gpu,memory.used --format=csv` |
+| Container image | `skopeo inspect --raw docker://IMAGE` (only when network access is intended); use existing local Podman observations for running containers |
+| Desktop/graphics | `drm_info -j`, `vulkaninfo --summary`, `glxinfo -B`, `wayland-info` (the latter two need the appropriate desktop session) |
 
 DEVICE, PID, HOST, FILE and COMMAND are explicit task inputs, not literals to
 execute unchanged. Select the least intrusive observation that distinguishes
@@ -42,6 +46,8 @@ specialized profilers; they are not yet part of this baseline. Check the
 kernel-specific perf package, profiler support and privilege requirements
 before invoking them. Never treat a successful package evaluation as proof of
 runtime accessibility.
+
+The additional baseline programs are executable-only; they introduce no new daemon or permission grant. `glxinfo` is provided by `mesa-demos` in the locked package set, not the removed `glxinfo` alias. `jq` is already supplied by the existing system profiles. The NVIDIA `nvtop` variant in the locked package set depends on `cuda-merged`, which is not allowed by the system's existing license predicate. Do not expand that predicate or install a CUDA toolkit merely for monitoring: use the already available `nvidia-smi` and Netdata until a lightweight compatible build is demonstrated. Hardware error logging (`rasdaemon`) and heavyweight profiling remain separate, demand-driven decisions. Verify the actual operator context after the coordinated rollout; package evaluation does not establish access to a display, device, registry or container.
 
 ## Native SMART health export
 
