@@ -183,6 +183,32 @@ in pkgs.testers.runNixOSTest {
     machine.fail("runuser -u alex -- test -x /run/commonthing-recovery-private")
     machine.fail("runuser -u alex -- test -r /run/credentials/commonthing-recovery-producer.service/age-identity")
     print("CANDIDATE_PRODUCER_AND_PODMAN_NAMESPACE_AND_DAC_PASS")
+    # An independent prepare request during real SQL must not clean the engine.
+    pause_ids=machine.succeed(pause).split()
+    assert len(pause_ids)==1
+    machine.succeed("systemctl start "+prepare)
+    machine.succeed("journalctl -u "+prepare+" --no-pager | grep -F commonthing_recovery_image_prepare=skipped_producer_busy")
+    assert machine.succeed("systemctl show -p MainPID --value "+producer).strip()==pid
+    assert machine.succeed(inventory).strip()==cid
+    assert machine.succeed(pause).split()==pause_ids
+    machine.wait_until_succeeds("test $(sha256sum "+envelope+" | cut -d\' \' -f1) != "+original, timeout=120)
+    machine.succeed("python3 -I -B /etc/recovery-fixture.py verify")
+    machine.wait_until_succeeds("! systemctl is-active --quiet "+producer+" && test ! -e /run/commonthing-recovery-private", timeout=30)
+    machine.fail(pause)
+    print("CANDIDATE_PREPARE_DURING_ACTIVE_RESTORE_PASS")
+    # Start another slow restore for the existing stage-supersession test.
+    original=machine.succeed("sha256sum " + envelope).split()[0]
+    machine.succeed("sleep 2; python3 -I -B /etc/recovery-fixture.py slow")
+    machine.succeed("systemctl start " + stage)
+    machine.wait_until_succeeds("test $(systemctl show -p MainPID --value " + producer + ") -gt 0", timeout=60)
+    pid=machine.succeed("systemctl show -p MainPID --value " + producer).strip()
+    ns="nsenter --target " + pid + " --mount --net -- runuser -u commonthing-recovery --"
+    engine=ns+" env HOME=/var/lib/commonthing-recovery XDG_RUNTIME_DIR=/run/commonthing-recovery-engine PATH=/run/wrappers/bin:/run/current-system/sw/bin podman --cgroup-manager=cgroupfs"
+    inventory=engine+" ps -a --no-trunc --filter label=org.heimgewebe.commonthing.recovery-run -q"
+    machine.wait_until_succeeds("ids=$("+inventory+") && test -n \"$ids\"", timeout=60)
+    cid=machine.succeed(inventory).strip()
+    query="SELECT count(*) FROM pg_stat_activity WHERE pid <> pg_backend_pid() AND state = 'active' AND query LIKE '%pg_sleep(60)%'"
+    machine.wait_until_succeeds(engine+" exec "+shlex.quote(cid)+" psql -U postgres -Atc "+shlex.quote(query)+" | grep -Ex '[1-9][0-9]*'", timeout=40)
     previous=machine.succeed("sha256sum /var/lib/commonthing-recovery-input/archive/latest-pull.receipt").split()[0]
     machine.succeed("sleep 2; python3 -I -B /etc/recovery-fixture.py normal")
     assert machine.succeed("sha256sum /var/lib/commonthing-recovery-input/archive/latest-pull.receipt").split()[0] == previous

@@ -300,6 +300,19 @@ in
         # Podman call would otherwise create a pause process in a different one.
         ExecStart = pkgs.writeShellScript "commonthing-recovery-prepare-image" ''
           set -eu
+          # A standalone prepare start must not touch the live producer engine.
+          # Requires/After orders an idle producer behind this entire job.
+          # A running oneshot is activating, including its start-time work;
+          # deactivating covers stop-post cleanup. Unknown state fails closed.
+          producerState="$(${pkgs.systemd}/bin/systemctl show --property=ActiveState --value commonthing-recovery-producer.service)"
+          case "$producerState" in
+            inactive|failed) ;;
+            activating|active|deactivating|reloading|maintenance)
+              printf 'commonthing_recovery_image_prepare=skipped_producer_busy\n'
+              exit 0
+              ;;
+            *) printf 'Unexpected producer state: %s\n' "$producerState" >&2; exit 1 ;;
+          esac
           ${adapter} cleanup ${podman}/bin/podman
           if ! ${podman}/bin/podman --cgroup-manager=cgroupfs image exists '${image}'; then
             ${podman}/bin/podman --cgroup-manager=cgroupfs pull '${image}' >/dev/null
