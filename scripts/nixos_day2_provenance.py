@@ -1,0 +1,308 @@
+"""Verify independently signed hosted Day2 build observations (build-only).
+
+Run as the ordinary operator, not as a root activation executor. A successful
+result binds a local canonical build receipt to an independently signed
+observation of the same store closure. It does NOT authenticate local lifecycle
+files against a compromised same-UID process or grant activation authority.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+from typing import Any, Callable
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from scripts import managed_build, managed_nix
+from scripts.nixos_production_install import closure_manifest_metadata
+
+REPO = "heimgewebe/heim-pc"
+WORKFLOW = ".github/workflows/heim-pc-nix.yml"
+WORKFLOW_ID = 351684660
+PREDICATE = "https://heimgewebe.local/attestations/nixos-day2-ci-build/v1"
+QUEUE_BRANCH = re.compile(r"gh-readonly-queue/main/pr-[0-9]+-[0-9a-f]{40}\Z")
+BUILD_STEP = "Build deployed live closure and execute both systemd VM proofs"
+SIGN_STEP = "Attest the hosted Day2 build observation"
+MAX_OUTPUT = 16 * 1024 * 1024
+
+
+class ProvenanceError(ValueError):
+    """Missing or inconsistent independent build evidence."""
+
+
+def _sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _json_bytes(value: Any) -> bytes:
+    return (json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n").encode()
+
+
+def _unique_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ProvenanceError("duplicate JSON field")
+        obj[key] = value
+    return obj
+
+
+def _load(raw: bytes) -> Any:
+    if len(raw) > MAX_OUTPUT:
+        raise ProvenanceError("evidence exceeds bound")
+    try:
+        return json.loads(raw, object_pairs_hook=_unique_pairs)
+    except (UnicodeError, json.JSONDecodeError) as exc:
+        raise ProvenanceError("invalid JSON evidence") from exc
+
+
+def _positive(value: Any) -> bool:
+    return type(value) is int and value > 0
+
+
+def _inventory(data: Any, key: str) -> list[dict[str, Any]]:
+    if (not isinstance(data, dict) or not isinstance(data.get(key), list)
+            or type(data.get("total_count")) is not int
+            or data["total_count"] != len(data[key])
+            or not all(isinstance(item, dict) for item in data[key])):
+        raise ProvenanceError("incomplete GitHub inventory")
+    return data[key]
+
+
+def _main_matches(branch: Any, revision: str) -> bool:
+    return (isinstance(branch, dict) and branch.get("protected") is True
+            and isinstance(branch.get("commit"), dict)
+            and branch["commit"].get("sha") == revision)
+
+
+def _source_ref(run: dict[str, Any]) -> str | None:
+    branch, event = run.get("head_branch"), run.get("event")
+    if event == "workflow_dispatch" and branch == "main":
+        return "refs/heads/main"
+    if event == "merge_group" and isinstance(branch, str) and QUEUE_BRANCH.fullmatch(branch):
+        return "refs/heads/" + branch
+    return None
+
+
+def _run_matches(run: dict[str, Any], revision: str) -> bool:
+    return (_source_ref(run) is not None and run.get("head_sha") == revision
+            and run.get("workflow_id") == WORKFLOW_ID and run.get("path") == WORKFLOW
+            and run.get("status") == "completed" and run.get("conclusion") == "success"
+            and isinstance(run.get("repository"), dict)
+            and run["repository"].get("full_name") == REPO
+            and isinstance(run.get("head_repository"), dict)
+            and run["head_repository"].get("full_name") == REPO
+            and _positive(run.get("id")) and _positive(run.get("run_attempt")))
+
+
+def _jobs(jobs: Any, run: dict[str, Any]) -> tuple[int, int]:
+    inventory = _inventory(jobs, "jobs")
+    names = [j.get("name") for j in inventory]
+    if len(names) != 4 or set(names) != {"detect", "nix", "live-system", "attest-day2"}:
+        raise ProvenanceError("incomplete or ambiguous hosted job set")
+    by_name = {j["name"]: j for j in inventory}
+    for name, job in by_name.items():
+        conclusions = (
+            {"skipped", "success"} if name == "nix" and run["event"] == "workflow_dispatch"
+            else {"skipped"} if name == "nix" else {"success"}
+        )
+        if (job.get("head_sha") != run["head_sha"] or job.get("run_id") != run["id"]
+                or job.get("run_attempt") != run["run_attempt"]
+                or job.get("status") != "completed" or not _positive(job.get("id"))
+                or job.get("conclusion") not in conclusions):
+            raise ProvenanceError("hosted job identity or conclusion mismatch")
+    for name, step_name in (("live-system", BUILD_STEP), ("attest-day2", SIGN_STEP)):
+        steps = by_name[name].get("steps")
+        if not isinstance(steps, list) or not all(isinstance(s, dict) for s in steps):
+            raise ProvenanceError("missing hosted step inventory")
+        matches = [s for s in steps if s.get("name") == step_name]
+        if (len(matches) != 1 or matches[0].get("status") != "completed"
+                or matches[0].get("conclusion") != "success"):
+            raise ProvenanceError("hosted build or signing step not successful")
+    return by_name["live-system"]["id"], by_name["attest-day2"]["id"]
+
+
+def _predicate(run: dict[str, Any], material: bytes) -> dict[str, Any]:
+    return {
+        "schema_version": 1,
+        "kind": "heim_pc.day2_ci_build_attestation",
+        "observation_sha256": _sha(material),
+        "source_revision": run["head_sha"],
+        "source_ref": _source_ref(run),
+        "run_id": run["id"],
+        "run_attempt": run["run_attempt"],
+        "build_job": "live-system",
+        "activation_authorized": False,
+    }
+
+
+def _verified_predicate(entries: Any, expected: dict[str, Any]) -> None:
+    # Only called with output of successful cryptographic gh verification.
+    # Canonical bytes distinguish booleans from integers in JSON.
+    if not isinstance(entries, list):
+        raise ProvenanceError("invalid verified attestation output")
+    matches = []
+    for entry in entries:
+        try:
+            statement = entry["verificationResult"]["statement"]
+            if (statement["predicateType"] == PREDICATE
+                    and _json_bytes(statement["predicate"]) == _json_bytes(expected)):
+                matches.append(entry)
+        except (KeyError, TypeError):
+            continue
+    if len(matches) != 1:
+        raise ProvenanceError("no unique exact verified attestation predicate")
+
+
+def verify(
+    receipt_raw: bytes, *,
+    api: Callable[[str], Any],
+    path_info: Callable[[str], dict[str, Any]],
+    embedded_revision: Callable[[str], str],
+    attest: Callable[[bytes, dict[str, Any]], Any],
+) -> dict[str, Any]:
+    receipt = managed_nix.validate_build_receipt(_load(receipt_raw))
+    if receipt.get("schema_version") != 2 or receipt.get("profile") != "native-nix":
+        raise ProvenanceError("canonical native build receipt required")
+    revision = receipt["source_revision"]
+    closure = receipt["system_closure"]
+    if not _main_matches(api(f"repos/{REPO}/branches/main"), revision):
+        raise ProvenanceError("receipt is not current protected main")
+    if embedded_revision(closure) != revision:
+        raise ProvenanceError("local closure source revision mismatch")
+    paths = path_info(closure)
+    manifest = closure_manifest_metadata(paths)
+    native = receipt["native_evidence"]["native_receipt"]
+    lifecycle = receipt["native_evidence"]["task_lifecycle"]
+    if (closure not in paths or paths[closure]["narHash"] != native["closure"]["nar_hash"]):
+        raise ProvenanceError("local NAR hash differs from build receipt")
+    report = {
+        **manifest,
+        "schema_version": 1,
+        "kind": "heim_pc.ci_build_observation",
+        "source_revision": revision,
+        "system_closure": closure,
+        "nar_hash": paths[closure]["narHash"],
+        "activation_authorized": False,
+    }
+    material = _json_bytes(report)
+    runs = _inventory(api(
+        f"repos/{REPO}/actions/runs?head_sha={revision}&per_page=100"
+    ), "workflow_runs")
+    matches = [r for r in runs if _run_matches(r, revision)]
+    if not matches:
+        raise ProvenanceError("no successful exact merge-group or protected main dispatch run")
+    # Prefer newest attempt; do not silently fall back after invalid evidence.
+    identities = [(r["id"], r["run_attempt"]) for r in matches]
+    if len(set(identities)) != len(identities):
+        raise ProvenanceError("duplicate hosted run identity")
+    run = max(matches, key=lambda r: (r["id"], r["run_attempt"]))
+    build_id, sign_id = _jobs(api(
+        f"repos/{REPO}/actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs?per_page=100"
+    ), run)
+    predicate = _predicate(run, material)
+    _verified_predicate(attest(material, predicate), predicate)
+    if not _main_matches(api(f"repos/{REPO}/branches/main"), revision):
+        raise ProvenanceError("protected main changed during verification")
+    return {
+        "schema_version": 1,
+        "kind": "heim_pc.day2_verified_build_provenance",
+        "source_revision": revision,
+        "system_closure": closure,
+        "nar_hash": report["nar_hash"],
+        **manifest,
+        "build_receipt_sha256": _sha(receipt_raw),
+        "native_build_identity_sha256": native["identity_sha256"],
+        "native_build_incarnation_id": native["incarnation_id"],
+        "task_lifecycle_receipt_sha256": lifecycle["receipt_sha256"],
+        "observation_sha256": predicate["observation_sha256"],
+        "verified_predicate_sha256": _sha(_json_bytes(predicate)),
+        "run_id": run["id"],
+        "run_attempt": run["run_attempt"],
+        "build_job_id": build_id,
+        "attestation_job_id": sign_id,
+        "activation_authorized": False,
+        "does_not_establish": [
+            "local_same_uid_lifecycle_authenticity",
+            "independent_realization_of_all_transitive_paths",
+            "activation_authority",
+        ],
+    }
+
+
+def _gh() -> str:
+    path = (Path("/run/current-system/sw/bin/gh")).resolve(strict=True)
+    info = path.stat()
+    if (not re.fullmatch(r"/nix/store/[0-9a-z]{32}-[^/]+/bin/gh", str(path))
+            or info.st_uid != 0 or info.st_mode & 0o022 or not stat.S_ISREG(info.st_mode)):
+        raise ProvenanceError("immutable system GitHub CLI required")
+    return str(path)
+
+
+def _command(argv: list[str], *, env: dict[str, str] | None = None) -> Any:
+    result = subprocess.run(argv, check=False, capture_output=True, timeout=120, env=env)
+    if result.returncode:
+        # Do not print potentially credential-bearing command output.
+        raise ProvenanceError(f"trusted read command failed ({Path(argv[0]).name})")
+    return _load(result.stdout)
+
+
+def verify_live(receipt_path: Path) -> dict[str, Any]:
+    gh = _gh()
+    nix = managed_build._native_system_executable("nix")
+
+    def api(endpoint: str) -> Any:
+        return _command([gh, "api", "--hostname", "github.com", endpoint])
+
+    def paths(closure: str) -> dict[str, Any]:
+        return _command(
+            [nix, "--store", "daemon", "path-info", "--json", "--recursive", closure],
+            env=managed_build._native_environment(Path.home()),
+        )
+
+    def source(closure: str) -> str:
+        return managed_build._native_store_file(
+            Path(closure) / "etc/heim-pc/source-revision", Path("/nix/store")
+        ).decode("ascii").strip()
+
+    def attest(material: bytes, predicate: dict[str, Any]) -> Any:
+        with tempfile.TemporaryDirectory(prefix="heim-pc-day2-provenance-") as directory:
+            subject = Path(directory) / "day2-build-observation.json"
+            subject.write_bytes(material)
+            revision = predicate["source_revision"]
+            return _command([
+                gh, "attestation", "verify", str(subject), "--hostname", "github.com",
+                "--repo", REPO, "--signer-workflow", f"{REPO}/{WORKFLOW}",
+                "--signer-digest", revision, "--source-digest", revision,
+                "--source-ref", predicate["source_ref"], "--deny-self-hosted-runners",
+                "--predicate-type", PREDICATE, "--format", "json",
+            ])
+
+    with receipt_path.open("rb") as stream:
+        raw = stream.read(MAX_OUTPUT + 1)
+    return verify(raw, api=api, path_info=paths, embedded_revision=source, attest=attest)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("receipt", type=Path)
+    args = parser.parse_args()
+    try:
+        result = verify_live(args.receipt)
+    except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError, RuntimeError) as exc:
+        print(f"Day2 provenance not verified: {exc}", file=sys.stderr)
+        return 1
+    print(_json_bytes(result).decode(), end="")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
