@@ -44,6 +44,7 @@ in pkgs.testers.runNixOSTest {
     environment.etc."recovery-image".source = image;
     environment.etc."recovery-test-source".source = source;
     environment.etc."recovery-fixture.py".source = ./commonthing-recovery-fixture.py;
+    environment.etc."recovery-stage-adapter.py".source = ../modules/commonthing-recovery-service.py;
     environment.etc."recovery-registry.py".source = ./commonthing-recovery-registry.py;
     environment.etc."containers/registries.conf.d/99-recovery-fixture.conf".text = ''
       [[registry]]
@@ -108,9 +109,58 @@ in pkgs.testers.runNixOSTest {
     machine.fail("runuser -u alex -- test -r /persist/secrets/commonthing-recovery/age-identity")
     machine.fail("runuser -u alex -- test -r /persist/secrets/commonthing-recovery/signing-key")
     print("CANDIDATE_COLD_RESTORE_AND_NO_PAUSE_PASS")
+    # Exercise the actual adapter at the two sides of the kernel exchange,
+    # including a killed process which cannot execute Python cleanup.
+    stage_probe = """
+    import importlib.util
+    import os
+    from pathlib import Path
+    import signal
+    import tempfile
+    from unittest.mock import patch
+
+    spec = importlib.util.spec_from_file_location("stage_adapter", "/etc/recovery-stage-adapter.py")
+    adapter = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(adapter)
+    with tempfile.TemporaryDirectory() as work:
+        root = Path(work)
+        target = root / "archive"
+        target.mkdir()
+        (target / "receipt").write_text("old")
+        (target / "ciphertext").write_text("old-data")
+        for after in (False, True):
+            orphan = Path(tempfile.mkdtemp(prefix=".input-", dir=root))
+            stage_dir = orphan / "archive"
+            stage_dir.mkdir()
+            (stage_dir / "receipt").write_text("new")
+            (stage_dir / "ciphertext").write_text("new-data")
+            exchange = adapter._exchange_directories
+            def interrupted(left, right):
+                if after:
+                    exchange(left, right)
+                os.kill(os.getpid(), signal.SIGKILL)
+            child = os.fork()
+            if child == 0:
+                with patch.object(adapter, "_exchange_directories", interrupted):
+                    adapter._publish_input_generation(stage_dir, target)
+                os._exit(1)
+            _, status = os.waitpid(child, 0)
+            assert os.WIFSIGNALED(status) and os.WTERMSIG(status) == signal.SIGKILL
+            assert (target / "receipt").read_text() == ("new" if after else "old")
+            assert (target / "ciphertext").read_text() == ("new-data" if after else "old-data")
+            adapter._reap_input_stages(root)
+            assert not orphan.exists()
+            assert (target / "receipt").is_file()
+    """
+    machine.succeed("python3 -I -B -c " + shlex.quote(stage_probe))
+    machine.succeed("mkdir -m 700 /var/lib/commonthing-recovery-input/.input-abcdefgh")
+    machine.succeed("touch /var/lib/commonthing-recovery-input/.input-abcdefgh/incomplete")
+    print("CANDIDATE_STAGE_EXCHANGE_INTERRUPTION_PASS")
     original=machine.succeed("sha256sum " + envelope).split()[0]
     machine.succeed("sleep 2; python3 -I -B /etc/recovery-fixture.py slow")
     machine.succeed("systemctl start " + stage)
+    machine.fail("test -e /var/lib/commonthing-recovery-input/.input-abcdefgh")
+    print("CANDIDATE_STAGE_ORPHAN_REAP_PASS")
     machine.wait_until_succeeds("test $(systemctl show -p MainPID --value " + producer + ") -gt 0", timeout=60)
     pid=machine.succeed("systemctl show -p MainPID --value " + producer).strip()
     ns="nsenter --target " + pid + " --mount --net -- runuser -u commonthing-recovery --"

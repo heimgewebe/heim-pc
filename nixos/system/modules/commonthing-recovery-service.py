@@ -6,6 +6,7 @@ operator receives only a signed, non-authorizing envelope.
 """
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import importlib.util
 import json
@@ -72,6 +73,56 @@ def check_credentials_metadata() -> None:
         os.close(fd)
 
 
+def _fsync_directory(directory: Path) -> None:
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _reap_input_stages(root: Path) -> None:
+    # Only the serialized root stage creates these private directories.
+    # A terminated process cannot run TemporaryDirectory's cleanup.
+    for entry in root.iterdir():
+        if not re.fullmatch(r"\.input-[a-z0-9_]{8}", entry.name):
+            continue
+        info = entry.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != 0
+                or stat.S_IMODE(info.st_mode) != 0o700):
+            raise RuntimeError("unsafe abandoned input stage")
+        shutil.rmtree(entry)
+    _fsync_directory(root)
+
+
+def _exchange_directories(left: Path, right: Path) -> None:
+    # NixOS/Linux: one renameat2 transaction, without a missing-target
+    # interval. Never fall back to deleting the previous generation.
+    renameat2 = ctypes.CDLL(None, use_errno=True).renameat2
+    renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int,
+                          ctypes.c_char_p, ctypes.c_uint]
+    renameat2.restype = ctypes.c_int
+    if renameat2(-100, os.fsencode(left), -100, os.fsencode(right), 2) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+
+
+def _publish_input_generation(stage: Path, target: Path) -> None:
+    _fsync_directory(stage.parent)
+    if target.exists() or target.is_symlink():
+        previous = target.lstat()
+        if (not stat.S_ISDIR(previous.st_mode) or previous.st_uid != 0
+                or previous.st_mode & 0o022):
+            raise RuntimeError("unsafe previous input generation")
+        _exchange_directories(stage, target)
+    else:
+        os.replace(stage, target)
+    # Both parents participate in the rename. After a successful exchange
+    # the previous generation remains in the private temporary directory.
+    _fsync_directory(target.parent)
+    _fsync_directory(stage.parent)
+
+
 def root_input_stage(producer) -> None:
     if os.geteuid() != 0:
         raise RuntimeError("root input stage requires root")
@@ -79,6 +130,7 @@ def root_input_stage(producer) -> None:
     info = INPUT.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
         raise RuntimeError("unsafe input state directory")
+    _reap_input_stages(INPUT)
     original = producer.read_native_root_receipt()
     # No key or plaintext is present in this unit. Use the existing exact
     # source validator rather than reconstructing manifest logic here.
@@ -98,6 +150,8 @@ def root_input_stage(producer) -> None:
         for key, path in destinations.items():
             path.write_bytes(records[key])
         (stage / "latest-pull.receipt").write_bytes(records["pull_receipt"])
+        # The pinned producer supplies a root-private, already hashed copy,
+        # not a path into the operator-controlled source archive.
         shutil.copyfile(ciphertext, stage / ciphertext.name)
         # All members are created privately by this invocation, not
         # restored ownership/permissions from an untrusted archive.
@@ -120,17 +174,7 @@ def root_input_stage(producer) -> None:
                 os.close(fd)
         if producer.read_native_root_receipt() != original:
             raise RuntimeError("root proof changed during input stage")
-        target = INPUT / "archive"
-        if target.exists() or target.is_symlink():
-            if target.is_symlink() or target.lstat().st_uid != 0 or not target.is_dir():
-                raise RuntimeError("unsafe previous input generation")
-            shutil.rmtree(target)
-        os.replace(stage, target)
-        fd = os.open(INPUT, os.O_DIRECTORY | os.O_RDONLY)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+        _publish_input_generation(stage, INPUT / "archive")
 
 
 def cleanup(podman: Path) -> None:
