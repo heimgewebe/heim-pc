@@ -2,18 +2,17 @@
 import copy
 import json
 import os
-from pathlib import Path
 import subprocess
 import tempfile
 import textwrap
 import unittest
+from pathlib import Path
 
 import yaml
+from test_managed_nix import PRIOR, _native_evidence_fixture
 
 from scripts import managed_nix
 from scripts import nixos_day2_provenance as provenance
-from test_managed_nix import _native_evidence_fixture
-
 
 ROOT = Path(__file__).resolve().parents[1]
 REPO = provenance.REPO
@@ -87,6 +86,110 @@ class ProvenanceTests(unittest.TestCase):
             self.raw, api=self.api, path_info=lambda _: self.paths,
             embedded_revision=lambda _: self.source, attest=self.attest,
         )
+
+    def activation_authority(self, **overrides):
+        authority = {
+            "schema_version": 1,
+            "kind": "heim_pc.nixos_activation_authority",
+            "effect_class": "activation",
+            "mode": "next-boot",
+            "source_revision": self.revision,
+            "system_closure": self.closure,
+            "target": "host:heim-pc",
+            "build_receipt_sha256": managed_nix.sha256_json(self.receipt),
+            "prior_closure": PRIOR,
+            "recovery_path": "retain-approved-and-recovery",
+            "issued_at": "2026-09-04T07:00:00Z",
+            "expires_at": "2026-09-04T08:00:00Z",
+        }
+        authority.update(overrides)
+        return authority
+
+    def prepare_activation(self, authority=None, **overrides):
+        value = self.activation_authority() if authority is None else authority
+        arguments = {
+            "expected_authority_sha256": managed_nix.sha256_json(value),
+            "expected_target": "host:heim-pc",
+            "now": lambda: "2026-09-04T07:30:00Z",
+            "api": self.api,
+            "path_info": lambda _: self.paths,
+            "embedded_revision": lambda _: self.source,
+            "attest": self.attest,
+        }
+        arguments.update(overrides)
+        return provenance.prepare_verified_activation_request(
+            self.raw, provenance._json_bytes(value), **arguments
+        )
+
+    def test_prepared_request_reuses_executor_contract_and_exact_provenance(self):
+        value = self.activation_authority()
+        request, verified = self.prepare_activation(value)
+        self.assertEqual(
+            {"expected_build_receipt_sha256", "expected_authority_sha256",
+             "expected_plan_sha256", "expected_target", "request_bundle"},
+            set(request),
+        )
+        files = request["request_bundle"]
+        self.assertEqual({"build-receipt.json", "authority.json", "plan.json"}, set(files))
+        self.assertEqual(self.receipt, files["build-receipt.json"])
+        self.assertEqual(value, files["authority.json"])
+        for name, argument in (
+            ("build-receipt.json", "expected_build_receipt_sha256"),
+            ("authority.json", "expected_authority_sha256"),
+            ("plan.json", "expected_plan_sha256"),
+        ):
+            self.assertEqual(managed_nix.sha256_json(files[name]), request[argument])
+        self.assertEqual(provenance._sha(self.raw), verified["build_receipt_sha256"])
+        self.assertNotEqual(verified["build_receipt_sha256"], request["expected_build_receipt_sha256"])
+        self.assertFalse(verified["activation_authorized"])
+        self.assertEqual(
+            files["plan.json"],
+            managed_nix.authorize_activation_plan_execution(
+                files["build-receipt.json"], files["authority.json"], files["plan.json"],
+                expected_authority_sha256=request["expected_authority_sha256"],
+                expected_target=request["expected_target"], now="2026-09-04T07:30:00Z",
+            ),
+        )
+
+    def test_preparation_does_not_invent_external_authority_or_target(self):
+        for overrides in (
+            {"expected_authority_sha256": "f" * 64},
+            {"expected_target": "host:other"},
+            {"now": lambda: "2026-09-04T08:00:00Z"},
+        ):
+            with self.subTest(overrides=overrides), self.assertRaises(managed_nix.ManagedNixError):
+                self.prepare_activation(**overrides)
+        self.assertEqual([], self.calls)
+
+    def test_preparation_rejects_wrong_build_binding_and_boot_mode_before_proof(self):
+        for value in (
+            self.activation_authority(build_receipt_sha256="f" * 64),
+            self.activation_authority(mode="test"),
+            self.activation_authority(source_revision="f" * 40),
+        ):
+            with self.subTest(authority=value), self.assertRaises(managed_nix.ManagedNixError):
+                self.prepare_activation(value)
+        self.assertEqual([], self.calls)
+
+    def test_preparation_requires_fresh_independent_proof(self):
+        self.branch["protected"] = False
+        with self.assertRaisesRegex(provenance.ProvenanceError, "protected main"):
+            self.prepare_activation()
+        self.branch["protected"] = True
+        self.signed_material = b"not the signed subject"
+        with self.assertRaisesRegex(provenance.ProvenanceError, "subject digest"):
+            self.prepare_activation()
+
+    def test_preparation_rechecks_authority_after_verification(self):
+        times = iter(("2026-09-04T07:59:59Z", "2026-09-04T08:00:00Z"))
+        with self.assertRaisesRegex(managed_nix.ManagedNixError, "expired"):
+            self.prepare_activation(now=lambda: next(times))
+        self.assertIsNotNone(self.report)
+
+    def test_preparation_never_accepts_precomputed_caller_provenance(self):
+        result = self.verify()
+        with self.assertRaises(TypeError):
+            self.prepare_activation(verified_provenance=result)
 
     def test_exact_signed_observation_binds_local_receipt_without_activation_authority(self):
         result = self.verify()
@@ -216,6 +319,7 @@ class ProvenanceTests(unittest.TestCase):
             )
             result = subprocess.run(
                 ["bash", "-eu", "-o", "pipefail", "-c", stub + script],
+                check=False,
                 env=dict(os.environ, closure=directory, EXPECTED_SOURCE_REVISION=self.revision,
                          GITHUB_OUTPUT=str(output)), capture_output=True, text=True,
             )
@@ -245,6 +349,7 @@ class ProvenanceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             result = subprocess.run(
                 ["bash", "-eu", "-o", "pipefail", "-c", signer["steps"][0]["run"]],
+                check=False,
                 env=dict(os.environ, OBSERVATION=json.dumps(self.report),
                          RUNNER_TEMP=directory, GITHUB_SHA=self.revision,
                          GITHUB_REF="refs/heads/" + self.run["head_branch"],
@@ -260,6 +365,7 @@ class ProvenanceTests(unittest.TestCase):
             bad = dict(self.report, source_revision="e" * 40)
             result = subprocess.run(
                 ["bash", "-eu", "-o", "pipefail", "-c", signer["steps"][0]["run"]],
+                check=False,
                 env=dict(os.environ, OBSERVATION=json.dumps(bad),
                          RUNNER_TEMP=directory, GITHUB_SHA=self.revision,
                          GITHUB_REF="refs/heads/" + self.run["head_branch"],
@@ -281,6 +387,7 @@ class ProvenanceTests(unittest.TestCase):
                 with self.subTest(event=event, ref=ref):
                     result = subprocess.run(
                         ["bash", "-eu", "-o", "pipefail", "-c", signer["steps"][0]["run"]],
+                        check=False,
                         env=dict(os.environ, OBSERVATION=json.dumps(self.report),
                                  RUNNER_TEMP=directory, GITHUB_SHA=self.revision,
                                  GITHUB_EVENT_NAME=event, GITHUB_REF=ref,
