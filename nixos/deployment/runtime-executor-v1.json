@@ -69,6 +69,9 @@
     "self_cgroup_path": "/proc/self/cgroup",
     "cgroup_root": "/sys/fs/cgroup",
     "required_systemd_scope_template": "/system.slice/heim-pc-nixos-day2-{request_id}.scope",
+    "alternative_systemd_service_template": "/system.slice/heim-pc-nixos-day2-{request_id}.service",
+    "service_manager_identity_required": true,
+    "service_manager_quiescent_lifecycle_required": true,
     "scope_peer_quiescence_required": true,
     "transaction_gc_root_directory": "/nix/var/nix/gcroots/heim-pc-day2",
     "transaction_gc_root_roles": [
