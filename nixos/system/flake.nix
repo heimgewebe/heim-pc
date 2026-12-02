@@ -440,6 +440,9 @@
               # is not imported by this actual headless operator candidate.
               users.users.alex.packages = [ (pkgs.python3.withPackages (ps: [ ps.jsonschema ps.pyyaml ])) ];
               heimPc.grosserAdler.enable = true;
+              # Only the deployed Seagate profile runs the protected recovery service.
+              # The producer still requires both protected host credentials.
+              heimPc.commonthingRecovery.enable = true;
               # Do not block activation of a known previous NixOS generation
               # merely because its kernel, systemd or Nix is older.
               # Keep a bounded compressed swap fallback on the real Seagate
@@ -556,6 +559,22 @@
       checks.${system} = {
         # Real protected recovery service regression with synthetic inputs.
         commonthing-recovery-systemd =
+          let
+            live = self.nixosConfigurations.heim-pc-seagate-grabowski-headless-candidate.config;
+            earlier = self.nixosConfigurations.heim-pc-seagate-nixer-headless-candidate.config;
+            units = live.systemd.services;
+          in
+          assert live.heimPc.commonthingRecovery.enable;
+          assert !(builtins.hasAttr "commonthing-recovery-producer" earlier.systemd.services);
+          assert builtins.elem "multi-user.target" units.commonthing-recovery-stage.wantedBy;
+          assert builtins.elem "commonthing-recovery-stage.service"
+            units.heim-pc-restic-recovery-probe.unitConfig.OnSuccess;
+          assert units.commonthing-recovery-producer.serviceConfig.User == "commonthing-recovery";
+          assert units.commonthing-recovery-producer.serviceConfig.PrivateNetwork;
+          assert builtins.elem "/persist/secrets/commonthing-recovery/age-identity"
+            units.commonthing-recovery-producer.unitConfig.ConditionPathExists;
+          assert builtins.elem "/persist/secrets/commonthing-recovery/signing-key"
+            units.commonthing-recovery-producer.unitConfig.ConditionPathExists;
           import ./tests/commonthing-recovery-systemd.nix { inherit pkgs; };
         # Built artifact admission, not a live privileged-action or boot test.
         # This check forces BOTH immutable binaries into the closure, verifies
