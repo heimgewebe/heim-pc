@@ -79,13 +79,56 @@ let
               raise AssertionError("malformed container identity accepted")
           assert run.call_count == 1
 
+      # Only synthetic credential bytes: preserve strict ownership/mode/link
+      # checks and exclusive private output; the real ACL is exercised in VM.
+      with tempfile.TemporaryDirectory() as tmp:
+          root = Path(tmp)
+          source = root / "loaded"
+          source.write_bytes(b"synthetic credential")
+          source.chmod(0o440)
+          fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+          def copy(name, target):
+              adapter._copy_loaded_credential(fd, name, target,
+                  expected_uid=os.getuid(), expected_gid=os.getgid())
+          try:
+              target = root / "private"
+              copy("loaded", target)
+              assert target.read_bytes() == b"synthetic credential"
+              assert target.stat().st_mode & 0o777 == 0o600
+              for kind in ("writable", "hardlink", "symlink", "oversize", "existing"):
+                  source.chmod(0o440)
+                  candidate = "loaded"
+                  destination = root / "new"
+                  if kind == "writable": source.chmod(0o660)
+                  elif kind == "hardlink": os.link(source, root / "alias")
+                  elif kind == "symlink":
+                      (root / "alias").symlink_to(source)
+                      candidate = "alias"
+                  elif kind == "oversize":
+                      source.chmod(0o600)
+                      source.write_bytes(b"x" * (adapter.MAX_CREDENTIAL + 1))
+                      source.chmod(0o440)
+                  elif kind == "existing": destination = target
+                  try:
+                      copy(candidate, destination)
+                  except (RuntimeError, OSError):
+                      pass
+                  else:
+                      raise AssertionError("unsafe credential accepted: " + kind)
+                  (root / "alias").unlink(missing_ok=True)
+                  source.chmod(0o600)
+                  source.write_bytes(b"synthetic credential")
+              assert target.read_bytes() == b"synthetic credential"
+          finally:
+              os.close(fd)
+
       with tempfile.TemporaryDirectory() as tmp:
           root = Path(tmp)
           mock_producer = Mock()
           mock_producer.read_native_root_receipt.return_value = b"fixture"
           mock_producer.produce_signed_recovery_envelope.return_value = b"synthetic envelope"
           with patch.object(adapter, "OUTPUT", root), patch.dict(os.environ, {"CREDENTIALS_DIRECTORY": "/fixture"}):
-              adapter.publish(mock_producer, Path("/fixture/age"), Path("/fixture/ssh-keygen"))
+              adapter.publish(mock_producer, Path("/fixture/age"), Path("/fixture/ssh-keygen"), credentials=Path("/fixture"))
               target = root / "signed-envelope.json"
               assert target.read_bytes() == b"synthetic envelope"
               assert target.stat().st_mode & 0o777 == 0o640
@@ -94,7 +137,7 @@ let
               mock_producer.produce_signed_recovery_envelope.return_value = b"x" * (adapter.MAX_ENVELOPE + 1)
               with patch.object(adapter.subprocess, "run", side_effect=subprocess.CalledProcessError(1, ["fixture"])):
                   try:
-                      adapter.publish(mock_producer, Path("/fixture/age"), Path("/fixture/ssh-keygen"))
+                      adapter.publish(mock_producer, Path("/fixture/age"), Path("/fixture/ssh-keygen"), credentials=Path("/fixture"))
                   except RuntimeError:
                       pass
                   else:

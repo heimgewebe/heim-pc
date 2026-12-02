@@ -17,12 +17,16 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from contextlib import contextmanager
 
 INPUT = Path("/var/lib/commonthing-recovery-input")
 OUTPUT = Path("/var/lib/commonthing-recovery-output")
 ARCHIVE = Path("/home/alex/merges/weltgewebe-production-backups")
 LABEL = "org.heimgewebe.commonthing.recovery-run"
 MAX_ENVELOPE = 131072
+CREDENTIALS = Path("/run/credentials/commonthing-recovery-producer.service")
+PRIVATE_RUNTIME = Path("/run/commonthing-recovery-private")
+MAX_CREDENTIAL = 16384
 
 
 def load_producer(source: Path):
@@ -144,10 +148,76 @@ def cleanup(podman: Path) -> None:
         raise RuntimeError("recovery container cleanup incomplete")
 
 
-def publish(producer, age: Path, ssh_keygen: Path) -> None:
+def _copy_loaded_credential(directory_fd: int, name: str, target: Path, *,
+                            expected_uid: int = 0, expected_gid: int = 0) -> None:
+    """Bridge systemd's service-only ACL to the producer's strict file mode."""
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                 dir_fd=directory_fd)
+    try:
+        before = os.fstat(fd)
+        if (not stat.S_ISREG(before.st_mode) or before.st_uid != expected_uid
+                or before.st_gid != expected_gid or before.st_nlink != 1
+                or stat.S_IMODE(before.st_mode) not in (0o400, 0o440)
+                or not 1 <= before.st_size <= MAX_CREDENTIAL):
+            raise RuntimeError("unsafe loaded credential metadata")
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            raw = stream.read(MAX_CREDENTIAL + 1)
+        after = os.fstat(fd)
+        current = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+
+        def identity(info):
+            return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid,
+                    info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+        if (len(raw) != before.st_size or identity(before) != identity(after)
+                or identity(after) != identity(current)):
+            raise RuntimeError("loaded credential changed during read")
+        out = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW |
+                      os.O_CLOEXEC, 0o600)
+        with os.fdopen(out, "wb") as stream:
+            stream.write(raw)
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def private_service_credentials():
+    """Only this systemd service may normalize its already loaded credentials.
+
+    systemd uses a private, read-only root-owned credential directory and ACL
+    (0440 mode). The upstream producer deliberately accepts only owner-private
+    regular files. Keep that contract; copy only into this unit's private
+    transient runtime directory. systemd removes it even after process death.
+    """
+    if os.geteuid() == 0:
+        raise RuntimeError("credential adapter must be unprivileged")
+    if (Path(os.environ["CREDENTIALS_DIRECTORY"]) != CREDENTIALS
+            or Path(os.environ["TMPDIR"]) != PRIVATE_RUNTIME):
+        raise RuntimeError("unexpected service credential or runtime directory")
+    runtime = PRIVATE_RUNTIME.lstat()
+    if (not stat.S_ISDIR(runtime.st_mode) or runtime.st_uid != os.geteuid()
+            or stat.S_IMODE(runtime.st_mode) != 0o700):
+        raise RuntimeError("unsafe private runtime directory")
+    fd = os.open(CREDENTIALS, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW |
+                 os.O_CLOEXEC)
+    try:
+        info = os.fstat(fd)
+        if (info.st_uid != 0 or info.st_gid != 0
+                or stat.S_IMODE(info.st_mode) not in (0o500, 0o550)
+                or not os.fstatvfs(fd).f_flag & os.ST_RDONLY):
+            raise RuntimeError("unsafe systemd credential directory")
+        with tempfile.TemporaryDirectory(prefix="credentials-", dir=PRIVATE_RUNTIME) as tmp:
+            private = Path(tmp)
+            for name in ("age-identity", "signing-key"):
+                _copy_loaded_credential(fd, name, private / name)
+            yield private
+    finally:
+        os.close(fd)
+
+
+def publish(producer, age: Path, ssh_keygen: Path, *, credentials: Path) -> None:
     if os.geteuid() == 0:
         raise RuntimeError("recovery signer must be unprivileged")
-    credentials = Path(os.environ["CREDENTIALS_DIRECTORY"])
     original = producer.read_native_root_receipt()
     # Reuse a still valid, exact signed result instead of running the same
     # database import twice. Verify the current signer and all original bytes.
@@ -217,7 +287,9 @@ def main() -> None:
     elif len(sys.argv) == 3 and sys.argv[1] == "cleanup":
         cleanup(Path(sys.argv[2]))
     elif len(sys.argv) == 5 and sys.argv[1] == "produce":
-        publish(load_producer(Path(sys.argv[2])), Path(sys.argv[3]), Path(sys.argv[4]))
+        with private_service_credentials() as credentials:
+            publish(load_producer(Path(sys.argv[2])), Path(sys.argv[3]), Path(sys.argv[4]),
+                    credentials=credentials)
     else:
         raise RuntimeError("invalid fixed service invocation")
 
