@@ -45,8 +45,8 @@
     },
     "nabu": {
       "lock_node": "nabu",
-      "required_revision": "e359f238342a9ef6c6692c7427b8418e786bff3c",
-      "required_nar_hash": "sha256-mulCKE/QP3s4uldXAibcTCQP6iiUdQf3kvo+FZ0vwB8="
+      "required_revision": "def030b340534519fdb5e923422565cb677ab726",
+      "required_nar_hash": "sha256-KezNRjYJUimbY1i1AOMcxg7fF8DJZmPtAM2rH5EGNWU="
     }
   },
   "managed_nix_verifier": {

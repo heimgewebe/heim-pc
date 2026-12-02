@@ -24,17 +24,17 @@
     "nabu": {
       "flake": false,
       "locked": {
-        "lastModified": 1796209798,
-        "narHash": "sha256-mulCKE/QP3s4uldXAibcTCQP6iiUdQf3kvo+FZ0vwB8=",
+        "lastModified": 1796239684,
+        "narHash": "sha256-KezNRjYJUimbY1i1AOMcxg7fF8DJZmPtAM2rH5EGNWU=",
         "owner": "heimgewebe",
         "repo": "nabu",
-        "rev": "e359f238342a9ef6c6692c7427b8418e786bff3c",
+        "rev": "def030b340534519fdb5e923422565cb677ab726",
         "type": "github"
       },
       "original": {
         "owner": "heimgewebe",
         "repo": "nabu",
-        "rev": "e359f238342a9ef6c6692c7427b8418e786bff3c",
+        "rev": "def030b340534519fdb5e923422565cb677ab726",
         "type": "github"
       }
     },
