@@ -578,7 +578,8 @@ jobs:
             .#checks.x86_64-linux.supply-chain-trust \
             .#checks.x86_64-linux.nix-lifecycle-contract \
             .#packages.x86_64-linux.grabowski-headless-systemd-vm-proof \
-            .#packages.x86_64-linux.nixer-headless-systemd-vm-proof
+            .#packages.x86_64-linux.nixer-headless-systemd-vm-proof \
+            .#checks.x86_64-linux.commonthing-recovery-systemd
           # Verify the actual realized physical-host unit graph. systemd-analyze
           # can exit zero after deleting a job to break an ordering cycle;
           # the old thermal unit was enabled but silently skipped at boot.

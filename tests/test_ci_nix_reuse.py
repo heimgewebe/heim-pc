@@ -168,6 +168,7 @@ class ExactMergeGroupReuseTests(unittest.TestCase):
         self.assertIn("systemd-analyze", build)
         self.assertIn("grabowski-headless-systemd-vm-proof", build)
         self.assertIn("nixer-headless-systemd-vm-proof", build)
+        self.assertIn(".#checks.x86_64-linux.commonthing-recovery-systemd", build)
 
 
 class BuildObservationTests(unittest.TestCase):
