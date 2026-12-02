@@ -10,6 +10,108 @@ keys=Path("/persist/secrets/commonthing-recovery")
 receipt=Path("/var/lib/heim-pc-restic-recovery-probe/commonthing-artifact-proof.json")
 output=Path("/var/lib/commonthing-recovery-output/signed-envelope.json")
 def sha(b): return hashlib.sha256(b).hexdigest()
+# All credentials below are freshly generated inside the disposable test VM.
+# The receiver invokes the actual upstream signed importer, not a mock.
+if sys.argv[1]=="prepare-transport":
+    import pwd
+    import shutil
+    os.umask(0o077)
+    for name in ("alex", "ctbackup"):
+        user=pwd.getpwnam(name)
+        directory=Path(user.pw_dir)/".ssh"
+        directory.mkdir(mode=0o700,parents=True,exist_ok=True)
+        os.chown(directory,user.pw_uid,user.pw_gid)
+        directory.chmod(0o700)
+    alex=pwd.getpwnam("alex")
+    remote=pwd.getpwnam("ctbackup")
+    local=Path(alex.pw_dir)/".ssh"
+    private=local/"recovery-test-key"
+    subprocess.run(["ssh-keygen","-q","-t","ed25519","-N","","-f",str(private)],check=True)
+    public=private.with_suffix(".pub").read_text().strip()
+    host_public=Path("/etc/ssh/ssh_host_ed25519_key.pub").read_text().split()
+    (local/"known_hosts").write_text("127.0.0.1 "+" ".join(host_public[:2])+"\n")
+    (local/"config").write_text(
+        "Host commonserver-backup\n  HostName 127.0.0.1\n  User ctbackup\n"
+        +"  IdentityFile "+str(private)+"\n  StrictHostKeyChecking yes\n"
+    )
+    for item in local.iterdir():
+        os.chown(item,alex.pw_uid,alex.pw_gid)
+        item.chmod(0o600)
+    auth=Path(remote.pw_dir)/".ssh/authorized_keys"
+    auth.write_text('restrict,command="/etc/recovery-test-ssh-command" '+public+"\n")
+    auth.chmod(0o600)
+    os.chown(auth,remote.pw_uid,remote.pw_gid)
+    signer_dir=Path("/etc/weltgewebe")
+    signer_dir.mkdir(mode=0o700,exist_ok=True)
+    pub=subprocess.check_output(["ssh-keygen","-y","-f",str(keys/"signing-key")],text=True).split()
+    signer=signer_dir/"production-recovery-signer.json"
+    signer.write_text(json.dumps({"schema_version":1,"kind":"commonthing.recovery-signer.v1","public_key":" ".join(pub[:2])}))
+    signer.chmod(0o600)
+    print("SYNTHETIC SSH RECEIVER READY")
+    sys.exit(0)
+if sys.argv[1]=="receive":
+    import shutil
+    assert os.geteuid()==0
+    evidence=fmod.verifier.import_external_recovery_evidence(
+        sys.stdin.buffer.read(131073),root=Path("/etc"),
+        ssh_keygen=shutil.which("ssh-keygen"),
+    )
+    print(json.dumps({**evidence,"status":"evidence_imported","release_authorized":False},sort_keys=True))
+    sys.exit(0)
+if sys.argv[1]=="verify-import":
+    import shutil
+    target=Path("/etc/weltgewebe/production-external-recovery.json")
+    assert target.read_bytes()==output.read_bytes()
+    assert target.stat().st_uid==0 and target.stat().st_mode & 0o777==0o600
+    evidence=fmod.verifier.read_external_recovery_evidence(
+        Path("/etc"),ssh_keygen=shutil.which("ssh-keygen"),
+    )
+    assert evidence["source_authenticated"] is True
+    assert not Path("/etc/weltgewebe/production-hold-release.json").exists()
+    assert not Path("/etc/weltgewebe/production-routine-release.json").exists()
+    print("SYNTHETIC SSH IMPORT: exact signed evidence persisted, no release")
+    sys.exit(0)
+if sys.argv[1]=="negative-transport":
+    import shutil
+    from unittest.mock import patch
+    spec=importlib.util.spec_from_file_location("transport","/etc/recovery-transport.py")
+    transport=importlib.util.module_from_spec(spec);spec.loader.exec_module(transport)
+    raw=transport.read_envelope()
+    ssh=shutil.which("ssh")
+    envelope=json.loads(raw)
+    tampered=dict(envelope,bundle=envelope["bundle"]+" ")
+    try:
+        transport.deliver(json.dumps(tampered).encode(),ssh)
+    except transport.TransportError:
+        pass
+    else:
+        raise AssertionError("tampered real SSH import accepted")
+    digest=sha(envelope["bundle"].encode())
+    good={"status":"evidence_imported","source_authenticated":True,"release_authorized":False,"bundle_sha256":digest}
+    for response in (
+        dict(good,bundle_sha256="0"*64),
+        dict(good,source_authenticated=False),
+        dict(good,release_authorized=True),
+        dict(good,status="accepted"),
+    ):
+        with patch.object(transport.subprocess,"run",return_value=subprocess.CompletedProcess([],0,json.dumps(response).encode())):
+            try:
+                transport.deliver(raw,ssh)
+            except transport.TransportError:
+                pass
+            else:
+                raise AssertionError("false acknowledgement accepted")
+    for invalid in (b'{"schema_version":1,"schema_version":1}',b"x"*131073):
+        with patch.object(transport.subprocess,"run") as call:
+            try:
+                transport.deliver(invalid,ssh)
+            except transport.TransportError:
+                pass
+            else:
+                raise AssertionError("invalid input accepted")
+            call.assert_not_called()
+    print("SYNTHETIC SSH IMPORT: tamper and false acknowledgement refused")
+    sys.exit(0)
 if sys.argv[1]=="verify":
     pub=subprocess.check_output(["ssh-keygen","-y","-f",str(keys/"signing-key")],text=True).split()
     envelope=fmod.verifier._decode_recovery_json(output.read_bytes(),131072)

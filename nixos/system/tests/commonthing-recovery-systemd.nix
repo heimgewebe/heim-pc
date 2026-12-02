@@ -39,6 +39,30 @@ in pkgs.testers.runNixOSTest {
     virtualisation.diskSize = 4096;
     documentation.enable = false;
     users.users.alex = { isNormalUser = true; uid = 1000; group = "users"; };
+    users.users.ctbackup = { isNormalUser = true; uid = 1001; group = "users"; };
+    services.openssh = {
+      enable = true;
+      authorizedKeysFiles = [ "%h/.ssh/authorized_keys" ];
+      settings = {
+        PasswordAuthentication = false;
+        KbdInteractiveAuthentication = false;
+        PermitRootLogin = "no";
+      };
+    };
+    # Only the disposable fixture is delegated, with exact arguments.
+    security.sudo.extraRules = [{
+      users = [ "ctbackup" ];
+      commands = [{
+        command = "${pkgs.python3}/bin/python3 -I -B /etc/recovery-fixture.py receive";
+        options = [ "NOPASSWD" ];
+      }];
+    }];
+    environment.etc."recovery-test-ssh-command".source = pkgs.writeShellScript "recovery-test-ssh-command" ''
+      set -eu
+      test "$SSH_ORIGINAL_COMMAND" = "/usr/bin/sudo -n /usr/bin/python3 -I -B /usr/local/libexec/weltgewebe-recovery-import-verifier --import-external-recovery"
+      exec /run/wrappers/bin/sudo -n ${pkgs.python3}/bin/python3 -I -B /etc/recovery-fixture.py receive
+    '';
+    environment.etc."recovery-transport.py".source = ../modules/commonthing-recovery-transport.py;
     heimPc.commonthingRecovery.enable = true;
     environment.systemPackages = [ pkgs.age pkgs.openssh pkgs.python3 pkgs.podman pkgs.util-linux ];
     environment.etc."recovery-image".source = image;
@@ -98,6 +122,8 @@ in pkgs.testers.runNixOSTest {
     machine.fail(pause)
     machine.succeed("touch /home/alex/synthetic-outside-marker; chmod 644 /home/alex/synthetic-outside-marker")
     machine.succeed("python3 -I -B /etc/recovery-fixture.py normal")
+    machine.wait_for_unit("sshd.service", timeout=60)
+    machine.succeed("python3 -I -B /etc/recovery-fixture.py prepare-transport")
     machine.succeed("systemctl start " + stage)
     machine.wait_until_succeeds("test -s " + envelope + " || systemctl is-failed " + producer, timeout=120)
     print(machine.succeed("journalctl -u " + producer + " --no-pager -n 25"))
@@ -109,6 +135,15 @@ in pkgs.testers.runNixOSTest {
     machine.fail("runuser -u alex -- test -r /persist/secrets/commonthing-recovery/age-identity")
     machine.fail("runuser -u alex -- test -r /persist/secrets/commonthing-recovery/signing-key")
     print("CANDIDATE_COLD_RESTORE_AND_NO_PAUSE_PASS")
+    # Real SSH, pinned host key, restricted account, actual signed upstream
+    # importer and root-owned readback. The sender is the actual system unit.
+    machine.wait_until_succeeds("test -s /etc/weltgewebe/production-external-recovery.json", timeout=60)
+    machine.succeed("python3 -I -B /etc/recovery-fixture.py verify-import")
+    machine.succeed("journalctl -u commonthing-recovery-transport.service --no-pager | grep -F commonthing_recovery_transport=imported")
+    machine.fail("runuser -u alex -- ssh -o BatchMode=yes -o ConnectTimeout=5 commonserver-backup true")
+    machine.succeed("runuser -u alex -- python3 -I -B /etc/recovery-fixture.py negative-transport")
+    machine.succeed("python3 -I -B /etc/recovery-fixture.py verify-import")
+    print("CANDIDATE_REAL_SSH_SIGNED_IMPORT_AND_NEGATIVE_ACK_PASS")
     # Exercise the actual adapter at the two sides of the kernel exchange,
     # including a killed process which cannot execute Python cleanup.
     stage_probe = """
@@ -217,6 +252,8 @@ in pkgs.testers.runNixOSTest {
     machine.succeed("python3 -I -B /etc/recovery-fixture.py verify")
     machine.wait_until_succeeds("! systemctl is-active --quiet "+producer+" && test ! -e /run/commonthing-recovery-private", timeout=30)
     machine.fail(pause)
+    machine.wait_until_succeeds("cmp -s " + envelope + " /etc/weltgewebe/production-external-recovery.json", timeout=60)
+    machine.succeed("python3 -I -B /etc/recovery-fixture.py verify-import")
     print("CANDIDATE_OVERLAPPING_STAGE_FRESH_PROOF_PASS")
     last=machine.succeed("sha256sum "+envelope).split()[0]
     machine.succeed("sleep 2; python3 -I -B /etc/recovery-fixture.py slow")
