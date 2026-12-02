@@ -75,6 +75,25 @@ in pkgs.testers.runNixOSTest {
     pause = "pgrep -u commonthing-recovery -x 'podman pause'"
     machine.wait_until_succeeds("test $(systemctl show -p ExecMainStartTimestampMonotonic --value " + prepare + ") -gt 0 && ! systemctl is-active --quiet " + prepare, timeout=180)
     machine.succeed("test $(systemctl show -p Result --value " + prepare + ") = success")
+    # Only the catalog's exact paths may select response bytes or headers.
+    registry_probe = """
+    import http.client
+    connection = http.client.HTTPConnection("127.0.0.1", 5000, timeout=5)
+    for path in (
+        "/v2/library/postgres/blobs/sha256:" + "0" * 64,
+        "/v2/library/postgres/blobs/sha256:../../etc/passwd",
+        "/v2/library/postgres/blobs/sha256:%0d%0aInjected:yes",
+        "/v2/library/postgres/manifests/sha256:" + "f" * 64,
+    ):
+        connection.request("GET", path)
+        response = connection.getresponse()
+        assert response.status == 404, (path, response.status)
+        assert response.getheader("Injected") is None
+        response.read()
+    connection.close()
+    """
+    machine.succeed("python3 -I -B -c " + shlex.quote(registry_probe))
+    print("CANDIDATE_REGISTRY_UNKNOWN_ROUTES_REJECTED_PASS")
     machine.fail(pause)
     machine.succeed("touch /home/alex/synthetic-outside-marker; chmod 644 /home/alex/synthetic-outside-marker")
     machine.succeed("python3 -I -B /etc/recovery-fixture.py normal")
