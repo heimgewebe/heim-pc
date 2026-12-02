@@ -820,15 +820,19 @@ def _require_manager_service_identity(cgroup: str) -> None:
     hook_lines = read([str(busctl), "--system", "--json=short", "get-property",
                        "org.freedesktop.systemd1",
                        "/org/freedesktop/systemd1/unit/" + encoded_unit,
-                       "org.freedesktop.systemd1.Service", *hooks])
+                       "org.freedesktop.systemd1.Service", *hooks, "RestartForceExitStatus"])
     try:
         hook_values = [json.loads(line) for line in hook_lines]
     except (ValueError, UnicodeError) as exc:
         raise RuntimeExecutorError("dedicated service manager hook readback invalid") from exc
-    if len(hook_values) != len(hooks) or any(
-        value != {"type": "a(sasbttttuii)", "data": []} for value in hook_values
+    if len(hook_values) != len(hooks) + 1 or any(
+        value != {"type": "a(sasbttttuii)", "data": []} for value in hook_values[:-1]
     ):
         raise RuntimeExecutorError("dedicated service manager lifecycle hooks must be empty")
+    # RestartForceExitStatus overrides Restart=no; a restart would replay a
+    # partially completed transaction after the old executor has died.
+    if hook_values[-1] != {"type": "(aiai)", "data": [[], []]}:
+        raise RuntimeExecutorError("dedicated service manager forced-restart status must be empty")
 
 
 def _require_dedicated_scope(request_id: str) -> str:

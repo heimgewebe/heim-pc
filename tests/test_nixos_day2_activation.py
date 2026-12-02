@@ -1416,6 +1416,8 @@ def test_manager_service_readback_is_exact_and_fail_closed(monkeypatch: pytest.M
             "SubState=running", "RuntimeMaxUSec=infinity", "TimeoutStopUSec=infinity",
             "WatchdogUSec=0", "RemainAfterExit=no", "Delegate=no", "KillMode=mixed"]
     hooks = [json.dumps({"type": "a(sasbttttuii)", "data": []})] * 6
+    empty_force = json.dumps({"type": "(aiai)", "data": [[], []]})
+    lifecycle = hooks + [empty_force]
     responses = []
 
     def run(argv, **kwargs):
@@ -1426,7 +1428,7 @@ def test_manager_service_readback_is_exact_and_fail_closed(monkeypatch: pytest.M
             assert argv == [prior + "/sw/bin/busctl", "--system", "--json=short", "get-property",
                             "org.freedesktop.systemd1", "/org/freedesktop/systemd1/unit/heim_2dpc_2dnixos_2dday2_2dactivation_2dservice_2eservice",
                             "org.freedesktop.systemd1.Service", "ExecStartPre", "ExecStartPost", "ExecStop",
-                            "ExecStopPost", "ExecReload", "ExecCondition"]
+                            "ExecStopPost", "ExecReload", "ExecCondition", "RestartForceExitStatus"]
         assert kwargs["env"] == executor._minimal_env(prior)
         assert kwargs["timeout"] == 10
         return responses.pop(0)
@@ -1434,7 +1436,7 @@ def test_manager_service_readback_is_exact_and_fail_closed(monkeypatch: pytest.M
     monkeypatch.setattr(executor.subprocess, "run", run)
     def response(lines, code=0):
         return SimpleNamespace(returncode=code, stdout=("\n".join(lines) + "\n").encode())
-    responses.extend([response(good), response(hooks)])
+    responses.extend([response(good), response(lifecycle)])
     executor._require_manager_service_identity(cgroup)
     for key, value in (
         ("Transient", "no"), ("Type", "forking"), ("MainPID", "0"),
@@ -1454,17 +1456,22 @@ def test_manager_service_readback_is_exact_and_fail_closed(monkeypatch: pytest.M
     for index in range(len(hooks)):
         bad = hooks.copy()
         bad[index] = json.dumps({"type": "a(sasbttttuii)", "data": [["unexpected-hook"]]})
-        responses.extend([response(good), response(bad)])
+        responses.extend([response(good), response(bad + [empty_force])])
         with pytest.raises(executor.RuntimeExecutorError, match="lifecycle hooks"):
             executor._require_manager_service_identity(cgroup)
-    for bad in (hooks[:-1], hooks + [hooks[0]], ["{}"] * 6, ["not-json"] * 6):
+    for forced in ({"type": "(aiai)", "data": [[1], []]},
+                   {"type": "(aiai)", "data": [[], [15]]}):
+        responses.extend([response(good), response(hooks + [json.dumps(forced)])])
+        with pytest.raises(executor.RuntimeExecutorError, match="forced-restart status"):
+            executor._require_manager_service_identity(cgroup)
+    for bad in (lifecycle[:-1], lifecycle + [hooks[0]], ["{}"] * 7, ["not-json"] * 7):
         responses.extend([response(good), response(bad)])
         with pytest.raises(executor.RuntimeExecutorError, match="service manager"):
             executor._require_manager_service_identity(cgroup)
     responses.append(response(good, 1))
     with pytest.raises(executor.RuntimeExecutorError, match="readback failed"):
         executor._require_manager_service_identity(cgroup)
-    responses.extend([response(good), response(hooks, 1)])
+    responses.extend([response(good), response(lifecycle, 1)])
     with pytest.raises(executor.RuntimeExecutorError, match="readback failed"):
         executor._require_manager_service_identity(cgroup)
     monkeypatch.setattr(executor.os, "getppid", lambda: 2)
