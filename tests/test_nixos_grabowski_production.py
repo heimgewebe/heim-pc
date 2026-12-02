@@ -256,8 +256,10 @@ class GrabowskiProductionPackagingTests(unittest.TestCase):
         # the previous grabowski_operator.py to grabowski_operator_core.
         self.assertIn('contract.get("source") == "src/grabowski_runtime.py"', op)
         self.assertIn('len(expected) == 209', op)
-        self.assertIn('len(supporting) != 134', op)
+        self.assertIn('len(supporting) != 138', op)
         integrity = (MODULES / 'grabowski-nixos-integrity.py').read_text()
+        self.assertIn('len(supporting) != 138', integrity)
+        self.assertNotIn('for helper in pr_review_gate.py', op)
         self.assertIn('len(tools) != 209', integrity)
         self.assertIn('len(set(tools)) != 209', integrity)
         self.assertIn('len(actual) != 209', flake)
@@ -536,6 +538,56 @@ class GrabowskiProductionPackagingTests(unittest.TestCase):
 
 class GrabowskiNixEntrypointMetadataRegression(unittest.TestCase):
     """Exercise the real adapter's metadata producer, not source-text anchors."""
+
+    def test_review_helpers_are_required_canonical_integrity_modules(self):
+        import importlib.util
+        import sys
+        from copy import deepcopy
+        from unittest.mock import patch
+
+        spec = importlib.util.spec_from_file_location(
+            "grabowski_nixos_integrity_mapping_test",
+            MODULES / "grabowski-nixos-integrity.py",
+        )
+        self.assertIsNotNone(spec)
+        self.assertIsNotNone(spec.loader)
+        adapter = importlib.util.module_from_spec(spec)
+        with patch.object(sys, "dont_write_bytecode", True):
+            spec.loader.exec_module(adapter)
+        helpers = (
+            "pr_review_gate", "review_evidence_schemas",
+            "plain_llm_review_contract", "external_review_plain",
+        )
+        contract = {
+            "mode": "module",
+            "module": "grabowski_operator",
+            "source": "src/grabowski_runtime.py",
+            "expected_tools": [f"tool_{i}" for i in range(209)],
+            "supporting_sources": [
+                {"module": f"module_{i}", "source": f"src/module_{i}.py"}
+                for i in range(134)
+            ] + [
+                {"module": name, "source": f"tools/{name}.py"}
+                for name in helpers
+            ],
+        }
+        modules, _assets = adapter._contract_entries(contract)
+        self.assertEqual(len(modules), 139)
+        for name in helpers:
+            self.assertEqual(modules[name], adapter.SITE_RELATIVE + "/" + name + ".py")
+
+        for index, replacement in (
+            (0, {"module": "module_0", "source": "tools/module_0.py"}),
+            (134, {"module": helpers[0], "source": "tools/external_review_plain.py"}),
+            (134, {"module": helpers[0], "source": "src/pr_review_gate.py"}),
+            (134, {"module": "unrelated", "source": "src/unrelated.py"}),
+            (134, {"module": "module_0", "source": "src/module_0.py"}),
+        ):
+            with self.subTest(replacement=replacement):
+                altered = deepcopy(contract)
+                altered["supporting_sources"][index] = replacement
+                with self.assertRaises(ValueError):
+                    adapter._contract_entries(altered)
 
     def test_verified_entrypoint_contract_is_exposed_and_mismatch_is_rejected(self):
         import hashlib
