@@ -364,9 +364,13 @@ if importlib.util.find_spec("grabowski_job_finalizer") is None:
 # Exercise the new typed receipt plan from the actual immutable package.
 import grabowski_native_receipt as native_receipt
 import grabowski_operations as operations
+receipt_plan = native_receipt.plan(None)
 if (not Path(native_receipt.__file__).resolve(strict=True).is_relative_to(root)
         or operations.NATIVE_BUILD_RECEIPT_OPERATION != "native-nix-build-receipt"
-        or not native_receipt.plan(None).get("parameter_names")):
+        or receipt_plan.get("name") != operations.NATIVE_BUILD_RECEIPT_OPERATION
+        or receipt_plan.get("parameter_names") != []
+        or receipt_plan.get("activation_authorized") is not False
+        or not receipt_plan.get("steps")):
     raise SystemExit("Nix native build receipt operation is not available")
 import grabowski_coding_agent_router as router
 import grabowski_agent_competition as competition

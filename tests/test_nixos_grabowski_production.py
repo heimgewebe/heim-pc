@@ -259,6 +259,8 @@ class GrabowskiProductionPackagingTests(unittest.TestCase):
         self.assertIn('len(supporting) != 139', op)
         self.assertIn('import grabowski_native_receipt as native_receipt', op)
         self.assertIn('native_receipt.plan(None)', op)
+        self.assertIn('receipt_plan.get("parameter_names") != []', op)
+        self.assertIn('receipt_plan.get("activation_authorized") is not False', op)
         integrity = (MODULES / 'grabowski-nixos-integrity.py').read_text()
         self.assertIn('len(supporting) != 139', integrity)
         self.assertNotIn('for helper in pr_review_gate.py', op)
