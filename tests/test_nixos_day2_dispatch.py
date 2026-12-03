@@ -172,5 +172,112 @@ class ManagerDispatchTests(unittest.TestCase):
                 prepare.assert_not_called()
 
 
+class PostbootDispatchTests(unittest.TestCase):
+    """The root observer, not this compiler, establishes the boot proof."""
+
+    def setUp(self):
+        self.f = fixtures.ProvenanceTests()
+        self.f.setUp()
+
+    def staged(self):
+        plan = "1" * 64
+        receipt = {
+            "schema_version": 1,
+            "kind": "heim_pc.nixos_activation_runtime_execution_v1",
+            "result": "executed", "operation": "activation", "mode": "next-boot",
+            "target": "host:heim-pc", "next_boot_staged": True, "boot_proven": False,
+            "system_closure": self.f.closure, "plan_sha256": plan,
+            "request_id": "activate-" + plan[:48],
+            "staging_boot_id": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+        }
+        receipt["receipt_sha256"] = dispatch.executor._sha256_json(receipt)
+        return receipt
+
+    def observe(self, receipt=None, *, boot_ids=None, current=None, booted=None, **kwargs):
+        receipt = self.staged() if receipt is None else receipt
+        boot_ids = boot_ids or ["bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"] * 2
+        arguments = {
+            "expected_staging_receipt_sha256": managed_nix.sha256_json(receipt),
+            "reserved_target": "host:heim-pc",
+        }
+        arguments.update(kwargs)
+        with (
+            patch.object(dispatch.executor, "_read_boot_id", side_effect=boot_ids),
+            patch.object(dispatch, "_current_closure", return_value=current or self.f.closure),
+            patch.object(dispatch.executor, "_resolve_link", return_value=booted or self.f.closure),
+            patch.object(dispatch, "_immutable_executable", side_effect=lambda path, _: str(path)),
+        ):
+            return dispatch.prepare_postboot_observation_dispatch(
+                provenance._json_bytes(receipt), **arguments
+            )
+
+    def test_exact_postboot_observer_from_retained_receipt(self):
+        receipt = self.staged()
+        result = self.observe(receipt)
+        argv = result["argv"]
+        self.assertEqual(receipt["request_id"], result["request_id"])
+        self.assertEqual(str(Path(self.f.closure) / "sw/bin/systemd-run"), argv[0])
+        self.assertEqual(
+            str(Path(self.f.closure) / "sw/bin/heim-pc-nixos-activation-executor"),
+            argv[argv.index("--") + 1],
+        )
+        self.assertEqual("observe-next-boot", argv[argv.index("--") + 2])
+        self.assertEqual(managed_nix.sha256_json(receipt), argv[argv.index("--expected-staging-receipt-sha256") + 1])
+        self.assertEqual({"staging-receipt.json": receipt}, json.loads(argv[argv.index("--request-bundle-json") + 1]))
+        self.assertEqual("host:heim-pc", argv[argv.index("--expected-target") + 1])
+        for nonclaim in ("activation_authorized", "effect_started",
+                         "boot_identity_established", "persistent_promotion_authorized"):
+            self.assertIs(result[nonclaim], False)
+
+    def test_postboot_rejects_stale_boot_drift_and_wrong_closure(self):
+        prior = self.f.activation_authority()["prior_closure"]
+        for overrides in (
+            {"boot_ids": ["aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"]},
+            {"boot_ids": ["bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", "cccccccc-cccc-cccc-cccc-cccccccccccc"]},
+            {"current": prior}, {"booted": prior},
+        ):
+            with self.subTest(overrides=overrides), self.assertRaises(provenance.ProvenanceError):
+                self.observe(**overrides)
+
+    def test_postboot_rejects_wrong_digest_target_and_request(self):
+        for overrides in (
+            {"expected_staging_receipt_sha256": "f" * 64},
+            {"reserved_target": "host:other"},
+        ):
+            with self.subTest(overrides=overrides), self.assertRaises(
+                (provenance.ProvenanceError, dispatch.executor.RuntimeExecutorError)
+            ):
+                self.observe(**overrides)
+        for key, value in (("request_id", "activate-" + "2" * 48), ("boot_proven", True),
+                           ("target", "host:other"), ("next_boot_staged", False)):
+            receipt = self.staged()
+            receipt[key] = value
+            receipt.pop("receipt_sha256")
+            receipt["receipt_sha256"] = dispatch.executor._sha256_json(receipt)
+            with self.subTest(key=key), self.assertRaises(provenance.ProvenanceError):
+                self.observe(receipt)
+        receipt = self.staged()
+        receipt["receipt_sha256"] = "f" * 64
+        with self.assertRaisesRegex(provenance.ProvenanceError, "self digest"):
+            self.observe(receipt)
+
+    def test_postboot_cli_preserves_receipt_and_is_preparation_only(self):
+        raw = " {\n  \"receipt\": true\n}\n"
+        request = {"staging_receipt_text": raw, "expected_staging_receipt_sha256": "a" * 64,
+                   "reserved_target": "host:heim-pc"}
+        result = {"boot_identity_established": False, "effect_started": False}
+        stdout = io.StringIO()
+        with (
+            patch("sys.argv", ["nixos_day2_dispatch.py", "prepare-observation"]),
+            patch("sys.stdin", SimpleNamespace(buffer=io.BytesIO(json.dumps(request).encode()))),
+            patch("sys.stdout", stdout),
+            patch.object(dispatch, "prepare_postboot_observation_dispatch", return_value=result) as prepare,
+        ):
+            self.assertEqual(0, dispatch.main())
+        prepare.assert_called_once_with(raw.encode(), expected_staging_receipt_sha256="a" * 64,
+                                        reserved_target="host:heim-pc")
+        self.assertEqual(result, json.loads(stdout.getvalue()))
+
+
 if __name__ == "__main__":
     unittest.main()
