@@ -8,22 +8,22 @@ f=fmod.ExternalRecoveryEvidenceTests();f.setUp()
 root=f.root
 keys=Path("/persist/secrets/commonthing-recovery")
 receipt=Path("/var/lib/heim-pc-restic-recovery-probe/commonthing-artifact-proof.json")
-output=Path("/var/lib/commonthing-recovery-output/signed-envelope.json")
+output=Path("/var/lib/commonthing-recovery-output/recovery-bundle.json")
 def sha(b): return hashlib.sha256(b).hexdigest()
 # All credentials below are freshly generated inside the disposable test VM.
-# The receiver invokes the actual upstream signed importer, not a mock.
+# The receiver invokes the actual upstream root adoption CLI, not a mock.
 if sys.argv[1]=="prepare-transport":
     import pwd
     import shutil
     os.umask(0o077)
-    for name in ("alex", "ctbackup"):
+    for name in ("alex",):
         user=pwd.getpwnam(name)
         directory=Path(user.pw_dir)/".ssh"
         directory.mkdir(mode=0o700,parents=True,exist_ok=True)
         os.chown(directory,user.pw_uid,user.pw_gid)
         directory.chmod(0o700)
     alex=pwd.getpwnam("alex")
-    remote=pwd.getpwnam("ctbackup")
+    remote=alex
     local=Path(alex.pw_dir)/".ssh"
     private=local/"recovery-test-key"
     subprocess.run(["ssh-keygen","-q","-t","ed25519","-N","","-f",str(private)],check=True)
@@ -31,7 +31,7 @@ if sys.argv[1]=="prepare-transport":
     host_public=Path("/etc/ssh/ssh_host_ed25519_key.pub").read_text().split()
     (local/"known_hosts").write_text("127.0.0.1 "+" ".join(host_public[:2])+"\n")
     (local/"config").write_text(
-        "Host commonserver-backup\n  HostName 127.0.0.1\n  User ctbackup\n"
+        "Host commonserver\n  HostName 127.0.0.1\n  User alex\n"
         +"  IdentityFile "+str(private)+"\n  StrictHostKeyChecking yes\n"
     )
     for item in local.iterdir():
@@ -41,47 +41,43 @@ if sys.argv[1]=="prepare-transport":
     auth.write_text('restrict,command="/etc/recovery-test-ssh-command" '+public+"\n")
     auth.chmod(0o600)
     os.chown(auth,remote.pw_uid,remote.pw_gid)
-    signer_dir=Path("/etc/weltgewebe")
-    signer_dir.mkdir(mode=0o700,exist_ok=True)
-    pub=subprocess.check_output(["ssh-keygen","-y","-f",str(keys/"signing-key")],text=True).split()
-    signer=signer_dir/"production-recovery-signer.json"
-    signer.write_text(json.dumps({"schema_version":1,"kind":"commonthing.recovery-signer.v1","public_key":" ".join(pub[:2])}))
-    signer.chmod(0o600)
+    Path("/etc/weltgewebe").mkdir(mode=0o700,exist_ok=True)
     print("SYNTHETIC SSH RECEIVER READY")
     sys.exit(0)
 if sys.argv[1]=="verify-import":
-    import shutil
     target=Path("/etc/weltgewebe/production-external-recovery.json")
-    assert target.read_bytes()==output.read_bytes()
+    record=json.loads(target.read_bytes())
+    assert record["bundle"].encode()==output.read_bytes()
     assert target.stat().st_uid==0 and target.stat().st_mode & 0o777==0o600
-    evidence=fmod.verifier.read_external_recovery_evidence(
-        Path("/etc"),ssh_keygen=shutil.which("ssh-keygen"),
-    )
-    assert evidence["source_authenticated"] is True
+    evidence=fmod.verifier.read_external_recovery_evidence(Path("/etc"))
+    assert evidence["operator_adopted"] is True
+    assert evidence["source_authenticated"] is False
     assert not Path("/etc/weltgewebe/production-hold-release.json").exists()
     assert not Path("/etc/weltgewebe/production-routine-release.json").exists()
-    print("SYNTHETIC SSH IMPORT: exact signed evidence persisted, no release")
+    assert not Path("/etc/weltgewebe/production-recovery-signer.json").exists()
+    print("SYNTHETIC SSH ADOPTION: exact native evidence persisted, no release")
     sys.exit(0)
 if sys.argv[1]=="negative-transport":
     import shutil
     from unittest.mock import patch
     spec=importlib.util.spec_from_file_location("transport","/etc/recovery-transport.py")
     transport=importlib.util.module_from_spec(spec);spec.loader.exec_module(transport)
-    raw=transport.read_envelope()
+    raw=transport.read_bundle()
     ssh=shutil.which("ssh")
-    envelope=json.loads(raw)
-    tampered=dict(envelope,bundle=envelope["bundle"]+" ")
+    bundle=json.loads(raw)
+    tampered=dict(bundle,postgres_receipt="unverified")
     try:
         transport.deliver(json.dumps(tampered).encode(),ssh)
     except transport.TransportError:
         pass
     else:
         raise AssertionError("tampered real SSH import accepted")
-    digest=sha(envelope["bundle"].encode())
-    good={"status":"evidence_imported","source_authenticated":True,"release_authorized":False,"bundle_sha256":digest}
+    digest=sha(raw)
+    good={"status":"evidence_adopted","operator_adopted":True,"source_authenticated":False,"release_authorized":False,"bundle_sha256":digest}
     for response in (
         dict(good,bundle_sha256="0"*64),
-        dict(good,source_authenticated=False),
+        dict(good,operator_adopted=False),
+        dict(good,source_authenticated=True),
         dict(good,release_authorized=True),
         dict(good,status="accepted"),
     ):
@@ -92,7 +88,7 @@ if sys.argv[1]=="negative-transport":
                 pass
             else:
                 raise AssertionError("false acknowledgement accepted")
-    for invalid in (b'{"schema_version":1,"schema_version":1}',b"x"*131073):
+    for invalid in (b'{"schema_version":1,"schema_version":1}',b"x"*65537):
         with patch.object(transport.subprocess,"run") as call:
             try:
                 transport.deliver(invalid,ssh)
@@ -101,15 +97,14 @@ if sys.argv[1]=="negative-transport":
             else:
                 raise AssertionError("invalid input accepted")
             call.assert_not_called()
-    print("SYNTHETIC SSH IMPORT: tamper and false acknowledgement refused")
+    print("SYNTHETIC SSH ADOPTION: tamper and false acknowledgement refused")
     sys.exit(0)
 if sys.argv[1]=="verify":
-    pub=subprocess.check_output(["ssh-keygen","-y","-f",str(keys/"signing-key")],text=True).split()
-    envelope=fmod.verifier._decode_recovery_json(output.read_bytes(),131072)
-    result=fmod.verifier._verify_signed_recovery_envelope(envelope,signer={"public_key":" ".join(pub[:2])},archive_root=root,now=None,ssh_keygen="ssh-keygen")
-    assert result["source_authenticated"] is True and result.get("release_authorized", False) is False
-    assert json.loads(envelope["bundle"])["restic_receipt"].encode()==receipt.read_bytes()
-    print("SYNTHETIC VM: exact root observation, real PG restore and signature authenticated")
+    bundle=fmod.verifier._decode_recovery_json(output.read_bytes(),65536)
+    result=fmod.verifier._validate_recovery_bundle(bundle,archive_root=root,now=None)
+    assert result["restic_evidence_kind"]=="commonthing.restic-artifact-restore.v2"
+    assert bundle["restic_receipt"].encode()==receipt.read_bytes()
+    print("SYNTHETIC VM: exact root observation and real PG restore")
     sys.exit(0)
 assert sys.argv[1] in ("normal","slow")
 os.umask(0o077)
@@ -117,7 +112,6 @@ keys.mkdir(parents=True,exist_ok=True)
 keys.chmod(0o700)
 if not (keys/"age-identity").exists():
     subprocess.run(["age-keygen","-o",str(keys/"age-identity")],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
-    subprocess.run(["ssh-keygen","-q","-t","ed25519","-N","","-f",str(keys/"signing-key")],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
 now=datetime.now(timezone.utc)
 stamp=lambda n:(now-timedelta(hours=n)).strftime("%Y-%m-%dT%H:%M:%SZ")
 f.name="weltgewebe-postgres-"+now.strftime("%Y%m%dT%H%M%SZ")
