@@ -256,9 +256,11 @@ class GrabowskiProductionPackagingTests(unittest.TestCase):
         # the previous grabowski_operator.py to grabowski_operator_core.
         self.assertIn('contract.get("source") == "src/grabowski_runtime.py"', op)
         self.assertIn('len(expected) == 209', op)
-        self.assertIn('len(supporting) != 138', op)
+        self.assertIn('len(supporting) != 139', op)
+        self.assertIn('import grabowski_native_receipt as native_receipt', op)
+        self.assertIn('native_receipt.plan(None)', op)
         integrity = (MODULES / 'grabowski-nixos-integrity.py').read_text()
-        self.assertIn('len(supporting) != 138', integrity)
+        self.assertIn('len(supporting) != 139', integrity)
         self.assertNotIn('for helper in pr_review_gate.py', op)
         self.assertIn('len(tools) != 209', integrity)
         self.assertIn('len(set(tools)) != 209', integrity)
@@ -565,23 +567,23 @@ class GrabowskiNixEntrypointMetadataRegression(unittest.TestCase):
             "expected_tools": [f"tool_{i}" for i in range(209)],
             "supporting_sources": [
                 {"module": f"module_{i}", "source": f"src/module_{i}.py"}
-                for i in range(134)
+                for i in range(135)
             ] + [
                 {"module": name, "source": f"tools/{name}.py"}
                 for name in helpers
             ],
         }
         modules, _assets = adapter._contract_entries(contract)
-        self.assertEqual(len(modules), 139)
+        self.assertEqual(len(modules), 140)
         for name in helpers:
             self.assertEqual(modules[name], adapter.SITE_RELATIVE + "/" + name + ".py")
 
         for index, replacement in (
             (0, {"module": "module_0", "source": "tools/module_0.py"}),
-            (134, {"module": helpers[0], "source": "tools/external_review_plain.py"}),
-            (134, {"module": helpers[0], "source": "src/pr_review_gate.py"}),
-            (134, {"module": "unrelated", "source": "src/unrelated.py"}),
-            (134, {"module": "module_0", "source": "src/module_0.py"}),
+            (135, {"module": helpers[0], "source": "tools/external_review_plain.py"}),
+            (135, {"module": helpers[0], "source": "src/pr_review_gate.py"}),
+            (135, {"module": "unrelated", "source": "src/unrelated.py"}),
+            (135, {"module": "module_0", "source": "src/module_0.py"}),
         ):
             with self.subTest(replacement=replacement):
                 altered = deepcopy(contract)

@@ -2,12 +2,12 @@
 let
   # Identical Git source as the already built canonical Rootbroker package.
   # Every dependency must also match the hashed upstream runtime.lock.txt.
-  sourceRevision = "0e115c5d52cc47b81883b7b6c7916c3d86201013";
-  releaseId = "0e115c5d-nixos-lock264e747ad05a-contractec6d5b625cf5";
+  sourceRevision = "a95c20b142bd8190aeb762c53c256a61a7c8c563";
+  releaseId = "a95c20b1-nixos-lock264e747ad05a-contract134e10450275";
   lockSha256 = "264e747ad05a536e9ca7639c6cba5a45636b93df0fe3153b4ae040ec14d456e3";
   sourceArchive = pkgs.fetchurl {
     url = "https://codeload.github.com/heimgewebe/grabowski/tar.gz/${sourceRevision}";
-    hash = "sha256-UEoOnWjuk6QwwldsFAB0N3bU8kYGokqUJaNEyN6sDmM=";
+    hash = "sha256-jn+95xmTQM+7Elxt8aHeN+u0yKONeQdp0TpBmc/x838=";
   };
   python = pkgs.python312;
   pip = pkgs.python312Packages.pip;
@@ -41,7 +41,7 @@ let
 in
 pkgs.stdenvNoCC.mkDerivation {
   pname = "grabowski-operator";
-  version = "0e115c5d";
+  version = "a95c20b1";
   dontUnpack = true;
   nativeBuildInputs = [
     pkgs.gnutar pkgs.gzip pkgs.makeWrapper pip pkgs.coreutils
@@ -109,7 +109,7 @@ if not (isinstance(expected, list) and len(expected) == 209
         and len(set(expected)) == len(expected)):
     raise SystemExit("canonical runtime tool contract changed")
 supporting = contract.get("supporting_sources")
-if not isinstance(supporting, list) or len(supporting) != 138:
+if not isinstance(supporting, list) or len(supporting) != 139:
     raise SystemExit("canonical runtime module mapping changed")
 entries = [{"module": contract["module"], "source": contract["source"]}, *supporting]
 review_tools = {
@@ -361,6 +361,13 @@ if Path(sys.prefix) != root or sys.prefix == sys.base_prefix:
     raise SystemExit("Nix Python isolated site-packages prefix is not the package root")
 if importlib.util.find_spec("grabowski_job_finalizer") is None:
     raise SystemExit("Nix isolated job finalizer is not importable")
+# Exercise the new typed receipt plan from the actual immutable package.
+import grabowski_native_receipt as native_receipt
+import grabowski_operations as operations
+if (not Path(native_receipt.__file__).resolve(strict=True).is_relative_to(root)
+        or operations.NATIVE_BUILD_RECEIPT_OPERATION != "native-nix-build-receipt"
+        or not native_receipt.plan(None).get("parameter_names")):
+    raise SystemExit("Nix native build receipt operation is not available")
 import grabowski_coding_agent_router as router
 import grabowski_agent_competition as competition
 import stat

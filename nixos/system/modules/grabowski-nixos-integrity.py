@@ -20,10 +20,10 @@ import stat
 import sys
 from typing import Any
 
-PINNED_RELEASE = "0e115c5d-nixos-lock264e747ad05a-contractec6d5b625cf5"
-PINNED_REVISION = "0e115c5d52cc47b81883b7b6c7916c3d86201013"
+PINNED_RELEASE = "a95c20b1-nixos-lock264e747ad05a-contract134e10450275"
+PINNED_REVISION = "a95c20b142bd8190aeb762c53c256a61a7c8c563"
 PINNED_LOCK_SHA256 = "264e747ad05a536e9ca7639c6cba5a45636b93df0fe3153b4ae040ec14d456e3"
-ROOT_RE = re.compile(r"/nix/store/[0-9a-z]{32}-grabowski-operator-0e115c5d\Z")
+ROOT_RE = re.compile(r"/nix/store/[0-9a-z]{32}-grabowski-operator-a95c20b1\Z")
 REQUIRED_MODULE = "lib/python3.12/site-packages/grabowski_mcp.py"
 MANIFEST_RELATIVE = "share/grabowski/nixos-integrity-manifest.json"
 CONTRACT_RELATIVE = "share/grabowski/config/runtime-entrypoint.json"
@@ -82,7 +82,7 @@ def _contract_entries(contract: dict[str, Any]) -> tuple[dict[str, str], dict[st
     if not isinstance(tools, list) or len(tools) != 209 or len(set(tools)) != 209:
         raise ValueError("209-tool contract absent")
     supporting = contract.get("supporting_sources")
-    if not isinstance(supporting, list) or len(supporting) != 138:
+    if not isinstance(supporting, list) or len(supporting) != 139:
         raise ValueError("canonical source mapping incomplete")
     review_tools = {
         "pr_review_gate": "tools/pr_review_gate.py",
