@@ -27,8 +27,8 @@
   "inputs": {
     "root_nixpkgs": {
       "lock_node": "nixpkgs_2",
-      "required_ref": "nixos-26.05",
-      "required_revision": "fa1373130d5a21c040a47c5dbe1913d59ed91808"
+      "required_ref": "nixos-26.11",
+      "required_revision": "ddb397fda8b255035d717e1d2b9170f57a8edfc7"
     },
     "microvm": {
       "lock_node": "microvm",

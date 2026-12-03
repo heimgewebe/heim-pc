@@ -5,7 +5,7 @@
   # scripts/ci/check_flake_lock.py --sync; outputs reject any projection drift.
   # Flake metadata and inputs are literal; only outputs may evaluate imports.
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
     microvm = {
       url = "github:microvm-nix/microvm.nix";
       inputs.nixpkgs.follows = "nixpkgs";
