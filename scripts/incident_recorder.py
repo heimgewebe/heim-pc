@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Retain bounded, redacted systemd failure context; never control a unit."""
+"""Retain bounded, redacted systemd and archived crash context; never control a unit."""
 from __future__ import annotations
 
 import argparse
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -19,6 +20,9 @@ MAX_SCAN = 128
 MAX_EVENTS = 512
 MAX_STATE_BYTES = 2 * 1024 * 1024
 MAX_HISTORY_BYTES = 5 * 1024 * 1024
+MAX_PSTORE_BYTES = 256 * 1024
+MAX_PSTORE_RECORDS = 16
+MAX_PSTORE_ENTRIES = 128
 INITIAL_SECONDS = 600
 CATCHUP_SECONDS = 86400
 OVERLAP_SECONDS = 60
@@ -289,6 +293,102 @@ def preceding_sample(event, samples, history_gap):
     }
 
 
+def scan_pstore(root, *, now):
+    """Project only systemd-pstore's numeric archive/group/dmesg.txt layout.
+
+    Marker presence is evidence of text in a retained dump, not a diagnosis.
+    Never read the live firmware pstore, emit raw text, or modify archives.
+    """
+    records = []
+    gaps = set()
+    remaining = MAX_PSTORE_ENTRIES
+    owner = os.geteuid()
+
+    def entries(path):
+        nonlocal remaining
+        st = path.lstat()
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != owner or st.st_mode & 0o022:
+            raise ValueError("untrusted archive directory")
+        if remaining == 0:
+            gaps.add("entry_limit_reached")
+            return []
+        with os.scandir(path) as iterator:
+            items = list(itertools.islice(iterator, remaining + 1))
+        if len(items) > remaining:
+            gaps.add("entry_limit_reached")
+            items = items[:remaining]
+        remaining -= len(items)
+        return sorted(items, key=lambda e: e.name, reverse=True)
+
+    try:
+        archives = entries(root)
+    except FileNotFoundError:
+        archives = []
+        gaps.add("archive_unavailable")
+    except (OSError, ValueError):
+        archives = []
+        gaps.add("archive_unreadable_or_unsafe")
+    for archive in archives:
+        if len(records) >= MAX_PSTORE_RECORDS:
+            gaps.add("record_limit_reached")
+            break
+        if not re.fullmatch(r"[0-9]{1,20}", archive.name):
+            gaps.add("unsupported_archive_layout")
+            continue
+        try:
+            groups = entries(root / archive.name)
+        except (OSError, ValueError):
+            gaps.add("archive_unreadable_or_unsafe")
+            continue
+        for group in groups:
+            if len(records) >= MAX_PSTORE_RECORDS:
+                gaps.add("record_limit_reached")
+                break
+            if not re.fullmatch(r"[0-9]{1,10}", group.name):
+                gaps.add("unsupported_archive_layout")
+                continue
+            directory = root / archive.name / group.name
+            try:
+                st = directory.lstat()
+                if not stat.S_ISDIR(st.st_mode) or st.st_uid != owner or st.st_mode & 0o022:
+                    raise ValueError("untrusted group directory")
+                path = directory / "dmesg.txt"
+                before = path.lstat()
+                raw = bounded_read(path, MAX_PSTORE_BYTES, owner=owner)
+                after = path.lstat()
+                if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
+                    after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns
+                ) or len(raw) != after.st_size:
+                    gaps.add("archive_changed_during_read")
+                    continue
+            except FileNotFoundError:
+                gaps.add("archive_record_missing")
+                continue
+            except (OSError, ValueError):
+                gaps.add("archive_record_unreadable_unsafe_or_oversized")
+                continue
+            markers = [
+                label for label, pattern in (
+                    ("panic", rb"Kernel panic - not syncing:"),
+                    ("oops", rb"\bOops:"),
+                    ("lockup", rb"(?:watchdog: BUG: soft lockup|Watchdog detected hard LOCKUP|NMI watchdog: Watchdog detected hard LOCKUP)"),
+                    ("oom", rb"(?:Out of memory|Memory cgroup out of memory): Killed process "),
+                ) if re.search(pattern, raw)
+            ]
+            records.append({
+                "source": archive.name + "/" + group.name + "/dmesg.txt",
+                "sha256": hashlib.sha256(raw).hexdigest(),
+                "bytes": len(raw), "archive_mtime_ns": after.st_mtime_ns,
+                "event_class": "marker_present" if markers else "unknown",
+                "markers": markers,
+            })
+    return {
+        "observed_at_unix": now, "records": records, "gaps": sorted(gaps),
+        "status": "incomplete" if gaps else ("observed" if records else "empty"),
+        "coverage": "bounded_retained_systemd_pstore_archives_only",
+    }
+
+
 def read_state(path):
     try:
         raw = bounded_read(path, MAX_STATE_BYTES, owner=os.geteuid())
@@ -364,7 +464,7 @@ def write_state(path, state):
             os.unlink(temp)
 
 
-def run(state_dir, history, executable, uid, *, now=None):
+def run(state_dir, history, executable, uid, *, now=None, pstore_root=None):
     st = state_dir.lstat()
     if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or st.st_gid != os.getegid() or st.st_mode & 0o777 != 0o750:
         raise ValueError("state directory must be service-owned mode 0750")
@@ -387,6 +487,8 @@ def run(state_dir, history, executable, uid, *, now=None):
     samples, history_gap = history_samples(history) if any(e["event_id"] not in seen for e in events) else ([], None)
     state = update(state, events, samples, history_gap, since, until, gaps, invalid,
                    kernel_scan=kernel_scan, last_oom_scan=last_oom_scan)
+    if pstore_root is not None:
+        state["pstore"] = scan_pstore(pstore_root, now=until)
     write_state(path, state)
     return state["last_scan"]
 
@@ -395,11 +497,13 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--state-dir", type=Path, default=Path("/var/lib/heim-pc/incidents"))
     parser.add_argument("--memory-history", type=Path, default=Path("/var/lib/heim-pc/memory-pressure/history.jsonl"))
+    parser.add_argument("--pstore-archive", type=Path, default=Path("/var/lib/systemd/pstore"))
     parser.add_argument("--journalctl", required=True)
     parser.add_argument("--uid", type=int, required=True)
     args = parser.parse_args()
     try:
-        print(json.dumps(run(args.state_dir, args.memory_history, args.journalctl, args.uid), sort_keys=True))
+        print(json.dumps(run(args.state_dir, args.memory_history, args.journalctl, args.uid,
+                             pstore_root=args.pstore_archive), sort_keys=True))
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         # Never echo journal output, raw errors or arbitrary metadata to logs.
         raise SystemExit("incident recorder failed: " + type(exc).__name__)

@@ -1,4 +1,5 @@
 """Bounded passive incident recorder: offline and opt-in Nix profile tests."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -240,6 +241,129 @@ class IncidentRecorderTests(unittest.TestCase):
             with patch.object(rec.subprocess, "run", side_effect=[system, kernel]):
                 scan = rec.run(root, history, "/bin/journalctl", 1000, now=NOW + 30)
             self.assertEqual(scan["new_events"], 0)
+
+    def test_pstore_projection_actual_layout_no_raw_data_or_mutation(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            group = root / "1788629783" / "001"
+            group.mkdir(parents=True)
+            p = group / "dmesg.txt"
+            raw = b"private secret token\nKernel panic - not syncing: private reason\nOops: 1\n"
+            p.write_bytes(raw)
+            (group / "dmesg-efi_pstore-178862978301001").write_bytes(b"private fragment")
+            before = p.stat()
+            result = rec.scan_pstore(root, now=NOW)
+            self.assertEqual(result["status"], "observed")
+            self.assertEqual(result["gaps"], [])
+            self.assertEqual(result["records"], [{
+                "source": "1788629783/001/dmesg.txt", "sha256": hashlib.sha256(raw).hexdigest(),
+                "bytes": len(raw), "archive_mtime_ns": before.st_mtime_ns,
+                "event_class": "marker_present", "markers": ["panic", "oops"],
+            }])
+            self.assertNotIn("private", json.dumps(result))
+            self.assertEqual(p.read_bytes(), raw)
+            self.assertEqual(p.stat().st_mtime_ns, before.st_mtime_ns)
+            self.assertEqual(rec.scan_pstore(root, now=NOW + 60)["records"], result["records"])
+            p.write_bytes(b"unclassified archive")
+            self.assertEqual(rec.scan_pstore(root, now=NOW)["records"][0]["event_class"], "unknown")
+
+    def test_pstore_empty_missing_and_failed_read(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            self.assertEqual(rec.scan_pstore(root, now=NOW)["status"], "empty")
+            self.assertEqual(rec.scan_pstore(root / "missing", now=NOW)["gaps"], ["archive_unavailable"])
+            group = root / "1788629783" / "001"
+            group.mkdir(parents=True)
+            self.assertIn("archive_record_missing", rec.scan_pstore(root, now=NOW)["gaps"])
+            (group / "dmesg.txt").write_bytes(b"not readable")
+            with patch.object(rec, "bounded_read", side_effect=PermissionError("private reason")):
+                result = rec.scan_pstore(root, now=NOW)
+            self.assertEqual(result["status"], "incomplete")
+            self.assertEqual(result["records"], [])
+            self.assertIn("archive_record_unreadable_unsafe_or_oversized", result["gaps"])
+            self.assertNotIn("private reason", json.dumps(result))
+
+    def test_pstore_rejects_oversized_symlink_hardlink_and_untrusted_directory(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            group = root / "1788629783" / "001"
+            group.mkdir(parents=True)
+            p = group / "dmesg.txt"
+            p.write_bytes(b"x" * (rec.MAX_PSTORE_BYTES + 1))
+            self.assertEqual(rec.scan_pstore(root, now=NOW)["records"], [])
+            self.assertIn("archive_record_unreadable_unsafe_or_oversized", rec.scan_pstore(root, now=NOW)["gaps"])
+            p.unlink()
+            target = root / "private"
+            target.write_bytes(b"private")
+            p.symlink_to(target)
+            self.assertEqual(rec.scan_pstore(root, now=NOW)["records"], [])
+            p.unlink()
+            os.link(target, p)
+            self.assertEqual(rec.scan_pstore(root, now=NOW)["records"], [])
+            p.unlink()
+            p.write_bytes(b"valid")
+            group.chmod(0o777)
+            self.assertEqual(rec.scan_pstore(root, now=NOW)["records"], [])
+            group.chmod(0o755)
+            p.chmod(0o666)
+            self.assertEqual(rec.scan_pstore(root, now=NOW)["records"], [])
+            p.chmod(0o644)
+            self.assertEqual(rec.scan_pstore(root, now=NOW)["records"][0]["bytes"], 5)
+
+    def test_pstore_changed_archive_and_unsafe_layout_are_explicit_gaps(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            group = root / "1788629783" / "001"
+            group.mkdir(parents=True)
+            p = group / "dmesg.txt"
+            p.write_bytes(b"before")
+            original = rec.bounded_read
+
+            def changed(path, limit, **kwargs):
+                raw = original(path, limit, **kwargs)
+                path.write_bytes(b"after change")
+                return raw
+
+            with patch.object(rec, "bounded_read", side_effect=changed):
+                result = rec.scan_pstore(root, now=NOW)
+            self.assertEqual(result["records"], [])
+            self.assertIn("archive_changed_during_read", result["gaps"])
+            (group.parent / "002").symlink_to(group, target_is_directory=True)
+            (root / "unexpected private filename").mkdir()
+            result = rec.scan_pstore(root, now=NOW)
+            self.assertEqual(len(result["records"]), 1)
+            self.assertIn("archive_record_unreadable_unsafe_or_oversized", result["gaps"])
+            self.assertIn("unsupported_archive_layout", result["gaps"])
+            self.assertNotIn("private filename", json.dumps(result))
+
+    def test_pstore_scan_bounds_and_existing_state_integration(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            archive = root / "pstore"
+            group = archive / "1788629783" / "001"
+            group.mkdir(parents=True)
+            (group / "dmesg.txt").write_bytes(b"historical marker-free record")
+            state_dir = root / "state"
+            state_dir.mkdir(mode=0o750)
+            state_dir.chmod(0o750)
+            system = subprocess.CompletedProcess([], 0, json.dumps(row()), "")
+            kernel = subprocess.CompletedProcess([], 1, "", "")
+            with patch.object(rec.subprocess, "run", side_effect=[system, kernel]):
+                rec.run(state_dir, root / "missing", "/journalctl", 1000, now=NOW, pstore_root=archive)
+            state = rec.read_state(state_dir / "incidents.json")
+            self.assertEqual(len(state["events"]), 1)
+            self.assertEqual(state["pstore"]["status"], "observed")
+            for i in range(2, rec.MAX_PSTORE_RECORDS + 2):
+                g = group.parent / str(i).zfill(3)
+                g.mkdir()
+                (g / "dmesg.txt").write_bytes(b"record")
+            bounded = rec.scan_pstore(archive, now=NOW)
+            self.assertEqual(len(bounded["records"]), rec.MAX_PSTORE_RECORDS)
+            self.assertIn("record_limit_reached", bounded["gaps"])
+            with patch.object(rec, "MAX_PSTORE_ENTRIES", 1):
+                limited = rec.scan_pstore(archive, now=NOW)
+            self.assertEqual(limited["records"], [])
+            self.assertIn("entry_limit_reached", limited["gaps"])
 
     def test_journal_query_uses_allowlist_and_separate_manager_match(self):
         args = rec.journal_args("/journalctl", 1000, 1, 2)

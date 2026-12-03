@@ -35,6 +35,24 @@ class T(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertTrue(nix_changed.path_requires_nix(path))
 
+    def test_direct_nixos_module_script_inputs_require_heavy_ci(self):
+        # The detector runs from the trusted base, not from proposed code.
+        # Keep its explicit path inventory aligned with direct module inputs.
+        import re
+        from pathlib import Path
+
+        root = Path(__file__).resolve().parents[1]
+        pattern = re.compile(r"(?:\.\./)+scripts/([A-Za-z0-9_]+\.py)\b")
+        inputs = set()
+        for module in (root / "nixos/system").rglob("*.nix"):
+            inputs.update("scripts/" + name for name in pattern.findall(
+                module.read_text(encoding="utf-8")
+            ))
+        self.assertIn("scripts/incident_recorder.py", inputs)
+        self.assertIn("scripts/network_link_diagnostics.py", inputs)
+        missing = sorted(path for path in inputs if not nix_changed.path_requires_nix(path))
+        self.assertEqual(missing, [], "direct Nix module inputs missing from CI detector")
+
     def test_signed_cache_controls_cannot_skip_nix_ci(self):
         for path in (
             ".github/workflows/heim-pc-nix-cache-publish.yml",
