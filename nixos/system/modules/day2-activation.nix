@@ -78,6 +78,9 @@ let
     cp ${../../../scripts/managed_build.py} "$bundle_root/scripts/managed_build.py"
     cp ${../../../scripts/storage_inventory.py} "$bundle_root/scripts/storage_inventory.py"
     cp ${../../../scripts/nixos_production_install.py} "$bundle_root/scripts/nixos_production_install.py"
+    cp ${../../../scripts/nixos_production_identity.py} "$bundle_root/scripts/nixos_production_identity.py"
+    cp ${../../../scripts/nixos_historical_reproducibility.py} "$bundle_root/scripts/nixos_historical_reproducibility.py"
+    cp ${../../../scripts/nixos_pre_cutover_readiness.py} "$bundle_root/scripts/nixos_pre_cutover_readiness.py"
     cp ${deploymentContractSource} "$bundle_root/nixos/deployment/contract-v1.json"
     cp ${persistentPromotionContractSource} "$bundle_root/nixos/deployment/persistent-promotion-v2.json"
     cp ${runtimeExecutorContractSource} "$bundle_root/nixos/deployment/runtime-executor-v1.json"
@@ -92,9 +95,11 @@ let
       if [ "$mode" = observation ]; then args=(prepare-observation); fi
       rc=0
       printf '{}' | "$out/bin/heim-pc-nixos-day2-prepare" "''${args[@]}" >stdout 2>stderr || rc=$?
-      test "$rc" = 1
-      test ! -s stdout
-      grep -Fx 'Day2 dispatch not prepared (ProvenanceError)' stderr
+      if [ "$rc" != 1 ] || [ -s stdout ] || ! grep -Fx 'Day2 dispatch not prepared (ProvenanceError)' stderr; then
+        cat stderr >&2
+        echo "Day2 preparation package check failed: $mode ($rc)" >&2
+        exit 1
+      fi
     done
   '';
 in
