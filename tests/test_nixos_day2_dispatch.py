@@ -72,6 +72,10 @@ class ManagerDispatchTests(unittest.TestCase):
         ):
             self.assertEqual(managed_nix.sha256_json(files[name]), argv[argv.index(flag) + 1])
         self.assertEqual("host:heim-pc", argv[argv.index("--expected-target") + 1])
+        readback = list(argv[:argv.index("--request-bundle-json")])
+        readback[readback.index("execute-activation")] = "read-staging-receipt"
+        self.assertEqual(readback, result["readback_argv"])
+        self.assertNotIn("--request-bundle-json", result["readback_argv"])
         self.assertEqual(result["request_id"], self.prepare()["request_id"])
 
     def test_target_digest_expiry_and_provenance_rejected(self):

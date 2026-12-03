@@ -84,17 +84,22 @@ def prepare_next_boot_dispatch(
     bundle = json.dumps(
         request["request_bundle"], sort_keys=True, separators=(",", ":"), ensure_ascii=False
     )
-    argv = [
+    manager_prefix = [
         manager, "--system", "--wait", "--collect", "--pipe",
         f"--unit={unit}", "--property=Type=exec", "--property=Slice=system.slice",
         "--property=Restart=no", "--property=KillMode=mixed",
         "--property=RuntimeMaxSec=infinity", "--property=TimeoutStopSec=infinity",
-        "--", target_executor, "execute-activation", "--request-id", request_id,
+        "--", target_executor,
+    ]
+    bindings = [
+        "--request-id", request_id,
         "--expected-build-receipt-sha256", request["expected_build_receipt_sha256"],
         "--expected-authority-sha256", request["expected_authority_sha256"],
         "--expected-plan-sha256", request["expected_plan_sha256"],
-        "--expected-target", reserved_target, "--request-bundle-json", bundle,
+        "--expected-target", reserved_target,
     ]
+    argv = [*manager_prefix, "execute-activation", *bindings, "--request-bundle-json", bundle]
+    readback_argv = [*manager_prefix, "read-staging-receipt", *bindings]
     if any("\x00" in item for item in argv):
         raise provenance.ProvenanceError("invalid manager argv")
     if sum(len(item.encode("utf-8")) for item in argv) > MAX_ARGV_BYTES:
@@ -112,6 +117,7 @@ def prepare_next_boot_dispatch(
         "request_id": request_id,
         "unit": unit,
         "argv": argv,
+        "readback_argv": readback_argv,
         "cwd": "/",
         "timeout_seconds": BROKER_TIMEOUT_SECONDS,
         "provenance": proof,

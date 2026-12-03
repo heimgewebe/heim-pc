@@ -163,6 +163,12 @@ def _load_contract() -> dict[str, Any]:
             "executable_modes": {"test": "test", "next-boot": "boot"},
             "deferred_modes": {},
         },
+        "read-staging-receipt": {
+            "staging_receipt_file": "staging-receipt.json",
+            "effect": "read-only-same-boot-staging-readback",
+            "external_request_digests_required": True,
+            "promotion_authorized": False,
+        },
         "observe-next-boot": {
             "staging_receipt_file": "staging-receipt.json",
             "external_expected_sha256_required": True,
@@ -453,6 +459,40 @@ def _stage_bound_request_files(
         raise RuntimeExecutorError(f"request staging failed: {exc}") from exc
     for name, digest in expected_digests.items():
         _require_canonical_digest(_read_bound_json(_request_dir(request_id) / name), digest, name)
+
+
+def _publish_staging_receipt(request_id: str, receipt: dict[str, Any]) -> None:
+    """Publish the existing receipt under the activation lock, before stdout."""
+    directory = _request_dir(request_id)
+    destination = directory / "staging-receipt.json"
+    data = _canonical_json(receipt) + b"\n"
+    if len(data) > MAX_FILE_BYTES or os.path.lexists(destination):
+        raise RuntimeExecutorError("staging receipt destination is unavailable")
+    try:
+        # The root-only directory and activation lock serialize all supported
+        # publishers. A crash before rename leaves no published receipt.
+        fd, temporary = tempfile.mkstemp(prefix=".staging-receipt-", dir=directory)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                os.fchmod(stream.fileno(), 0o600)
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+            if os.path.lexists(destination):
+                raise RuntimeExecutorError("staging receipt destination appeared")
+            os.rename(temporary, destination)
+            dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        finally:
+            if os.path.lexists(temporary):
+                os.unlink(temporary)
+    except OSError as exc:
+        raise RuntimeExecutorError("staging receipt publication failed") from exc
+    if _read_bound_json(destination) != receipt:
+        raise RuntimeExecutorError("published staging receipt differs from result")
 
 
 def _parse_request_bundle(text: str | None) -> dict[str, Any] | None:
@@ -1860,6 +1900,80 @@ def _execute_next_boot(
     return receipt
 
 
+def read_staging_receipt(
+    *, request_id: str, expected_build_receipt_sha256: str,
+    expected_authority_sha256: str, expected_plan_sha256: str,
+    expected_target: str,
+) -> dict[str, Any]:
+    """Recover a committed stdout receipt only while the original boot is live.
+
+    The root-owned request and result are read under the existing lock.
+    This is not a new activation or an authority source; expired authority
+    may be read, never reused for effects. No receipt is synthesized.
+    """
+    _require_root()
+    executor_cgroup = _require_dedicated_scope(request_id)
+    with _exclusive_lock(executor_cgroup):
+        build, authority, candidate = _load_request(request_id)
+        _require_canonical_digest(build, expected_build_receipt_sha256, "build receipt")
+        _require_canonical_digest(authority, expected_authority_sha256, "activation authority")
+        _require_canonical_digest(candidate, expected_plan_sha256, "activation plan")
+        plan = managed_nix.validate_activation_plan(candidate)
+        receipt = _read_bound_json(_request_dir(request_id) / "staging-receipt.json")
+        material = dict(receipt)
+        if material.pop("receipt_sha256", None) != _sha256_json(material):
+            raise RuntimeExecutorError("invalid staging receipt self digest")
+        expected = {
+            "schema_version": 1,
+            "kind": "heim_pc.nixos_activation_runtime_execution_v1",
+            "result": "executed",
+            "request_id": request_id,
+            "operation": "activation",
+            "mode": "next-boot",
+            "target": expected_target,
+            "source_revision": plan["source_revision"],
+            "system_closure": plan["system_closure"],
+            "prior_closure": plan["prior_closure"],
+            "build_receipt_sha256": expected_build_receipt_sha256,
+            "authority_sha256": expected_authority_sha256,
+            "plan_sha256": expected_plan_sha256,
+            "next_boot_staged": True,
+            "boot_proven": False,
+            "transaction_gc_roots_released": True,
+            "final_activation_receipt_established": False,
+        }
+        if (
+            plan["mode"] != "next-boot" or plan["target"] != expected_target
+            or plan["authority_sha256"] != expected_authority_sha256
+            or plan["build_receipt_sha256"] != expected_build_receipt_sha256
+            or any(receipt.get(key) != value for key, value in expected.items())
+        ):
+            raise RuntimeExecutorError("staging receipt does not bind the exact request")
+        before = receipt.get("boot_state_before")
+        staged = receipt.get("boot_state_after")
+        if not isinstance(before, dict) or not isinstance(staged, dict) or (
+            set(before) != set(BOOT_STATE_FIELDS) or set(staged) != set(BOOT_STATE_FIELDS)
+        ):
+            raise RuntimeExecutorError("invalid staged boot state")
+        _require_approved_defaults(before)
+        if before["oneshot"] is not None or before["booted"] != before["approved"] or (
+            before["current"] != plan["prior_closure"]
+        ):
+            raise RuntimeExecutorError("invalid staged boot preimage")
+        target = plan["system_closure"]
+        entry = _boot_entry_id(receipt.get("candidate_entry", ""))
+        _require_boot_state(staged, before, profile=target, oneshot=entry)
+        boot_id = _require_boot_id(receipt.get("staging_boot_id"))
+        if (
+            _read_boot_id() != boot_id
+            or _observe_boot_state(target) != staged
+            or _resolve_boot_entry(target, "system", target) != entry
+            or _read_boot_id() != boot_id
+        ):
+            raise RuntimeExecutorError("staged boot state changed; reconcile without retry")
+        return receipt
+
+
 def observe_next_boot(
     *, request_id: str, expected_staging_receipt_sha256: str,
     expected_target: str,
@@ -2031,7 +2145,9 @@ def execute_activation(
             now=_utc_now(),
         )
         if plan["mode"] == "next-boot":
-            return _execute_next_boot(
+            if os.path.lexists(_request_dir(request_id) / "staging-receipt.json"):
+                raise RuntimeExecutorError("request already staged; use read-staging-receipt")
+            result = _execute_next_boot(
                 request_id=request_id, plan=plan, build_digest=build_digest,
                 plan_digest=plan_digest, executor_cgroup=executor_cgroup,
                 reauthorize=lambda: managed_nix.authorize_activation_plan_execution(
@@ -2041,6 +2157,16 @@ def execute_activation(
                 ),
                 runner=runner,
             )
+            # Boot effects are committed. A publication failure is NOT an
+            # activation failure that may be retried or blindly rolled back.
+            with _defer_termination():
+                try:
+                    _publish_staging_receipt(request_id, result)
+                except RuntimeExecutorError as exc:
+                    raise RuntimeExecutorError(
+                        "next-boot staged; receipt publication uncertain; reconcile, do not retry"
+                    ) from exc
+            return result
         if plan["mode"] != "test":
             raise RuntimeExecutorError("unsupported activation mode")
 
@@ -2768,6 +2894,9 @@ def build_parser() -> argparse.ArgumentParser:
     common(activation)
     activation.add_argument("--request-bundle-json")
 
+    staging_readback = sub.add_parser("read-staging-receipt")
+    common(staging_readback)
+
     observe = sub.add_parser("observe-next-boot")
     observe.add_argument("--request-id", required=True)
     observe.add_argument("--expected-staging-receipt-sha256", required=True)
@@ -2804,6 +2933,14 @@ def main(argv: list[str] | None = None) -> int:
                     expected_plan_sha256=args.expected_plan_sha256,
                     expected_target=args.expected_target,
                     request_bundle=_parse_request_bundle(args.request_bundle_json),
+                )
+            elif args.command == "read-staging-receipt":
+                result = read_staging_receipt(
+                    request_id=args.request_id,
+                    expected_build_receipt_sha256=args.expected_build_receipt_sha256,
+                    expected_authority_sha256=args.expected_authority_sha256,
+                    expected_plan_sha256=args.expected_plan_sha256,
+                    expected_target=args.expected_target,
                 )
             elif args.command == "observe-next-boot":
                 result = observe_next_boot(

@@ -12,6 +12,12 @@
       },
       "deferred_modes": {}
     },
+    "read-staging-receipt": {
+      "staging_receipt_file": "staging-receipt.json",
+      "effect": "read-only-same-boot-staging-readback",
+      "external_request_digests_required": true,
+      "promotion_authorized": false
+    },
     "observe-next-boot": {
       "staging_receipt_file": "staging-receipt.json",
       "external_expected_sha256_required": true,
