@@ -5,7 +5,7 @@ let
   stageDir = "/var/lib/commonthing-recovery-input";
   outputDir = "/var/lib/commonthing-recovery-output";
   engineDir = "/run/commonthing-recovery-engine";
-  producerCommit = "8fd85595809f163411f67bb0b601f419a8ade74f";
+  producerCommit = "d04b6fef6bd847b0598db1235e2dbd017f04fbc6";
   image = "postgres:16.15@sha256:5db6dac2ef5dcff512f4f00a009c3c332b9f2f28f24277175bf3e4a3d02ef83a";
   podman = config.virtualisation.podman.package;
   # No remote Docker daemon or operator-owned container storage. The

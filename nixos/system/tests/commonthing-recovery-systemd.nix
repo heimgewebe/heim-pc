@@ -23,7 +23,7 @@ let
     printf '%s  %s\n' 5db6dac2ef5dcff512f4f00a009c3c332b9f2f28f24277175bf3e4a3d02ef83a "$out/index.json" | sha256sum -c -
   '';
   source = pkgs.fetchzip {
-    url = "https://github.com/heimgewebe/commonthing/archive/8fd85595809f163411f67bb0b601f419a8ade74f.tar.gz";
+    url = "https://github.com/heimgewebe/commonthing/archive/d04b6fef6bd847b0598db1235e2dbd017f04fbc6.tar.gz";
     hash = "sha256-SSX4wfK5kdchAemk+9AU1iGhJ7qPxXCrggLl2Xv58bY=";
   };
 in pkgs.testers.runNixOSTest {
