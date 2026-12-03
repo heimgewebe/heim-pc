@@ -494,6 +494,16 @@ pkgs.testers.runNixOSTest {
             timeout=120,
         )
 
+    with subtest("immutable Day2 preparation is unprivileged and rejects invalid input"):
+        wrapper = "/run/current-system/sw/bin/heim-pc-nixos-day2-prepare"
+        assert machine.succeed("readlink -f " + wrapper).startswith("/nix/store/")
+        for mode in ("", " prepare-observation"):
+            output = machine.succeed(
+                "su -s ${pkgs.bash}/bin/bash -c "
+                "'printf \"{}\" | " + wrapper + mode + "; test $? = 1' alex"
+            )
+            assert "Day2 dispatch not prepared (ProvenanceError)" in output, output
+        machine.succeed("test -z \"$(ls -A /run/heim-pc/nixos-activation/requests)\"")
     with subtest("Day2 executor containment accepts only the actual safe manager service"):
         # All commands run inside the isolated NixOS test guest, never on
         # the physical machine. This proves admission predicates, not an
