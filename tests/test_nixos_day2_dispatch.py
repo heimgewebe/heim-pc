@@ -1,7 +1,9 @@
 """No-effect tests for the existing executor's exact manager dispatch."""
+import io
 import json
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import test_nixos_day2_provenance as fixtures
@@ -127,6 +129,43 @@ class ManagerDispatchTests(unittest.TestCase):
                     reserved_target="host:heim-pc", now=lambda: "2026-09-04T07:30:00Z",
                 )
             resolve.assert_not_called()
+
+
+    def test_cli_preserves_raw_receipt_and_is_preparation_only(self):
+        raw_receipt = " {\n  \"receipt\": true\n}\n"
+        raw_authority = "{\"authority\": true}\n"
+        request = {
+            "receipt_text": raw_receipt,
+            "authority_text": raw_authority,
+            "expected_authority_sha256": "a" * 64,
+            "reserved_target": "host:heim-pc",
+        }
+        result = {"activation_authorized": False, "effect_started": False}
+        stdout = io.StringIO()
+        with (
+            patch("sys.argv", ["nixos_day2_dispatch.py"]),
+            patch("sys.stdin", SimpleNamespace(buffer=io.BytesIO(json.dumps(request).encode()))),
+            patch("sys.stdout", stdout),
+            patch.object(dispatch, "prepare_next_boot_dispatch", return_value=result) as prepare,
+        ):
+            self.assertEqual(0, dispatch.main())
+        prepare.assert_called_once()
+        self.assertEqual((raw_receipt.encode(), raw_authority.encode()), prepare.call_args.args)
+        self.assertEqual("a" * 64, prepare.call_args.kwargs["expected_authority_sha256"])
+        self.assertEqual("host:heim-pc", prepare.call_args.kwargs["reserved_target"])
+        self.assertEqual(result, json.loads(stdout.getvalue()))
+
+    def test_cli_rejects_extra_fields_and_duplicate_keys_before_preparation(self):
+        for raw in (b'{"receipt_text":"x","receipt_text":"y"}', b'{"activation_authorized":true}', b'[]'):
+            with (
+                self.subTest(raw=raw),
+                patch("sys.argv", ["nixos_day2_dispatch.py"]),
+                patch("sys.stdin", SimpleNamespace(buffer=io.BytesIO(raw))),
+                patch("sys.stderr", io.StringIO()),
+                patch.object(dispatch, "prepare_next_boot_dispatch") as prepare,
+            ):
+                self.assertEqual(1, dispatch.main())
+                prepare.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -1,13 +1,20 @@
 """Internal Day2 manager request construction for the trusted operator.
 
-Not a CLI or authority issuer. The operator owns the lease, authorization
-and the dispatch decision. No process or privileged command is started here.
+Preparation-only CLI and library, never an authority issuer. The operator
+owns the lease, authorization and dispatch decision. No privileged command
+is started here.
 """
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from scripts import managed_nix
 from scripts import nixos_day2_activation as executor
@@ -111,3 +118,39 @@ def prepare_next_boot_dispatch(
         "activation_authorized": False,
         "effect_started": False,
     }
+
+def main() -> int:
+    """Bounded stdin/stdout adapter for the canonical operator process.
+
+    Raw receipt text is preserved byte-for-byte, including whitespace, so
+    the existing provenance digest remains bound to the original file.
+    This command prepares evidence only, even when called by an ordinary
+    user. It never acquires a lease, issues authority or executes the argv.
+    """
+    if len(sys.argv) != 1:
+        print("Day2 preparation takes its request on stdin only", file=sys.stderr)
+        return 2
+    try:
+        raw = sys.stdin.buffer.read(provenance.MAX_OUTPUT + 1)
+        value = provenance._load(raw)
+        fields = {"receipt_text", "authority_text", "expected_authority_sha256", "reserved_target"}
+        if not isinstance(value, dict) or set(value) != fields or not all(
+            isinstance(value[key], str) for key in fields
+        ):
+            raise provenance.ProvenanceError("invalid Day2 preparation request")
+        result = prepare_next_boot_dispatch(
+            value["receipt_text"].encode("utf-8"), value["authority_text"].encode("utf-8"),
+            expected_authority_sha256=value["expected_authority_sha256"],
+            reserved_target=value["reserved_target"],
+            now=lambda: datetime.now(timezone.utc).isoformat(),
+        )
+    except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError, RuntimeError) as exc:
+        # Never echo the raw request or any potentially credential-bearing tool output.
+        print(f"Day2 dispatch not prepared ({type(exc).__name__})", file=sys.stderr)
+        return 1
+    print(provenance._json_bytes(result).decode(), end="")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
