@@ -1,10 +1,14 @@
 { pkgs, nixer }:
 let
-  clientPython = pkgs.python3.withPackages (ps: [ ps.mcp ]);
+  clientPython = pkgs.python3.withPackages (ps: [ ps.mcp ps.httpx2 ]);
   verifyMcp = pkgs.writeText "nixer-headless-mcp-proof.py" ''
     import asyncio
     from mcp import ClientSession
-    from mcp.client.streamable_http import streamablehttp_client
+    from httpx2 import Timeout
+    from mcp.client.streamable_http import (
+        create_mcp_http_client,
+        streamable_http_client,
+    )
 
     expected = {
         "nixer_status", "flake_metadata", "flake_show", "flake_check",
@@ -13,9 +17,14 @@ let
     }
 
     async def main():
-        async with streamablehttp_client(
-            "http://127.0.0.1:18187/mcp", timeout=15,
-        ) as (read, write, *_):
+        # MCP 2 removed the old client and exposes two transport streams.
+        # Keep explicit HTTP and per-RPC timeouts; do not skip real MCP calls.
+        async with (
+            create_mcp_http_client(timeout=Timeout(15, read=30)) as client,
+            streamable_http_client(
+                "http://127.0.0.1:18187/mcp", http_client=client,
+            ) as (read, write),
+        ):
             async with ClientSession(read, write) as session:
                 await asyncio.wait_for(session.initialize(), timeout=30)
                 response = await asyncio.wait_for(session.list_tools(), timeout=30)

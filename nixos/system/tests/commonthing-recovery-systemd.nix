@@ -297,7 +297,7 @@ in pkgs.testers.runNixOSTest {
 
     # Boot with a labeled orphan and an unrelated container, with no new proof.
     machine.succeed("rm /var/lib/heim-pc-restic-recovery-probe/commonthing-artifact-proof.json")
-    image = "postgres:16.15@sha256:5db6dac2ef5dcff512f4f00a009c3c332b9f2f28f24277175bf3e4a3d02ef83a"
+    image = "docker.io/library/postgres:16.15@sha256:5db6dac2ef5dcff512f4f00a009c3c332b9f2f28f24277175bf3e4a3d02ef83a"
     owned = machine.succeed(ext + " create --pull=never --network=none --name synthetic-recovery-orphan --label org.heimgewebe.commonthing.recovery-run=fixture " + image + " true").strip()
     other = machine.succeed(ext + " create --pull=never --network=none --name synthetic-unrelated " + image + " true").strip()
     assert owned != other

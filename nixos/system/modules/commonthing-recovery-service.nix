@@ -7,6 +7,9 @@ let
   engineDir = "/run/commonthing-recovery-engine";
   producerCommit = "d04b6fef6bd847b0598db1235e2dbd017f04fbc6";
   image = "postgres:16.15@sha256:5db6dac2ef5dcff512f4f00a009c3c332b9f2f28f24277175bf3e4a3d02ef83a";
+  # Keep the upstream evidence image string unchanged. Only the Podman
+  # transport must use an explicit registry/repository on newer Podman.
+  qualifiedImage = "docker.io/library/${image}";
   podman = config.virtualisation.podman.package;
   # No remote Docker daemon or operator-owned container storage. The
   # compatibility CLI is fixed to this dedicated rootless engine.
@@ -18,7 +21,13 @@ let
     case "$1" in
       create)
         shift
-        exec ${podman}/bin/podman --cgroup-manager=cgroupfs create --log-driver=none "$@"
+        # The pinned producer's create command ends in its exact image.
+        # Preserve its evidence string and normalize only this runtime argument.
+        args=("$@")
+        if [ "$#" -gt 0 ] && [ "''${!#}" = '${image}' ]; then
+          args[$#-1]='${qualifiedImage}'
+        fi
+        exec ${podman}/bin/podman --cgroup-manager=cgroupfs create --log-driver=none "''${args[@]}"
         ;;
       start|exec|ps|rm)
         exec ${podman}/bin/podman --cgroup-manager=cgroupfs "$@"
@@ -314,10 +323,10 @@ in
             *) printf 'Unexpected producer state: %s\n' "$producerState" >&2; exit 1 ;;
           esac
           ${adapter} cleanup ${podman}/bin/podman
-          if ! ${podman}/bin/podman --cgroup-manager=cgroupfs image exists '${image}'; then
-            ${podman}/bin/podman --cgroup-manager=cgroupfs pull '${image}' >/dev/null
+          if ! ${podman}/bin/podman --cgroup-manager=cgroupfs image exists '${qualifiedImage}'; then
+            ${podman}/bin/podman --cgroup-manager=cgroupfs pull '${qualifiedImage}' >/dev/null
           fi
-          ${podman}/bin/podman --cgroup-manager=cgroupfs image exists '${image}'
+          ${podman}/bin/podman --cgroup-manager=cgroupfs image exists '${qualifiedImage}'
         '';
       };
     };

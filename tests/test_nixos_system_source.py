@@ -14,7 +14,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "nixos" / "system"
-ROOT_LOCK_SHA256 = "2cd18895f426a8bca78b651ec0fdd7c224061fdcbeac470f248d499a860d179c"
+ROOT_LOCK_SHA256 = "6d37b9f781c7a3aed15c3d48470beb481e7171df234b56662cec7f50095641f6"
 TEST_SOURCE_REVISION = "a" * 40
 
 
@@ -641,11 +641,12 @@ class T(unittest.TestCase):
         # while the real alex/Wayland desktop is active.
         guard = 'if [ -S "/run/user/$(${pkgs.coreutils}/bin/id -u)/wayland-0" ]; then'
         self.assertIn(guard, desktop)
-        self.assertIn('XRDP Plasma/X11 unavailable while alex Wayland is active', desktop)
+        self.assertIn('XRDP standalone session unavailable while alex Wayland is active', desktop)
         self.assertLess(desktop.index(guard), desktop.index(
             'exec ${pkgs.kdePackages.plasma-workspace}/bin/startplasma-x11'
         ))
-        self.assertIn('            exit 1\n          fi\n          exec ${pkgs.kdePackages.plasma-workspace}/bin/startplasma-x11', desktop)
+        self.assertIn('            exit 1\n          fi\n          if [ -x ${pkgs.kdePackages.plasma-workspace}/bin/startplasma-x11 ]; then', desktop)
+        self.assertIn('            exec ${pkgs.kdePackages.plasma-workspace}/bin/startplasma-x11\n          fi\n        fi\n        exec ${pkgs.xfce4-session}/bin/startxfce4', desktop)
         self.assertIn("services.xserver.desktopManager.xfce.enable = true;", desktop)
         self.assertIn('services.displayManager.defaultSession = "plasma";', desktop)
         self.assertIn("users.users.ander = {", desktop)
@@ -656,6 +657,50 @@ class T(unittest.TestCase):
         self.assertIn("services.displayManager.autoLogin.enable = true;", desktop)
         self.assertIn('services.displayManager.autoLogin.user = "alex";', desktop)
         self.assertIn("services.displayManager.sddm.settings.Autologin.Relogin = true;", desktop)
+
+    def test_xrdp_standalone_session_fallback_behaviour(self):
+        # Execute the actual declared shell body with only account/session
+        # observations and GUI exec targets replaced. Never start a desktop.
+        desktop = (SOURCE / "modules/desktop.nix").read_text()
+        body = re.search(
+            r'writeShellScript "xrdp-window-manager-by-user" \x27\x27\n(.*?)\n\s*\x27\x27\}";',
+            desktop, re.S,
+        ).group(1)
+        body = textwrap.dedent(body)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("plasma", "xfce", "id"):
+                stub = root / name
+                command = (
+                    'case "$1" in -un) echo "$PROBE_USER";; -u) echo 1000;; esac\n'
+                    if name == "id" else f"echo {name}\n"
+                )
+                stub.write_text("#!/bin/sh\n" + command)
+                stub.chmod(0o700)
+            body = body.replace("${pkgs.coreutils}/bin/id", str(root / "id"))
+            body = body.replace("${pkgs.kdePackages.plasma-workspace}/bin/startplasma-x11", str(root / "plasma"))
+            body = body.replace("${pkgs.xfce4-session}/bin/startxfce4", str(root / "xfce"))
+            guard = 'if [ -S "/run/user/$(%s -u)/wayland-0" ]; then' % (root / "id")
+            self.assertEqual(body.count(guard), 1)
+            body = body.replace(guard, 'if [ "$PROBE_WAYLAND" = yes ]; then')
+            cases = [
+                ("alex", "yes", True, "", 1),
+                ("alex", "no", True, "plasma", 0),
+                ("ander", "yes", True, "xfce", 0),
+                ("alex", "no", False, "xfce", 0),
+                ("alex", "yes", False, "", 1),
+                ("ander", "no", False, "xfce", 0),
+            ]
+            for user, wayland, have_plasma, output, status in cases:
+                with self.subTest(user=user, wayland=wayland, have_plasma=have_plasma):
+                    if not have_plasma:
+                        (root / "plasma").unlink(missing_ok=True)
+                    result = subprocess.run(
+                        ["sh", "-c", body],
+                        env={**os.environ, "PROBE_USER": user, "PROBE_WAYLAND": wayland},
+                        text=True, capture_output=True, timeout=5,
+                    )
+                    self.assertEqual((result.returncode, result.stdout.strip()), (status, output))
 
     def test_grosser_adler_nixos_declares_independent_observer(self):
         module = (SOURCE / "modules/grosser-adler.nix").read_text()
