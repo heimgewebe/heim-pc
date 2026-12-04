@@ -2,16 +2,16 @@
 let
   # Same protected, verified NixOS-compatible Grabowski Git source as the operator.
   # This publicly verifiable source archive contains no live host credentials.
-  sourceRevision = "a95c20b142bd8190aeb762c53c256a61a7c8c563";
-  releaseId = "a95c20b1-nixos-lock264e747ad05a-contract134e10450275";
+  sourceRevision = "d413b4f8881f8149a15646bf8b1ca84aed00a02d";
+  releaseId = "d413b4f8-nixos-lock264e747ad05a-contract134e10450275";
   lockSha256 = "264e747ad05a536e9ca7639c6cba5a45636b93df0fe3153b4ae040ec14d456e3";
   sourceArchive = pkgs.fetchurl {
     url = "https://codeload.github.com/heimgewebe/grabowski/tar.gz/${sourceRevision}";
-    hash = "sha256-jn+95xmTQM+7Elxt8aHeN+u0yKONeQdp0TpBmc/x838=";
+    hash = "sha256-elP0W10ZmL6xCvZDvhtOGQP3KGtDXslc9l0nyVQhu3I=";
   };
 
   # Build the EXISTING root-owned production broker, not a second API.
-  brokerPackage = pkgs.runCommand "grabowski-rootbroker-source-a95c20b1" {
+  brokerPackage = pkgs.runCommand "grabowski-rootbroker-source-d413b4f8" {
     nativeBuildInputs = [ pkgs.makeWrapper pkgs.gnutar pkgs.gzip ];
     passthru = {
       inherit sourceRevision releaseId lockSha256;
