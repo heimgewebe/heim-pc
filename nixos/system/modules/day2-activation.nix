@@ -62,13 +62,53 @@ let
       --add-flags "-I" \
       --add-flags "$bundle_root/scripts/nixos_day2_activation.py"
   '';
+  # Preparation is deliberately separate from the privileged executor.
+  # These Python modules are imported only; no installer or build CLI is
+  # exposed by this package and no service or broker grant is added.
+  preparation = pkgs.runCommand "heim-pc-nixos-day2-preparation" {
+    nativeBuildInputs = [ pkgs.makeWrapper ];
+  } ''
+    set -eu
+    bundle_root="$out/libexec/heim-pc-nixos-day2"
+    mkdir -p "$bundle_root/scripts" "$bundle_root/nixos/deployment" "$out/bin"
+    cp ${managedNixSource} "$bundle_root/scripts/managed_nix.py"
+    cp ${executorSource} "$bundle_root/scripts/nixos_day2_activation.py"
+    cp ${../../../scripts/nixos_day2_dispatch.py} "$bundle_root/scripts/nixos_day2_dispatch.py"
+    cp ${../../../scripts/nixos_day2_provenance.py} "$bundle_root/scripts/nixos_day2_provenance.py"
+    cp ${../../../scripts/managed_build.py} "$bundle_root/scripts/managed_build.py"
+    cp ${../../../scripts/storage_inventory.py} "$bundle_root/scripts/storage_inventory.py"
+    cp ${../../../scripts/nixos_production_install.py} "$bundle_root/scripts/nixos_production_install.py"
+    cp ${../../../scripts/nixos_production_identity.py} "$bundle_root/scripts/nixos_production_identity.py"
+    cp ${../../../scripts/nixos_historical_reproducibility.py} "$bundle_root/scripts/nixos_historical_reproducibility.py"
+    cp ${../../../scripts/nixos_pre_cutover_readiness.py} "$bundle_root/scripts/nixos_pre_cutover_readiness.py"
+    cp ${deploymentContractSource} "$bundle_root/nixos/deployment/contract-v1.json"
+    cp ${persistentPromotionContractSource} "$bundle_root/nixos/deployment/persistent-promotion-v2.json"
+    cp ${runtimeExecutorContractSource} "$bundle_root/nixos/deployment/runtime-executor-v1.json"
+    chmod 0444 "$bundle_root/scripts/"*.py "$bundle_root/nixos/deployment/"*.json
+    makeWrapper ${pkgs.python3}/bin/python3 "$out/bin/heim-pc-nixos-day2-prepare" \
+      --add-flags "-I -B" \
+      --add-flags "$bundle_root/scripts/nixos_day2_dispatch.py"
+    # Verify the actual installed wrapper imports every dependency and
+    # fails closed before provenance lookup for malformed input.
+    for mode in dispatch observation; do
+      args=()
+      if [ "$mode" = observation ]; then args=(prepare-observation); fi
+      rc=0
+      printf '{}' | "$out/bin/heim-pc-nixos-day2-prepare" "''${args[@]}" >stdout 2>stderr || rc=$?
+      if [ "$rc" != 1 ] || [ -s stdout ] || ! grep -Fx 'Day2 dispatch not prepared (ProvenanceError)' stderr; then
+        cat stderr >&2
+        echo "Day2 preparation package check failed: $mode ($rc)" >&2
+        exit 1
+      fi
+    done
+  '';
 in
 {
   options.heimPc.day2Activation.enable = lib.mkEnableOption
     "narrow closure-bound NixOS Day-2 activation executor";
 
   config = lib.mkIf cfg.enable {
-    environment.systemPackages = [ bundle ];
+    environment.systemPackages = [ bundle preparation ];
 
     environment.etc."heim-pc/nixos-day2-runtime-executor-contract.json".source =
       runtimeExecutorContractSource;

@@ -783,7 +783,8 @@ def test_bundle_stages_only_exact_files_and_is_idempotent(boot_runtime):
     result = executor.execute_activation(runner=runner, **new_args)
     assert result["next_boot_staged"] is True
     directory = executor.REQUEST_ROOT / "bundle-activation"
-    assert set(p.name for p in directory.iterdir()) == set(bundle)
+    assert set(p.name for p in directory.iterdir()) == set(bundle) | {"staging-receipt.json"}
+    assert executor._read_bound_json(directory / "staging-receipt.json") == result
     assert (directory.stat().st_mode & 0o777) == 0o700
     for name in bundle:
         assert ((directory / name).stat().st_mode & 0o777) == 0o600
@@ -832,12 +833,67 @@ def test_native_next_boot_stages_without_switch_or_promotion(boot_runtime):
     assert not list(executor.GC_ROOT_DIR.iterdir())
 
 
+def test_staging_receipt_readback_and_replay_are_effect_free(boot_runtime, monkeypatch):
+    state, boot, calls, runner, candidate, args = boot_runtime
+    receipt = executor.execute_activation(runner=runner, **args)
+    result_path = executor.REQUEST_ROOT / args["request_id"] / "staging-receipt.json"
+    assert executor._read_bound_json(result_path) == receipt
+    assert result_path.stat().st_mode & 0o777 == 0o600
+    before_calls = list(calls)
+    assert executor.read_staging_receipt(**args) == receipt
+    with pytest.raises(executor.RuntimeExecutorError, match="already staged"):
+        executor.execute_activation(runner=runner, **args)
+    assert calls == before_calls
+    # Recovery of already committed evidence remains available after expiry;
+    # the effectful entrypoint still rejects expired authority.
+    monkeypatch.setattr(executor, "_utc_now", lambda: "2099-01-01T00:00:00Z")
+    assert executor.read_staging_receipt(**args) == receipt
+    with pytest.raises(executor.managed_nix.ManagedNixError, match="expired"):
+        executor.execute_activation(runner=runner, **args)
+    assert calls == before_calls
+
+
+def test_staging_readback_rejects_digest_target_boot_and_state_drift(boot_runtime, monkeypatch):
+    state, boot, calls, runner, candidate, args = boot_runtime
+    executor.execute_activation(runner=runner, **args)
+    before_calls = list(calls)
+    for field in ("expected_build_receipt_sha256", "expected_authority_sha256",
+                  "expected_plan_sha256", "expected_target"):
+        bad = dict(args, **{field: "f" * 64})
+        with pytest.raises(executor.RuntimeExecutorError):
+            executor.read_staging_receipt(**bad)
+    boot["oneshot"] = None
+    with pytest.raises(executor.RuntimeExecutorError, match="staged boot state changed"):
+        executor.read_staging_receipt(**args)
+    boot["oneshot"] = candidate
+    monkeypatch.setattr(executor, "_read_boot_id", lambda: "22222222-2222-2222-2222-222222222222")
+    with pytest.raises(executor.RuntimeExecutorError, match="staged boot state changed"):
+        executor.read_staging_receipt(**args)
+    assert calls == before_calls
+
+
+def test_staging_publication_failure_is_not_an_effect_retry(boot_runtime, monkeypatch):
+    state, boot, calls, runner, candidate, args = boot_runtime
+    def fail(*_args):
+        raise executor.RuntimeExecutorError("injected publication failure")
+    monkeypatch.setattr(executor, "_publish_staging_receipt", fail)
+    with pytest.raises(executor.RuntimeExecutorError, match="staged; receipt publication uncertain"):
+        executor.execute_activation(runner=runner, **args)
+    assert boot["oneshot"] == candidate
+    assert state["current"] == PRIOR
+    before_calls = list(calls)
+    with pytest.raises(executor.RuntimeExecutorError, match="existing OneShot"):
+        executor.execute_activation(runner=runner, **args)
+    assert calls == before_calls
+    with pytest.raises(executor.RuntimeExecutorError, match="cannot securely open"):
+        executor.read_staging_receipt(**args)
+
+
 def _postboot_fixture(boot_runtime, monkeypatch):
     state, boot, calls, runner, candidate, args = boot_runtime
     receipt = executor.execute_activation(runner=runner, **args)
     path = executor.REQUEST_ROOT / args["request_id"] / "staging-receipt.json"
-    path.write_text(json.dumps(receipt), encoding="utf-8")
-    path.chmod(0o600)
+    assert executor._read_bound_json(path) == receipt
     state["current"] = CLOSURE
     boot.update(booted=CLOSURE, oneshot=None)
     monkeypatch.setattr(executor, "_read_boot_id", lambda: "22222222-2222-2222-2222-222222222222")
@@ -2305,6 +2361,12 @@ def test_runtime_contract_keeps_capability_and_observer_boundaries_separate() ->
     activation = contract["supported_operations"]["activation"]
     assert activation["executable_modes"] == {"test": "test", "next-boot": "boot"}
     assert activation["deferred_modes"] == {}
+    assert contract["supported_operations"]["read-staging-receipt"] == {
+        "staging_receipt_file": "staging-receipt.json",
+        "effect": "read-only-same-boot-staging-readback",
+        "external_request_digests_required": True,
+        "promotion_authorized": False,
+    }
     assert contract["supported_operations"]["observe-next-boot"] == {
         "staging_receipt_file": "staging-receipt.json",
         "external_expected_sha256_required": True,

@@ -321,7 +321,8 @@ def _command(argv: list[str], *, env: dict[str, str] | None = None) -> Any:
     return _load(result.stdout)
 
 
-def verify_live(receipt_path: Path) -> dict[str, Any]:
+def _live_readers() -> dict[str, Callable[..., Any]]:
+    """Use the existing system tools in the trusted operator execution domain."""
     gh = _gh()
     nix = managed_build._native_system_executable("nix")
 
@@ -352,9 +353,32 @@ def verify_live(receipt_path: Path) -> dict[str, Any]:
                 "--predicate-type", PREDICATE, "--format", "json",
             ])
 
+    return {"api": api, "path_info": paths, "embedded_revision": source, "attest": attest}
+
+
+def verify_live(receipt_path: Path) -> dict[str, Any]:
     with receipt_path.open("rb") as stream:
         raw = stream.read(MAX_OUTPUT + 1)
-    return verify(raw, api=api, path_info=paths, embedded_revision=source, attest=attest)
+    return verify(raw, **_live_readers())
+
+
+def prepare_live_activation_request(
+    receipt_raw: bytes, authority_raw: bytes, *,
+    expected_authority_sha256: str,
+    expected_target: str,
+    now: Callable[[], str],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Internal trusted-operator adapter; never an authority issuer or CLI.
+
+    Reuse the live independent verification and compile the existing executor
+    request from the very same receipt. The caller must own the reserved
+    target, authority identity and clock. No caller-supplied proof is accepted.
+    """
+    return prepare_verified_activation_request(
+        receipt_raw, authority_raw,
+        expected_authority_sha256=expected_authority_sha256,
+        expected_target=expected_target, now=now, **_live_readers(),
+    )
 
 
 def main() -> int:
