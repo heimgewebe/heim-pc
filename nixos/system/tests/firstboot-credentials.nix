@@ -1,7 +1,7 @@
 { pkgs, sourceRevision }:
 let
   hostModule = ../hosts/heim-pc;
-  expectedHostSha256 = "eabcdcea9e7071a43ae7e35adffd07835c61ee0a1e1cfdc7593d7f23a0492717";
+  expectedHostSha256 = "a903a1a15dd2cca3dbfbb2c76bd90e4a38908e09f728ae78b9d112ce1d250653";
   expectedHelperSha256 = "eddc72630fa2d5c5d1a298d6352eb97d80515101a589db2ddc6fd0b44e5e24b7";
 
   stageTool = pkgs.writeShellApplication {
