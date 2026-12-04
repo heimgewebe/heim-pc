@@ -438,7 +438,7 @@
               users.users.alex.linger = pkgs.lib.mkForce true;
               # Bureau user services invoke python3; the prototype host profile
               # is not imported by this actual headless operator candidate.
-              users.users.alex.packages = [ (pkgs.python3.withPackages (ps: [ ps.jsonschema ps.pyyaml ])) ];
+              users.users.alex.packages = [ (pkgs.python3.withPackages (ps: [ ps.jsonschema ps.pyyaml ps.pytest ])) ];
               heimPc.grosserAdler.enable = true;
               # Only the deployed Seagate profile runs the protected recovery service.
               # The producer still requires both protected host credentials.
@@ -1105,10 +1105,10 @@ PY
           assert cfg.security.sudo.wheelNeedsPassword;
           assert cfg.users.users.alex.linger;
           assert builtins.any
-            (package: package.outPath == (candidatePkgs.python3.withPackages (ps: [ ps.jsonschema ps.pyyaml ])).outPath)
+            (package: package.outPath == (candidatePkgs.python3.withPackages (ps: [ ps.jsonschema ps.pyyaml ps.pytest ])).outPath)
             cfg.users.users.alex.packages;
           assert builtins.any
-            (package: package.outPath == (candidatePkgs.python3.withPackages (ps: [ ps.jsonschema ps.pyyaml ])).outPath)
+            (package: package.outPath == (candidatePkgs.python3.withPackages (ps: [ ps.jsonschema ps.pyyaml ps.pytest ])).outPath)
             cfg.environment.systemPackages;
           assert builtins.any
             (package: package.outPath == candidatePkgs.poppler-utils.outPath)
@@ -1144,7 +1144,13 @@ PY
           assert broker.serviceConfig.User == "root";
           assert builtins.match ".*CAP_SYS_ADMIN.*" broker.serviceConfig.CapabilityBoundingSet != null;
           assert !(builtins.hasAttr "grabowski-demo" cfg.systemd.services);
-          pkgs.runCommand "heim-pc-seagate-grabowski-headless-contract" {} ''
+          pkgs.runCommand "heim-pc-seagate-grabowski-headless-contract" {
+            nativeBuildInputs = [
+              (candidatePkgs.python3.withPackages (ps: [ ps.jsonschema ps.pyyaml ps.pytest ]))
+            ];
+          } ''
+            python3 -c 'import jsonschema, yaml, pytest'
+            python3 -m pytest --version
             mkdir -p "$out"
           '';
 
