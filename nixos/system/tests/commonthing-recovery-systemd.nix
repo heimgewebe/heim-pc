@@ -90,7 +90,14 @@ in pkgs.testers.runNixOSTest {
     systemd.services.recovery-test-registry = {
       wantedBy = [ "multi-user.target" ];
       serviceConfig = {
-        ExecStart = (toString pkgs.python3) + "/bin/python3 -I -B " + "/etc/recovery-registry.py";
+        # Type=simple reports the service started before the registry listens.
+        # The test controls actual readiness independently of unit ordering.
+        ExecStart = pkgs.writeShellScript "recovery-test-registry-delayed" ''
+          until test -e /run/commonthing-recovery-test-registry-ready; do
+            ${pkgs.coreutils}/bin/sleep 1
+          done
+          exec ${pkgs.python3}/bin/python3 -I -B /etc/recovery-registry.py
+        '';
         User = "nobody";
       };
     };
@@ -102,8 +109,10 @@ in pkgs.testers.runNixOSTest {
   testScript = ''
     import shlex
     machine.start(allow_reboot=True)
-    machine.wait_for_unit("multi-user.target", timeout=180)
     prepare = "commonthing-recovery-image-prepare.service"
+    machine.wait_until_succeeds("journalctl -b -u " + prepare + " --no-pager | grep -F 'commonthing_recovery_image_prepare=pull_failed attempt=1'", timeout=180)
+    machine.succeed("touch /run/commonthing-recovery-test-registry-ready")
+    machine.wait_for_unit("multi-user.target", timeout=180)
     producer = "commonthing-recovery-producer.service"
     stage = "commonthing-recovery-stage.service"
     envelope = "/var/lib/commonthing-recovery-output/recovery-bundle.json"
@@ -111,6 +120,7 @@ in pkgs.testers.runNixOSTest {
     pause = "pgrep -u commonthing-recovery -x 'podman pause'"
     machine.wait_until_succeeds("test $(systemctl show -p ExecMainStartTimestampMonotonic --value " + prepare + ") -gt 0 && ! systemctl is-active --quiet " + prepare, timeout=180)
     machine.succeed("test $(systemctl show -p Result --value " + prepare + ") = success")
+    print("CANDIDATE_COLD_REGISTRY_DELAY_AUTOMATIC_RETRY_PASS")
     # Only the catalog's exact paths may select response bytes or headers.
     registry_probe = """
     import http.client
@@ -312,7 +322,18 @@ in pkgs.testers.runNixOSTest {
     machine.succeed("test ! -e /run/commonthing-recovery-private")
     assert machine.succeed("sha256sum "+envelope).split()[0]==last
     machine.succeed(ext+" rm "+shlex.quote(other))
+    machine.fail("test -e /run/commonthing-recovery-test-registry-ready")
     print("CANDIDATE_REBOOT_LABEL_BOUND_CLEANUP_PASS")
+    # The cache was sufficient on reboot despite an unavailable registry.
+    # Now remove only the synthetic image and prove exhaustion fails closed.
+    machine.succeed("systemctl stop recovery-test-registry.service")
+    machine.succeed(ext+" image rm "+shlex.quote(image))
+    machine.fail("systemctl start "+prepare)
+    machine.succeed("test $(systemctl show -p Result --value "+prepare+") = exit-code")
+    machine.succeed("journalctl -b -u "+prepare+" --no-pager | grep -F 'commonthing_recovery_image_prepare=pull_exhausted'")
+    machine.succeed("test $(journalctl -b -u "+prepare+" --no-pager | grep -c 'commonthing_recovery_image_prepare=pull_failed attempt=') = 6")
+    assert machine.succeed("sha256sum "+envelope).split()[0]==last
+    print("CANDIDATE_REGISTRY_RETRY_EXHAUSTION_FAILS_CLOSED_PASS")
 
   '';
 }
