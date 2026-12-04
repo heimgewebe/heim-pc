@@ -279,5 +279,218 @@ class PostbootDispatchTests(unittest.TestCase):
         self.assertEqual(result, json.loads(stdout.getvalue()))
 
 
+class ApprovedPromotionDispatchTests(unittest.TestCase):
+    def setUp(self):
+        import test_nixos_day2_activation as activation_fixtures
+        self.f = activation_fixtures
+        self.build = self.f.build_receipt()
+        self.boot_id = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+        self.staging_id = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+        plan_digest = "1" * 64
+        candidate = "nixos-generation-42.conf"
+        before = self.f.persistent_boot_state()
+        after = dict(before, profile=self.f.CLOSURE, oneshot=candidate)
+        state = dict(after, current=self.f.CLOSURE, booted=self.f.CLOSURE, oneshot=None)
+        self.staging = {
+            "schema_version": 1,
+            "kind": "heim_pc.nixos_activation_runtime_execution_v1",
+            "result": "executed", "operation": "activation", "mode": "next-boot",
+            "target": dispatch.TARGET, "next_boot_staged": True, "boot_proven": False,
+            "system_closure": self.f.CLOSURE, "prior_closure": self.f.PRIOR,
+            "source_revision": self.f.REVISION, "plan_sha256": plan_digest,
+            "build_receipt_sha256": managed_nix.sha256_json(self.build),
+            "request_id": "activate-" + plan_digest[:48], "staging_boot_id": self.staging_id,
+            "candidate_entry": candidate, "boot_state_before": before, "boot_state_after": after,
+        }
+        self.seal(self.staging)
+        state_digest = dispatch.executor.persistent_state_sha256(target=dispatch.TARGET, boot_state=state)
+        self.observation = {
+            "schema_version": 1, "kind": "heim_pc.nixos_next_boot_observation_v1",
+            "result": "observed", "request_id": self.staging["request_id"],
+            "staging_request_id": self.staging["request_id"], "target": dispatch.TARGET,
+            "staging_receipt_sha256": managed_nix.sha256_json(self.staging),
+            "system_closure": self.f.CLOSURE, "staging_boot_id": self.staging_id,
+            "observed_boot_id": self.boot_id, "boot_identity_established": True,
+            "persistent_promotion_authorized": False, "selected_entry": candidate,
+            "boot_state": state, "persistent_state_kind": dispatch.executor.PERSISTENT_STATE_KIND,
+            "persistent_state_sha256": state_digest, "observed_at": self.f.NOW,
+        }
+        self.seal(self.observation)
+        self.authority = dict(self.f.persistent_authority(self.build), target=dispatch.TARGET,
+                              prior_persistent_state_sha256=state_digest)
+
+    @staticmethod
+    def seal(receipt):
+        receipt.pop("receipt_sha256", None)
+        receipt["receipt_sha256"] = managed_nix.sha256_json(receipt)
+
+    def prepare(self, *, boot_ids=None, current=None, **overrides):
+        kwargs = dict(
+            expected_authority_sha256=managed_nix.sha256_json(self.authority),
+            expected_source_artifact_sha256=self.f.SOURCE_ARTIFACT_DIGEST,
+            expected_staging_receipt_sha256=managed_nix.sha256_json(self.staging),
+            expected_observation_sha256=managed_nix.sha256_json(self.observation),
+            reserved_target=dispatch.TARGET, now=lambda: self.f.NOW,
+        )
+        kwargs.update(overrides)
+        with (
+            patch.object(dispatch.executor, "_read_boot_id", side_effect=boot_ids or [self.boot_id]*2),
+            patch.object(dispatch, "_current_closure", return_value=current or self.f.CLOSURE),
+            patch.object(dispatch.executor, "_resolve_link", return_value=self.f.CLOSURE),
+            patch.object(dispatch, "_immutable_executable", side_effect=lambda path, _: str(path)),
+        ):
+            return dispatch.prepare_approved_promotion_dispatch(
+                *(provenance._json_bytes(x) for x in
+                  (self.build, self.authority, self.staging, self.observation)), **kwargs
+            )
+
+    def test_exact_promotion_bundle_is_preparation_only(self):
+        result = self.prepare()
+        argv = result["argv"]
+        self.assertEqual("execute-persistent-promotion", argv[argv.index("--")+2])
+        self.assertEqual(str(Path(self.f.CLOSURE)/"sw/bin/systemd-run"), argv[0])
+        bundle = json.loads(argv[argv.index("--request-bundle-json")+1])
+        self.assertEqual(self.staging, bundle["staging-receipt.json"])
+        for name, flag in (("build-receipt.json", "--expected-build-receipt-sha256"),
+                           ("authority.json", "--expected-authority-sha256"),
+                           ("plan.json", "--expected-plan-sha256"),
+                           ("staging-receipt.json", "--expected-staging-receipt-sha256")):
+            self.assertEqual(managed_nix.sha256_json(bundle[name]), argv[argv.index(flag)+1])
+        self.assertEqual(self.boot_id, argv[argv.index("--expected-observed-boot-id")+1])
+        self.assertEqual(self.prepare()["request_id"], result["request_id"])
+        for key in ("activation_authorized", "persistent_promotion_authorized",
+                    "functional_acceptance_established", "effect_started"):
+            self.assertIs(result[key], False)
+
+    def test_rejects_external_digest_target_boot_and_freshness_mismatch(self):
+        for overrides in (
+            {"expected_authority_sha256": "f"*64},
+            {"expected_source_artifact_sha256": "f"*64},
+            {"expected_staging_receipt_sha256": "f"*64},
+            {"expected_observation_sha256": "f"*64},
+            {"reserved_target": "host:other"},
+            {"boot_ids": [self.staging_id]},
+            {"boot_ids": [self.boot_id, self.staging_id]},
+            {"current": self.f.PRIOR},
+            {"now": lambda: "2026-10-04T09:10:00Z"},
+        ):
+            with self.subTest(overrides=overrides), self.assertRaises(
+                (provenance.ProvenanceError, dispatch.executor.RuntimeExecutorError,
+                 managed_nix.ManagedNixError)
+            ):
+                self.prepare(**overrides)
+
+    def test_rejects_resealed_wrong_observation_or_persistent_state(self):
+        original = dict(self.observation)
+        for key, value in (
+            ("staging_request_id", "unrelated"),
+            ("staging_receipt_sha256", "f"*64),
+            ("selected_entry", "nixos-other.conf"),
+            ("persistent_state_sha256", "f"*64),
+            ("persistent_promotion_authorized", True),
+        ):
+            self.observation = dict(original, **{key: value})
+            self.seal(self.observation)
+            with self.subTest(key=key), self.assertRaises(provenance.ProvenanceError):
+                self.prepare()
+
+    def test_promotion_cli_does_not_accept_claimed_functional_acceptance(self):
+        request = {
+            "receipt_text": "{}", "authority_text": "{}", "staging_receipt_text": "{}",
+            "observation_text": "{}", "expected_authority_sha256": "a"*64,
+            "expected_source_artifact_sha256": "b"*64,
+            "expected_staging_receipt_sha256": "c"*64, "expected_observation_sha256": "d"*64,
+            "reserved_target": dispatch.TARGET, "functional_acceptance_established": True,
+        }
+        with (
+            patch("sys.argv", ["nixos_day2_dispatch.py", "prepare-promotion"]),
+            patch("sys.stdin", SimpleNamespace(buffer=io.BytesIO(json.dumps(request).encode()))),
+            patch("sys.stderr", io.StringIO()),
+            patch.object(dispatch, "prepare_approved_promotion_dispatch") as prepare,
+        ):
+            self.assertEqual(1, dispatch.main())
+            prepare.assert_not_called()
+
+
+    def promotion_receipt(self):
+        plan = "3" * 64
+        receipt = {
+            "schema_version": 1, "kind": "heim_pc.nixos_activation_runtime_execution_v1",
+            "result": "executed", "operation": "persistent-promotion",
+            "mode": "boot-critical-approved", "target": dispatch.TARGET,
+            "named_approved_promoted": True, "profile_mutated": False,
+            "transaction_gc_roots_released": True, "plan_sha256": plan,
+            "request_id": "promote-" + plan[:48], "system_closure": self.f.CLOSURE,
+            "boot_id": self.boot_id,
+        }
+        self.seal(receipt)
+        return receipt
+
+    def promotion_readback(self, receipt=None, *, boot_ids=None, **overrides):
+        receipt = self.promotion_receipt() if receipt is None else receipt
+        kwargs = dict(expected_promotion_receipt_sha256=managed_nix.sha256_json(receipt),
+                      expected_plan_sha256=receipt["plan_sha256"], reserved_target=dispatch.TARGET)
+        kwargs.update(overrides)
+        with (
+            patch.object(dispatch.executor, "_read_boot_id", side_effect=boot_ids or [self.boot_id]*2),
+            patch.object(dispatch, "_current_closure", return_value=self.f.CLOSURE),
+            patch.object(dispatch.executor, "_resolve_link", return_value=self.f.CLOSURE),
+            patch.object(dispatch, "_immutable_executable", side_effect=lambda path, _: str(path)),
+        ):
+            return dispatch.prepare_approved_promotion_observation_dispatch(
+                provenance._json_bytes(receipt), **kwargs
+            )
+
+    def test_promotion_readback_binds_retained_receipt_and_distinct_request(self):
+        receipt = self.promotion_receipt()
+        result = self.promotion_readback(receipt)
+        argv = result["argv"]
+        self.assertEqual("observe-approved-promotion", argv[argv.index("--")+2])
+        self.assertEqual(receipt, json.loads(argv[argv.index("--promotion-receipt-json")+1]))
+        self.assertEqual(managed_nix.sha256_json(receipt),
+                         argv[argv.index("--expected-promotion-receipt-sha256")+1])
+        self.assertEqual(receipt["plan_sha256"], argv[argv.index("--expected-plan-sha256")+1])
+        self.assertNotEqual(receipt["request_id"], result["request_id"])
+        self.assertEqual(result["request_id"], self.promotion_readback(receipt)["request_id"])
+        self.assertIs(result["effect_started"], False)
+        self.assertIs(result["final_persistent_promotion_receipt_established"], False)
+
+    def test_promotion_readback_rejects_mismatch_and_boot_drift(self):
+        for overrides in (
+            {"expected_plan_sha256": "f"*64},
+            {"expected_promotion_receipt_sha256": "f"*64},
+            {"reserved_target": "host:other"},
+            {"boot_ids": [self.staging_id]},
+            {"boot_ids": [self.boot_id, self.staging_id]},
+        ):
+            with self.subTest(overrides=overrides), self.assertRaises(
+                (provenance.ProvenanceError, dispatch.executor.RuntimeExecutorError)
+            ):
+                self.promotion_readback(**overrides)
+        receipt = self.promotion_receipt()
+        receipt["named_approved_promoted"] = False
+        self.seal(receipt)
+        with self.assertRaises(provenance.ProvenanceError):
+            self.promotion_readback(receipt)
+
+    def test_promotion_readback_cli_preserves_raw_receipt(self):
+        raw = ' { "receipt": true } '
+        request = dict(promotion_receipt_text=raw, expected_promotion_receipt_sha256="a"*64,
+                       expected_plan_sha256="b"*64, reserved_target=dispatch.TARGET)
+        result = {"effect_started": False}
+        stdout = io.StringIO()
+        with (
+            patch("sys.argv", ["nixos_day2_dispatch.py", "prepare-promotion-observation"]),
+            patch("sys.stdin", SimpleNamespace(buffer=io.BytesIO(json.dumps(request).encode()))),
+            patch("sys.stdout", stdout),
+            patch.object(dispatch, "prepare_approved_promotion_observation_dispatch",
+                         return_value=result) as prepare,
+        ):
+            self.assertEqual(0, dispatch.main())
+        prepare.assert_called_once_with(raw.encode(), expected_promotion_receipt_sha256="a"*64,
+                                        expected_plan_sha256="b"*64, reserved_target=dispatch.TARGET)
+        self.assertEqual(result, json.loads(stdout.getvalue()))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -31,14 +31,34 @@ class ThermalMitigationTest(unittest.TestCase):
             self.put(self.policy + name, value)
         self.fan = "sys/class/hwmon/hwmon4/"
         self.put(self.fan + "name", "nct6798")
-        for channel, (source, temperatures, _) in thermal.FAN_CURVES.items():
+        self.put(self.fan + "temp1_label", "SYSTIN")
+        self.put(self.fan + "temp8_label", "PECI Agent 0 Calibration")
+        for channel in thermal.FAN_CURVES:
             prefix = self.fan + f"pwm{channel}_"
             self.put(prefix + "enable", "5")
-            self.put(prefix + "temp_sel", str(source))
+            self.put(prefix + "mode", "1")
+            self.put(prefix + "temp_sel", "8" if channel == 2 else "1")
+            self.put(prefix + "step_down_time", "800")
+            temperatures = ((55000, 70000, 80000, 100000, 125000)
+                            if channel == 2 else (40000, 45000, 55000, 100000, 125000))
+            duty = (127, 229, 255, 255, 255) if channel == 2 else (102, 153, 255, 255, 255)
             for i, temperature in enumerate(temperatures, 1):
                 self.put(prefix + f"auto_point{i}_temp", str(temperature))
-            for i, pwm in enumerate((51, 114 if channel == 2 else 76, 255), 1):
+            for i, pwm in enumerate(duty, 1):
                 self.put(prefix + f"auto_point{i}_pwm", str(pwm))
+        self.put(self.fan + "pwm2_weight_temp_sel", "0")
+
+    def snapshot(self):
+        return {n: thermal.fan_snapshot(self.root / self.fan, n)
+                for n in thermal.FAN_CURVES}
+
+    def assert_target(self):
+        for n, actual in self.snapshot().items():
+            self.assertEqual(actual, thermal.fan_target(n, actual))
+            self.assertEqual(actual["enable"], "5")
+            self.assertEqual(actual["mode"], "1")
+            self.assertEqual(actual["temp_sel"], "8")
+            self.assertEqual(actual["step_down_time"], "4000")
 
     def put(self, name, value):
         path = self.root / name
@@ -49,68 +69,146 @@ class ThermalMitigationTest(unittest.TestCase):
         return (self.root / name).read_text().strip()
 
     def test_apply_restore(self):
+        before = self.snapshot()
         thermal.apply(self.root, self.state)
         self.assertEqual(self.value(self.policy + "scaling_max_freq"), "4981510")
         self.assertEqual(self.value(self.policy + "energy_performance_preference"), "balance_power")
-        self.assertEqual(self.value(self.fan + "pwm2_auto_point2_pwm"), "230")
-        self.assertEqual(self.value(self.fan + "pwm3_auto_point1_pwm"), "102")
-        self.assertEqual(self.value(self.fan + "pwm2_enable"), "5")
+        self.assert_target()
+        self.assertEqual(self.value(self.fan + "pwm2_auto_point3_pwm"), "179")
+        self.assertEqual(self.value(self.fan + "pwm1_auto_point3_pwm"), "153")
         thermal.restore(self.root, self.state)
+        self.assertEqual(self.snapshot(), before)
         self.assertEqual(self.value(self.policy + "scaling_max_freq"), "4981510")
         self.assertEqual(self.value(self.policy + "energy_performance_preference"), "balance_performance")
-        self.assertEqual(self.value(self.fan + "pwm2_auto_point2_pwm"), "114")
         self.assertFalse(self.state.exists())
 
     def test_wrong_hardware_no_write(self):
+        before = self.snapshot()
         self.put("sys/class/dmi/id/board_name", "other")
         thermal.apply(self.root, self.state)
+        self.assertEqual(self.snapshot(), before)
         self.assertEqual(self.value(self.policy + "scaling_max_freq"), "4981510")
-        self.assertEqual(self.value(self.fan + "pwm2_auto_point2_pwm"), "114")
 
     def test_preserve_stricter_cap_higher_fan_and_explicit_profile(self):
         self.put(self.policy + "scaling_max_freq", "3800000")
         self.put(self.policy + "energy_performance_preference", "power")
         self.put(self.fan + "pwm2_auto_point2_pwm", "250")
+        before = self.snapshot()
         thermal.apply(self.root, self.state)
         self.assertEqual(self.value(self.policy + "scaling_max_freq"), "3800000")
         self.assertEqual(self.value(self.policy + "energy_performance_preference"), "power")
-        self.assertEqual(self.value(self.fan + "pwm2_auto_point2_pwm"), "250")
+        self.assertEqual(self.snapshot()[2], before[2])
 
     def test_changed_firmware_layout_preserved(self):
         self.put(self.fan + "pwm2_temp_sel", "1")
+        before = self.snapshot()
         thermal.apply(self.root, self.state)
-        self.assertEqual(self.value(self.fan + "pwm2_auto_point2_pwm"), "114")
-        self.assertEqual(self.value(self.fan + "pwm3_auto_point2_pwm"), "153")
+        self.assertEqual(self.snapshot()[2], before[2])
+        self.assertEqual(self.value(self.fan + "pwm3_temp_sel"), "8")
+
+    def test_unknown_temperature_source_preserved(self):
+        self.put(self.fan + "temp8_label", "unknown")
+        before = self.snapshot()
+        thermal.apply(self.root, self.state)
+        self.assertEqual(self.snapshot(), before)
 
     def test_restore_preserves_later_operator_change(self):
         thermal.apply(self.root, self.state)
         self.put(self.policy + "energy_performance_preference", "performance")
         self.put(self.fan + "pwm2_enable", "1")
+        modified = self.snapshot()[2]
         thermal.restore(self.root, self.state)
         self.assertEqual(self.value(self.policy + "energy_performance_preference"), "performance")
-        self.assertEqual(self.value(self.fan + "pwm2_auto_point2_pwm"), "230")
+        self.assertEqual(self.snapshot()[2], modified)
 
     def test_intervening_fan_point_change_preserves_whole_curve(self):
         thermal.apply(self.root, self.state)
-        self.put(self.fan + "pwm2_auto_point1_pwm", "200")
+        # Even a point not owned by the apply invalidates restoration of the group.
+        self.put(self.fan + "pwm2_auto_point5_temp", "124000")
+        modified = self.snapshot()[2]
         thermal.restore(self.root, self.state)
-        self.assertEqual(self.value(self.fan + "pwm2_auto_point1_pwm"), "200")
-        self.assertEqual(self.value(self.fan + "pwm2_auto_point2_pwm"), "230")
+        self.assertEqual(self.snapshot()[2], modified)
 
     def test_partial_write_failure_restores_original_values(self):
+        before = self.snapshot()
         original_write = thermal.write
         def fail_once(path, value):
-            if path.name == "pwm2_auto_point1_pwm" and value == "128":
+            if path.name == "pwm2_auto_point3_pwm" and value == "179":
                 raise OSError("simulated write failure")
             return original_write(path, value)
         with patch.object(thermal, "write", side_effect=fail_once):
             with self.assertRaises(OSError):
                 thermal.apply(self.root, self.state)
+        self.assertEqual(self.snapshot(), before)
         self.assertEqual(self.value(self.policy + "scaling_max_freq"), "4981510")
         self.assertEqual(self.value(self.policy + "energy_performance_preference"), "balance_performance")
-        self.assertEqual(self.value(self.fan + "pwm2_auto_point1_pwm"), "51")
-        self.assertEqual(self.value(self.fan + "pwm2_auto_point2_pwm"), "114")
         self.assertFalse(self.state.exists())
+
+    def test_failed_write_that_took_effect_is_rolled_back(self):
+        before = self.snapshot()
+        original_write = thermal.write
+        def fail_after(path, value):
+            original_write(path, value)
+            if path.name == "pwm1_temp_sel" and value == "8":
+                raise OSError("simulated failed readback after write")
+        with patch.object(thermal, "write", side_effect=fail_after):
+            with self.assertRaises(OSError):
+                thermal.apply(self.root, self.state)
+        self.assertEqual(self.snapshot(), before)
+        self.assertFalse(self.state.exists())
+
+    def test_known_prior_mitigation_and_85_degree_firmware(self):
+        self.put(self.fan + "pwm2_auto_point1_pwm", "128")
+        self.put(self.fan + "pwm2_auto_point2_pwm", "230")
+        self.put(self.fan + "pwm2_auto_point3_temp", "85000")
+        self.put(self.fan + "pwm1_auto_point1_pwm", "153")
+        before = self.snapshot()
+        thermal.apply(self.root, self.state)
+        self.assert_target()
+        thermal.restore(self.root, self.state)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_boot_stop_and_reboot_reapply(self):
+        before = self.snapshot()
+        for _ in range(2):
+            thermal.apply(self.root, self.state)
+            self.assert_target()
+            thermal.restore(self.root, self.state)
+            self.assertEqual(self.snapshot(), before)
+            self.assertFalse(self.state.exists())
+
+    def test_already_live_target_not_owned_or_overwritten(self):
+        for n, before in self.snapshot().items():
+            for key, value in thermal.fan_target(n, before).items():
+                self.put(self.fan + f"pwm{n}_" + key, value)
+        before = self.snapshot()
+        thermal.apply(self.root, self.state)
+        self.assertFalse(any("fan_group" in c for c in json.loads(self.state.read_text())))
+        thermal.restore(self.root, self.state)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_every_intermediate_curve_is_monotone(self):
+        original_write = thermal.write
+        def observe(path, value):
+            original_write(path, value)
+            for snap in self.snapshot().values():
+                for kind in ("temp", "pwm"):
+                    points = [int(snap[f"auto_point{i}_{kind}"]) for i in range(1, 6)]
+                    self.assertEqual(points, sorted(points))
+                self.assertEqual(snap["enable"], "5")
+                self.assertEqual(snap["mode"], "1")
+                self.assertEqual(snap["auto_point5_pwm"], "255")
+        with patch.object(thermal, "write", side_effect=observe):
+            thermal.apply(self.root, self.state)
+            thermal.restore(self.root, self.state)
+
+    def test_legacy_fan_state_restores_owned_points(self):
+        self.put(self.fan + "pwm2_auto_point3_temp", "85000")
+        self.put(self.fan + "pwm2_auto_point2_pwm", "230")
+        key = self.fan + "pwm2_auto_point2_pwm"
+        self.state.write_text(json.dumps([{"path": key, "old": "229", "new": "230"}]))
+        thermal.restore(self.root, self.state)
+        self.assertEqual(self.value(key), "229")
 
     def test_apply_never_reads_or_writes_frequency_limits(self):
         original_read = thermal.read
@@ -145,18 +243,18 @@ class ThermalMitigationTest(unittest.TestCase):
 
     def test_rollback_does_not_restore_unattempted_external_target(self):
         original_write = thermal.write
-
+        before = self.snapshot()
         def intervene(path, value):
             original_write(path, value)
             if path.name == "energy_performance_preference" and value == "balance_power":
-                self.put(self.fan + "pwm2_auto_point2_pwm", "230")
-
+                self.put(self.fan + "pwm1_temp_sel", "8")
         with patch.object(thermal, "write", side_effect=intervene):
-            with self.assertRaisesRegex(RuntimeError, "concurrent setting change"):
+            with self.assertRaisesRegex(RuntimeError, "concurrent fan curve change"):
                 thermal.apply(self.root, self.state)
         self.assertEqual(self.value(self.policy + "scaling_max_freq"), "4981510")
         self.assertEqual(self.value(self.policy + "energy_performance_preference"), "balance_performance")
-        self.assertEqual(self.value(self.fan + "pwm2_auto_point2_pwm"), "230")
+        before[1]["temp_sel"] = "8"
+        self.assertEqual(self.snapshot(), before)
         self.assertFalse(self.state.exists())
 
     def test_cpu_frequency_readback_can_converge_after_write(self):

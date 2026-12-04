@@ -6,9 +6,10 @@ in
 {
   # Proven on the physical ASUS B550-F / Ryzen 5900XT on 2026-11-24.
   # No force_id, ACPI resource override, fan manual mode or background polling.
-  # The CPU cap was retired after reconnecting the exhaust fan and verifying
-  # a bounded CPU-load test. EPP and guarded automatic fan mitigation remain.
-  # Longer mixed-load thermal reserve still requires monitoring.
+  # CPU caps remain driver/firmware owned. Apply the user-preferred quiet
+  # calibrated Smart Fan IV curves only on the recognized firmware layout.
+  # Hardware controls the fans independently; no polling daemon. Longer
+  # mixed-load thermal reserve still requires monitoring.
   boot.kernelModules = [ "nct6775" ];
 
   systemd.services.heim-pc-thermal-mitigation = {
