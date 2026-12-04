@@ -5,7 +5,7 @@ let
   stageDir = "/var/lib/commonthing-recovery-input";
   outputDir = "/var/lib/commonthing-recovery-output";
   engineDir = "/run/commonthing-recovery-engine";
-  producerCommit = "42984986ca4fe627bfb3825ad9eed238d7a89e48";
+  producerCommit = "d04b6fef6bd847b0598db1235e2dbd017f04fbc6";
   image = "postgres:16.15@sha256:5db6dac2ef5dcff512f4f00a009c3c332b9f2f28f24277175bf3e4a3d02ef83a";
   podman = config.virtualisation.podman.package;
   # No remote Docker daemon or operator-owned container storage. The
@@ -30,11 +30,11 @@ let
   '';
   runtimePath = "/run/wrappers/bin:${lib.makeBinPath [
     docker pkgs.bash pkgs.coreutils pkgs.findutils pkgs.gawk pkgs.gnugrep
-    pkgs.gzip pkgs.openssh pkgs.age
+    pkgs.gzip pkgs.age
   ]}";
   source = pkgs.fetchzip {
     url = "https://github.com/heimgewebe/commonthing/archive/${producerCommit}.tar.gz";
-    hash = "sha256-qjTYx8vVXhkNWn5NLznEW1jfGi724pXJUXbdpDWDgLs=";
+    hash = "sha256-SSX4wfK5kdchAemk+9AU1iGhJ7qPxXCrggLl2Xv58bY=";
   };
   # Bind only the NixOS runtime paths in the reviewed source. Exact anchors
   # deliberately fail the build if the upstream contract changes. The
@@ -141,23 +141,23 @@ let
           root = Path(tmp)
           mock_producer = Mock()
           mock_producer.read_native_root_receipt.return_value = b"fixture"
-          mock_producer.produce_signed_recovery_envelope.return_value = b"synthetic envelope"
+          mock_producer.produce_native_recovery_bundle.return_value = b"synthetic bundle"
           with patch.object(adapter, "OUTPUT", root), patch.dict(os.environ, {"CREDENTIALS_DIRECTORY": "/fixture"}):
-              adapter.publish(mock_producer, Path("/fixture/age"), Path("/fixture/ssh-keygen"), credentials=Path("/fixture"))
-              target = root / "signed-envelope.json"
-              assert target.read_bytes() == b"synthetic envelope"
+              adapter.publish(mock_producer, Path("/fixture/age"), credentials=Path("/fixture"))
+              target = root / "recovery-bundle.json"
+              assert target.read_bytes() == b"synthetic bundle"
               assert target.stat().st_mode & 0o777 == 0o640
               assert sorted(x.name for x in root.iterdir()) == [target.name]
-              assert mock_producer.produce_signed_recovery_envelope.call_count == 1
-              mock_producer.produce_signed_recovery_envelope.return_value = b"x" * (adapter.MAX_ENVELOPE + 1)
-              with patch.object(adapter.subprocess, "run", side_effect=subprocess.CalledProcessError(1, ["fixture"])):
+              assert mock_producer.produce_native_recovery_bundle.call_count == 1
+              mock_producer.produce_native_recovery_bundle.return_value = b"x" * (adapter.MAX_BUNDLE + 1)
+              with patch.object(mock_producer.verifier, "_decode_recovery_json", side_effect=ValueError("fixture")):
                   try:
-                      adapter.publish(mock_producer, Path("/fixture/age"), Path("/fixture/ssh-keygen"), credentials=Path("/fixture"))
+                      adapter.publish(mock_producer, Path("/fixture/age"), credentials=Path("/fixture"))
                   except RuntimeError:
                       pass
                   else:
-                      raise AssertionError("oversized envelope accepted")
-              assert target.read_bytes() == b"synthetic envelope"
+                      raise AssertionError("oversized bundle accepted")
+              assert target.read_bytes() == b"synthetic bundle"
       print("Commonthing recovery package and host adapter checks passed")
       PY
       runHook postInstallCheck
@@ -234,7 +234,7 @@ in
       subUidRanges = [{ startUid = 300000; count = 65536; }];
       subGidRanges = [{ startGid = 300000; count = 65536; }];
     };
-    # Only the signed nonsecret envelope can be read by the transport
+    # Only the nonsecret native bundle can be read by the transport
     # account. The dedicated engine store and loaded credentials remain private.
     systemd.tmpfiles.rules = [
       "d ${outputDir} 2750 ${account} users -"
@@ -323,7 +323,7 @@ in
     };
 
     systemd.services.commonthing-recovery-producer = {
-      description = "Decrypt, restore and sign exact Commonthing recovery evidence";
+      description = "Decrypt and restore exact Commonthing recovery evidence";
       requires = [ "commonthing-recovery-image-prepare.service" ];
       after = [ "commonthing-recovery-stage.service" "commonthing-recovery-image-prepare.service" ];
       environment = engineEnvironment // {
@@ -333,7 +333,6 @@ in
         ConditionPathExists = [
           "${stageDir}/archive"
           "/persist/secrets/commonthing-recovery/age-identity"
-          "/persist/secrets/commonthing-recovery/signing-key"
         ];
         RequiresMountsFor = [ "/persist" ];
         OnSuccess = [ "commonthing-recovery-transport.service" ];
@@ -344,7 +343,6 @@ in
         # Git or the Nix store, and never loaded into the stage/prepare unit.
         LoadCredential = [
           "age-identity:/persist/secrets/commonthing-recovery/age-identity"
-          "signing-key:/persist/secrets/commonthing-recovery/signing-key"
         ];
         RuntimeDirectory = "commonthing-recovery-private";
         RuntimeDirectoryPreserve = "no";
@@ -355,7 +353,7 @@ in
           # Refuse operation on a host without the existing kernel log ACL.
           test "$(cat /proc/sys/kernel/dmesg_restrict)" = 1
           ${adapter} cleanup ${podman}/bin/podman
-          exec ${adapter} produce ${producer} ${pkgs.age}/bin/age ${pkgs.openssh}/bin/ssh-keygen
+          exec ${adapter} produce ${producer} ${pkgs.age}/bin/age
         '';
         ExecStopPost = "${adapter} cleanup ${podman}/bin/podman";
         BindReadOnlyPaths = [
@@ -379,16 +377,16 @@ in
     };
 
     # Separate network-enabled transport. It uses the existing backup SSH
-    # identity of alex/ctbackup and has no access to the producer credentials.
-    # Only the receiver can authenticate and persist evidence; this unit can
-    # neither release HOLD nor modify the production deployment.
+    # administrative SSH identity of alex and has no access to the producer credentials.
+    # The existing production root operator adopts and persists evidence.
+    # The fixed adoption command does not release HOLD or deploy.
     systemd.services.commonthing-recovery-transport = {
-      description = "Deliver signed Commonthing recovery evidence";
+      description = "Deliver native Commonthing recovery evidence";
       wantedBy = [ "multi-user.target" ];
       wants = [ "network-online.target" ];
       after = [ "network-online.target" "commonthing-recovery-producer.service" ];
       unitConfig = {
-        ConditionPathExists = "${outputDir}/signed-envelope.json";
+        ConditionPathExists = "${outputDir}/recovery-bundle.json";
         # A long receiver outage must not permanently exhaust delivery.
         # Retry spacing is bounded below and above in the service policy.
         StartLimitIntervalSec = 0;

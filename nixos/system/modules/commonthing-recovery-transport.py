@@ -1,4 +1,4 @@
-"""Send only the signed recovery evidence; the remote verifier owns admission."""
+"""Send the protected native bundle through the existing administrative SSH path."""
 from __future__ import annotations
 
 import hashlib
@@ -11,13 +11,13 @@ import subprocess
 import sys
 
 OUTPUT = Path("/var/lib/commonthing-recovery-output")
-NAME = "signed-envelope.json"
-MAX_ENVELOPE = 131072
+NAME = "recovery-bundle.json"
+MAX_BUNDLE = 65536
 MAX_ACK = 16384
 REMOTE_COMMAND = (
     "/usr/bin/sudo -n /usr/bin/python3 -I -B "
     "/usr/local/libexec/weltgewebe-recovery-import-verifier "
-    "--import-external-recovery"
+    "--adopt-external-recovery"
 )
 
 
@@ -46,7 +46,7 @@ def decode(raw: bytes, limit: int) -> dict:
     return result
 
 
-def read_envelope() -> bytes:
+def read_bundle() -> bytes:
     uid = pwd.getpwnam("commonthing-recovery").pw_uid
     directory = os.open(OUTPUT, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
@@ -63,34 +63,31 @@ def read_envelope() -> bytes:
                 or info.st_uid != uid
                 or info.st_nlink != 1
                 or stat.S_IMODE(info.st_mode) != 0o640
-                or not 1 <= info.st_size <= MAX_ENVELOPE
+                or not 1 <= info.st_size <= MAX_BUNDLE
             ):
-                raise TransportError("untrusted recovery envelope")
-            raw = stream.read(MAX_ENVELOPE + 1)
+                raise TransportError("untrusted recovery bundle")
+            raw = stream.read(MAX_BUNDLE + 1)
             if len(raw) != info.st_size:
-                raise TransportError("recovery envelope size changed")
+                raise TransportError("recovery bundle size changed")
             return raw
     finally:
         os.close(directory)
 
 
 def deliver(raw: bytes, ssh: str) -> str:
-    envelope = decode(raw, MAX_ENVELOPE)
+    bundle = decode(raw, MAX_BUNDLE)
+    fields = {"age_manifest", "plaintext_manifest", "pull_receipt", "postgres_receipt", "restic_receipt"}
     if (
-        set(envelope) != {"schema_version", "kind", "bundle", "signature"}
-        or type(envelope["schema_version"]) is not int
-        or envelope["schema_version"] != 1
-        or envelope["kind"] != "commonthing.signed-recovery-evidence.v1"
-        or not isinstance(envelope["bundle"], str)
-        or not isinstance(envelope["signature"], str)
+        set(bundle) != fields | {"schema_version", "kind"}
+        or type(bundle["schema_version"]) is not int
+        or bundle["schema_version"] != 1
+        or bundle["kind"] != "commonthing.external-recovery-evidence.v1"
+        or any(not isinstance(bundle[name], str) for name in fields)
     ):
-        raise TransportError("unsupported signed recovery envelope")
-    bundle = envelope["bundle"].encode("utf-8")
-    if not 1 <= len(bundle) <= 65536 or not 1 <= len(envelope["signature"]) <= 16384:
-        raise TransportError("invalid signed recovery field size")
-    digest = hashlib.sha256(bundle).hexdigest()
-    # Existing backup SSH alias; force host-key verification and the existing
-    # limited account. Neither envelope bytes nor caller data enter the command.
+        raise TransportError("unsupported native recovery bundle")
+    digest = hashlib.sha256(raw).hexdigest()
+    # Existing administrative SSH identity; do not extend the backup reader.
+    # The remote root operator adopts validated evidence, never a release.
     completed = subprocess.run(
         [
             ssh, "-T",
@@ -104,7 +101,7 @@ def deliver(raw: bytes, ssh: str) -> str:
             "-o", "ControlMaster=no",
             "-o", "ControlPath=none",
             "-o", "PermitLocalCommand=no",
-            "-l", "ctbackup", "commonserver-backup", REMOTE_COMMAND,
+            "-l", "alex", "commonserver", REMOTE_COMMAND,
         ],
         input=raw,
         stdout=subprocess.PIPE,
@@ -116,8 +113,9 @@ def deliver(raw: bytes, ssh: str) -> str:
         raise TransportError("remote recovery import failed")
     ack = decode(completed.stdout, MAX_ACK)
     if (
-        ack.get("status") != "evidence_imported"
-        or ack.get("source_authenticated") is not True
+        ack.get("status") != "evidence_adopted"
+        or ack.get("operator_adopted") is not True
+        or ack.get("source_authenticated") is not False
         or ack.get("release_authorized") is not False
         or ack.get("bundle_sha256") != digest
     ):
@@ -133,17 +131,17 @@ def main() -> int:
         # flight. Converge to the newest observed envelope, with a bounded
         # loop; the service's limited retry policy handles further churn.
         for _ in range(3):
-            raw = read_envelope()
+            raw = read_bundle()
             digest = deliver(raw, sys.argv[1])
-            if read_envelope() == raw:
+            if read_bundle() == raw:
                 break
         else:
             raise TransportError("recovery output changed repeatedly")
     except (OSError, ValueError, UnicodeError, KeyError, TransportError, subprocess.TimeoutExpired):
-        # Never echo the envelope, signature, remote stdout/stderr or credentials.
+        # Never echo the bundle, remote stdout/stderr or credentials.
         print("commonthing_recovery_transport=failed", file=sys.stderr)
         return 1
-    print(f"commonthing_recovery_transport=imported bundle_sha256={digest} release_authorized=false")
+    print(f"commonthing_recovery_transport=adopted bundle_sha256={digest} release_authorized=false")
     return 0
 
 

@@ -573,8 +573,9 @@
           assert units.commonthing-recovery-producer.serviceConfig.PrivateNetwork;
           assert builtins.elem "/persist/secrets/commonthing-recovery/age-identity"
             units.commonthing-recovery-producer.unitConfig.ConditionPathExists;
-          assert builtins.elem "/persist/secrets/commonthing-recovery/signing-key"
-            units.commonthing-recovery-producer.unitConfig.ConditionPathExists;
+          assert units.commonthing-recovery-producer.serviceConfig.LoadCredential == [
+            "age-identity:/persist/secrets/commonthing-recovery/age-identity"
+          ];
           import ./tests/commonthing-recovery-systemd.nix { inherit pkgs; };
         # Built artifact admission, not a live privileged-action or boot test.
         # This check forces BOTH immutable binaries into the closure, verifies
