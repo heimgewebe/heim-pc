@@ -324,7 +324,26 @@ in
           esac
           ${adapter} cleanup ${podman}/bin/podman
           if ! ${podman}/bin/podman --cgroup-manager=cgroupfs image exists '${qualifiedImage}'; then
-            ${podman}/bin/podman --cgroup-manager=cgroupfs pull '${qualifiedImage}' >/dev/null
+            # network-online is not a DNS or registry readiness guarantee.
+            # Retry in this job so a dependent restore cannot start before
+            # the image is present. TimeoutStartSec bounds stalled pulls.
+            attempt=0
+            pulled=false
+            for delay in 0 2 4 8 16 32; do
+              if [ "$delay" -ne 0 ]; then
+                ${pkgs.coreutils}/bin/sleep "$delay"
+              fi
+              attempt=$((attempt + 1))
+              if ${podman}/bin/podman --cgroup-manager=cgroupfs pull --retry=0 '${qualifiedImage}' >/dev/null; then
+                pulled=true
+                break
+              fi
+              printf 'commonthing_recovery_image_prepare=pull_failed attempt=%s\n' "$attempt" >&2
+            done
+            if [ "$pulled" != true ]; then
+              printf 'commonthing_recovery_image_prepare=pull_exhausted\n' >&2
+              exit 1
+            fi
           fi
           ${podman}/bin/podman --cgroup-manager=cgroupfs image exists '${qualifiedImage}'
         '';
