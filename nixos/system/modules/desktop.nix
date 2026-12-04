@@ -124,12 +124,22 @@ in {
         Environment = [
           "QT_QPA_PLATFORM=wayland"
           "QT_QPA_PLATFORM_PLUGIN_PATH=${pkgs.qt6.qtwayland}/lib/qt-6/plugins/platforms"
-          "WAYLAND_DISPLAY=wayland-0"
+          # Inherit WAYLAND_DISPLAY from the current Plasma user session.
           "XDG_RUNTIME_DIR=/run/user/1000"
           "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus"
         ];
+        # Do not launch Qt until the inherited Wayland socket exists. A
+        # compositor/session startup race must not create a coredump loop.
+        ExecStartPre = "${pkgs.writeShellScript "rustdesk-wayland-socket-ready" ''
+          test -n "$WAYLAND_DISPLAY" || exit 1
+          case "$WAYLAND_DISPLAY" in
+            /*) socket="$WAYLAND_DISPLAY" ;;
+            *) socket="$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ;;
+          esac
+          test -S "$socket"
+        ''}";
         Restart = "on-failure";
-        RestartSec = "3s";
+        RestartSec = "10s";
       };
     };
 

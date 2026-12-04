@@ -774,6 +774,12 @@ class T(unittest.TestCase):
         grant_unit = desktop.split("systemd.user.services.rustdesk-screen-grant-sync =", 1)[1]
         grant_unit = grant_unit.split('systemd.user.services."drkonqi-coredump-launcher@"', 1)[0]
         self.assertIn('unitConfig.ConditionUser = "alex";', grant_unit)
+        # Wayland socket names are session-specific; fail before launching Qt
+        # if the compositor has not yet published a usable socket.
+        self.assertNotIn("WAYLAND_DISPLAY=wayland-", grant_unit)
+        self.assertIn('test -n "$WAYLAND_DISPLAY"', grant_unit)
+        self.assertIn('test -S "$socket"', grant_unit)
+        self.assertIn('RestartSec = "10s";', grant_unit)
         # QProcess::execute("kscreen-doctor") needs the binary on user-unit PATH;
         # systemd user managers do not inherit Plasma's interactive shell PATH.
         self.assertIn("path = [ pkgs.kdePackages.kscreen ];", grant_unit)
