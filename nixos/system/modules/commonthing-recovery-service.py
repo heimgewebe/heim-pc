@@ -2,7 +2,7 @@
 
 The root stage only publishes encrypted, hash-bound input. A distinct non-login
 account owns the pinned restore runtime and systemd credentials. The ordinary
-operator receives only a signed, non-authorizing envelope.
+operator receives only a validated, non-authorizing recovery bundle.
 """
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ INPUT = Path("/var/lib/commonthing-recovery-input")
 OUTPUT = Path("/var/lib/commonthing-recovery-output")
 ARCHIVE = Path("/home/alex/merges/weltgewebe-production-backups")
 LABEL = "org.heimgewebe.commonthing.recovery-run"
-MAX_ENVELOPE = 131072
+MAX_BUNDLE = 65536
 CREDENTIALS = Path("/run/credentials/commonthing-recovery-producer.service")
 PRIVATE_RUNTIME = Path("/run/commonthing-recovery-private")
 MAX_CREDENTIAL = 16384
@@ -50,7 +50,7 @@ def load_producer(source: Path):
 
 
 def check_credentials_metadata() -> None:
-    """Check root provisioning without opening or reading either private key."""
+    """Check root provisioning without opening or reading the existing age identity."""
     if os.geteuid() != 0:
         raise RuntimeError("credential metadata check requires root")
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
@@ -63,7 +63,7 @@ def check_credentials_metadata() -> None:
             info = os.fstat(fd)
             if info.st_uid != 0 or info.st_mode & 0o022:
                 raise RuntimeError("unsafe credential directory")
-        for name in ("age-identity", "signing-key"):
+        for name in ("age-identity",):
             info = os.stat(name, dir_fd=fd, follow_symlinks=False)
             if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0
                     or info.st_nlink != 1 or info.st_mode & 0o077
@@ -264,77 +264,59 @@ def private_service_credentials():
             raise RuntimeError("unsafe systemd credential directory")
         with tempfile.TemporaryDirectory(prefix="credentials-", dir=PRIVATE_RUNTIME) as tmp:
             private = Path(tmp)
-            for name in ("age-identity", "signing-key"):
+            for name in ("age-identity",):
                 _copy_loaded_credential(fd, name, private / name)
             yield private
     finally:
         os.close(fd)
 
 
-def publish(producer, age: Path, ssh_keygen: Path, *, credentials: Path) -> None:
+def publish(producer, age: Path, *, credentials: Path) -> None:
     if os.geteuid() == 0:
-        raise RuntimeError("recovery signer must be unprivileged")
+        raise RuntimeError("recovery producer must be unprivileged")
     original = producer.read_native_root_receipt()
-    # Reuse a still valid, exact signed result instead of running the same
-    # database import twice. Verify the current signer and all original bytes.
-    target = OUTPUT / "signed-envelope.json"
+    # Reuse a still valid, exact result written by this protected service.
+    target = OUTPUT / "recovery-bundle.json"
     try:
         info = target.lstat()
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid():
-            raise RuntimeError("unsafe previous envelope")
-        if not 1 <= info.st_size <= MAX_ENVELOPE:
-            raise RuntimeError("invalid previous envelope size")
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o640):
+            raise RuntimeError("unsafe previous bundle")
+        if not 1 <= info.st_size <= MAX_BUNDLE:
+            raise RuntimeError("invalid previous bundle size")
         raw = target.read_bytes()
-        public = subprocess.run(
-            [str(ssh_keygen), "-y", "-f", str(credentials / "signing-key")],
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL, check=True, timeout=15,
-        ).stdout.decode("ascii").split()
-        if len(public) < 2 or public[0] != "ssh-ed25519":
-            raise RuntimeError("signing identity is not Ed25519")
         verifier = producer.verifier
-        envelope = verifier._decode_recovery_json(raw, MAX_ENVELOPE)
-        evidence = verifier._verify_signed_recovery_envelope(
-            envelope, signer={"public_key": " ".join(public[:2])},
-            archive_root=ARCHIVE, now=None, ssh_keygen=str(ssh_keygen),
-        )
-        bundle = json.loads(envelope["bundle"])
-        if (evidence["source_authenticated"] is True
+        bundle = verifier._decode_recovery_json(raw, MAX_BUNDLE)
+        evidence = verifier._validate_recovery_bundle(bundle, archive_root=ARCHIVE, now=None)
+        if (evidence["restic_evidence_kind"] == "commonthing.restic-artifact-restore.v2"
                 and bundle["restic_receipt"].encode("utf-8") == original
                 and producer.read_native_root_receipt() == original):
-            print("commonthing_recovery_envelope=already_current")
+            print("commonthing_recovery_bundle=already_current")
             return
-    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, KeyError):
-        # Missing/stale/revoked evidence never authorizes reuse; fresh restore
-        # and signature are the only way forward.
+    except (OSError, ValueError, RuntimeError, KeyError):
+        # Missing or stale evidence requires a fresh actual restore.
         pass
-    raw = producer.produce_signed_recovery_envelope(
+    raw = producer.produce_native_recovery_bundle(
         age_binary=age, identity_file=credentials / "age-identity",
-        ssh_keygen=ssh_keygen, signing_key=credentials / "signing-key",
     )
-    if not 1 <= len(raw) <= MAX_ENVELOPE:
-        raise RuntimeError("invalid generated envelope size")
+    if not 1 <= len(raw) <= MAX_BUNDLE:
+        raise RuntimeError("invalid generated bundle size")
     info = OUTPUT.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
-        raise RuntimeError("unsafe envelope output directory")
-    fd, filename = tempfile.mkstemp(prefix=".envelope-", dir=OUTPUT)
+        raise RuntimeError("unsafe bundle output directory")
+    fd, filename = tempfile.mkstemp(prefix=".bundle-", dir=OUTPUT)
     try:
         with os.fdopen(fd, "wb") as stream:
-            # The output directory is setgid users: only the signed envelope
-            # becomes readable to the ordinary transport account.
+            # Only the nonsecret result is readable to the existing operator.
             os.fchmod(stream.fileno(), 0o640)
             stream.write(raw)
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(filename, target)
-        directory = os.open(OUTPUT, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
+        _fsync_directory(OUTPUT)
     finally:
         Path(filename).unlink(missing_ok=True)
-    print("commonthing_recovery_envelope=published sha256=" + hashlib.sha256(raw).hexdigest())
+    print("commonthing_recovery_bundle=published sha256=" + hashlib.sha256(raw).hexdigest())
 
 
 def main() -> None:
@@ -342,9 +324,9 @@ def main() -> None:
         root_input_stage(load_producer(Path(sys.argv[2])))
     elif len(sys.argv) == 3 and sys.argv[1] == "cleanup":
         cleanup(Path(sys.argv[2]))
-    elif len(sys.argv) == 5 and sys.argv[1] == "produce":
+    elif len(sys.argv) == 4 and sys.argv[1] == "produce":
         with private_service_credentials() as credentials:
-            publish(load_producer(Path(sys.argv[2])), Path(sys.argv[3]), Path(sys.argv[4]),
+            publish(load_producer(Path(sys.argv[2])), Path(sys.argv[3]),
                     credentials=credentials)
     else:
         raise RuntimeError("invalid fixed service invocation")

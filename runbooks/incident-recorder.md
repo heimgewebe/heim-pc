@@ -40,3 +40,22 @@ also limited to ten minutes, with one day maximum catch-up thereafter.
 Use a retained historical OOM message for isolated parser verification, not
 a deliberately induced production OOM. I/O faults, GPU resets, raw logs and
 automatic profilers remain outside this slice.
+
+## Retained kernel crash evidence
+
+The existing recorder also reads bounded `dmesg.txt` archives under
+`/var/lib/systemd/pstore/<numeric-archive>/<numeric-group>/`. The `pstore`
+projection contains the archive-relative source, exact SHA-256, byte count,
+archive mtime and fixed marker classes (panic, oops, lockup, OOM) or unknown.
+Markers are observations in retained text, not a diagnosis or proof of the
+crash cause. Archive mtime is not the event time. No raw text or fragment
+contents are exported, no firmware store is read and no archive is changed.
+At most 128 directory entries, 16 records and 256 KiB per record are considered;
+unsafe, unavailable, unsupported, changed or oversized inputs are explicit gaps.
+`empty` means no recognized retained archive, not that no crash occurred.
+The projection shares the existing atomic state write and minute-scale service.
+After coordinated rollout, verify a natural recorder run against a real retained
+archive as the operator. Preserve its bounded summary/digest through the existing
+independent recovery/evidence path, not the raw dump. Local recorder success
+alone does not establish off-host availability. No deliberate crash or reboot
+is required to exercise the parser or confirm an existing archive.

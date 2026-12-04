@@ -64,9 +64,10 @@ in {
       forceRun = true;
     };
 
-    # Alex's standalone Plasma/X11 fallback must not compete with his live
-    # Wayland session for shared KDE user services and org.kde.KWin on D-Bus.
-    # Concurrent remote control of the real alex desktop uses KRDP instead.
+    # Alex's standalone XRDP fallback must not compete with his live
+    # Wayland session for shared user services. Concurrent remote control of
+    # the real alex desktop uses KRDP instead. Plasma releases without an X11
+    # session use the already installed Xfce session for standalone login.
     # The separate ander account keeps its independent Xfce desktop.
     # Do not expose RDP outside the Tailscale overlay network.
     services.xrdp = lib.mkIf config.services.tailscale.enable {
@@ -74,13 +75,14 @@ in {
       defaultWindowManager = "${pkgs.writeShellScript "xrdp-window-manager-by-user" ''
         if [ "$(${pkgs.coreutils}/bin/id -un)" = alex ]; then
           if [ -S "/run/user/$(${pkgs.coreutils}/bin/id -u)/wayland-0" ]; then
-            printf '%s\n' 'XRDP Plasma/X11 unavailable while alex Wayland is active; use KRDP for the live desktop.' >&2
+            printf '%s\n' 'XRDP standalone session unavailable while alex Wayland is active; use KRDP for the live desktop.' >&2
             exit 1
           fi
-          exec ${pkgs.kdePackages.plasma-workspace}/bin/startplasma-x11
-        else
-          exec ${pkgs.xfce4-session}/bin/startxfce4
+          if [ -x ${pkgs.kdePackages.plasma-workspace}/bin/startplasma-x11 ]; then
+            exec ${pkgs.kdePackages.plasma-workspace}/bin/startplasma-x11
+          fi
         fi
+        exec ${pkgs.xfce4-session}/bin/startxfce4
       ''}";
       openFirewall = false;
     };

@@ -23,8 +23,8 @@ let
     printf '%s  %s\n' 5db6dac2ef5dcff512f4f00a009c3c332b9f2f28f24277175bf3e4a3d02ef83a "$out/index.json" | sha256sum -c -
   '';
   source = pkgs.fetchzip {
-    url = "https://github.com/heimgewebe/commonthing/archive/42984986ca4fe627bfb3825ad9eed238d7a89e48.tar.gz";
-    hash = "sha256-qjTYx8vVXhkNWn5NLznEW1jfGi724pXJUXbdpDWDgLs=";
+    url = "https://github.com/heimgewebe/commonthing/archive/d04b6fef6bd847b0598db1235e2dbd017f04fbc6.tar.gz";
+    hash = "sha256-SSX4wfK5kdchAemk+9AU1iGhJ7qPxXCrggLl2Xv58bY=";
   };
 in pkgs.testers.runNixOSTest {
   name = "commonthing-protected-recovery-systemd";
@@ -49,24 +49,21 @@ in pkgs.testers.runNixOSTest {
         PermitRootLogin = "no";
       };
     };
-    # Only the disposable fixture is delegated, with exact arguments.
+    # Simulate the existing production administrative identity in the disposable VM.
     security.sudo.extraRules = [{
-      users = [ "ctbackup" ];
+      users = [ "alex" ];
       commands = [{
-        command = "${pkgs.python3}/bin/python3 -I -B /usr/local/libexec/weltgewebe-recovery-import-verifier --import-external-recovery";
+        command = "${pkgs.python3}/bin/python3 -I -B /usr/local/libexec/weltgewebe-recovery-import-verifier --adopt-external-recovery";
         options = [ "NOPASSWD" ];
       }];
     }];
     environment.etc."recovery-test-ssh-command".source = pkgs.writeShellScript "recovery-test-ssh-command" ''
       set -eu
-      test "$SSH_ORIGINAL_COMMAND" = "/usr/bin/sudo -n /usr/bin/python3 -I -B /usr/local/libexec/weltgewebe-recovery-import-verifier --import-external-recovery"
-      exec /run/wrappers/bin/sudo -n ${pkgs.python3}/bin/python3 -I -B /usr/local/libexec/weltgewebe-recovery-import-verifier --import-external-recovery
+      test "$SSH_ORIGINAL_COMMAND" = "/usr/bin/sudo -n /usr/bin/python3 -I -B /usr/local/libexec/weltgewebe-recovery-import-verifier --adopt-external-recovery"
+      exec /run/wrappers/bin/sudo -n ${pkgs.python3}/bin/python3 -I -B /usr/local/libexec/weltgewebe-recovery-import-verifier --adopt-external-recovery
     '';
     # Exact upstream CLI bytes, using the same installed location as commonserver.
-    # Only the disposable VM provides the Debian-style ssh-keygen path.
     systemd.tmpfiles.rules = [
-      "d /usr/bin 0755 root root -"
-      "L+ /usr/bin/ssh-keygen - - - - ${pkgs.openssh}/bin/ssh-keygen"
       "d /usr/local/libexec 0755 root root -"
       "L+ /usr/local/libexec/weltgewebe-recovery-import-verifier - - - - ${source}/scripts/ops/verify_production_hold_release.py"
     ];
@@ -109,7 +106,7 @@ in pkgs.testers.runNixOSTest {
     prepare = "commonthing-recovery-image-prepare.service"
     producer = "commonthing-recovery-producer.service"
     stage = "commonthing-recovery-stage.service"
-    envelope = "/var/lib/commonthing-recovery-output/signed-envelope.json"
+    envelope = "/var/lib/commonthing-recovery-output/recovery-bundle.json"
     archive = "/home/alex/merges/weltgewebe-production-backups"
     pause = "pgrep -u commonthing-recovery -x 'podman pause'"
     machine.wait_until_succeeds("test $(systemctl show -p ExecMainStartTimestampMonotonic --value " + prepare + ") -gt 0 && ! systemctl is-active --quiet " + prepare, timeout=180)
@@ -151,21 +148,21 @@ in pkgs.testers.runNixOSTest {
     machine.fail(pause)
     machine.succeed("runuser -u alex -- test -r " + envelope)
     machine.fail("runuser -u alex -- test -r /persist/secrets/commonthing-recovery/age-identity")
-    machine.fail("runuser -u alex -- test -r /persist/secrets/commonthing-recovery/signing-key")
+    machine.fail("test -e /persist/secrets/commonthing-recovery/signing-key")
     print("CANDIDATE_COLD_RESTORE_AND_NO_PAUSE_PASS")
     machine.wait_until_succeeds("test $(systemctl show -p NRestarts --value commonthing-recovery-transport.service) -ge 5", timeout=60)
     machine.fail("test -e /etc/weltgewebe/production-external-recovery.json")
     machine.succeed("systemctl start sshd.service")
     print("CANDIDATE_TRANSPORT_OUTAGE_EXCEEDS_OLD_LIMIT_PASS")
-    # Real SSH, pinned host key, restricted account, unchanged upstream CLI
+    # Real SSH, existing administrative identity, exact upstream CLI
     # stdout and root-owned readback. The sender is the actual system unit.
     machine.wait_until_succeeds("test -s /etc/weltgewebe/production-external-recovery.json", timeout=60)
     machine.succeed("python3 -I -B /etc/recovery-fixture.py verify-import")
-    machine.succeed("journalctl -u commonthing-recovery-transport.service --no-pager | grep -F commonthing_recovery_transport=imported")
-    machine.fail("runuser -u alex -- ssh -o BatchMode=yes -o ConnectTimeout=5 commonserver-backup true")
+    machine.succeed("journalctl -u commonthing-recovery-transport.service --no-pager | grep -F commonthing_recovery_transport=adopted")
+    machine.fail("runuser -u alex -- ssh -o BatchMode=yes -o ConnectTimeout=5 commonserver true")
     machine.succeed("runuser -u alex -- python3 -I -B /etc/recovery-fixture.py negative-transport")
     machine.succeed("python3 -I -B /etc/recovery-fixture.py verify-import")
-    print("CANDIDATE_REAL_SSH_SIGNED_IMPORT_AND_NEGATIVE_ACK_PASS")
+    print("CANDIDATE_REAL_SSH_ROOT_ADOPTION_AND_NEGATIVE_ACK_PASS")
     # Exercise the actual adapter at the two sides of the kernel exchange,
     # including a killed process which cannot execute Python cleanup.
     stage_probe = """
@@ -274,8 +271,7 @@ in pkgs.testers.runNixOSTest {
     machine.succeed("python3 -I -B /etc/recovery-fixture.py verify")
     machine.wait_until_succeeds("! systemctl is-active --quiet "+producer+" && test ! -e /run/commonthing-recovery-private", timeout=30)
     machine.fail(pause)
-    machine.wait_until_succeeds("cmp -s " + envelope + " /etc/weltgewebe/production-external-recovery.json", timeout=60)
-    machine.succeed("python3 -I -B /etc/recovery-fixture.py verify-import")
+    machine.wait_until_succeeds("python3 -I -B /etc/recovery-fixture.py verify-import", timeout=60)
     print("CANDIDATE_OVERLAPPING_STAGE_FRESH_PROOF_PASS")
     last=machine.succeed("sha256sum "+envelope).split()[0]
     machine.succeed("sleep 2; python3 -I -B /etc/recovery-fixture.py slow")
@@ -301,7 +297,7 @@ in pkgs.testers.runNixOSTest {
 
     # Boot with a labeled orphan and an unrelated container, with no new proof.
     machine.succeed("rm /var/lib/heim-pc-restic-recovery-probe/commonthing-artifact-proof.json")
-    image = "postgres:16.15@sha256:5db6dac2ef5dcff512f4f00a009c3c332b9f2f28f24277175bf3e4a3d02ef83a"
+    image = "docker.io/library/postgres:16.15@sha256:5db6dac2ef5dcff512f4f00a009c3c332b9f2f28f24277175bf3e4a3d02ef83a"
     owned = machine.succeed(ext + " create --pull=never --network=none --name synthetic-recovery-orphan --label org.heimgewebe.commonthing.recovery-run=fixture " + image + " true").strip()
     other = machine.succeed(ext + " create --pull=never --network=none --name synthetic-unrelated " + image + " true").strip()
     assert owned != other
