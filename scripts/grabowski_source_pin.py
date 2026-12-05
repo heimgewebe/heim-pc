@@ -37,6 +37,9 @@ SITES = {
     "nixos/system/modules/grabowski-production.nix": (1, 1, 0, 0, 1),
     "nixos/system/tests/grabowski-headless-systemd.nix": (1, 0, 0, 0, 0),
 }
+OPERATOR_SITES = {path: SITES[path] for path in (
+    OPERATOR, "nixos/system/modules/grabowski-nixos-integrity.py",
+)}
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 HEX256 = re.compile(r"[0-9a-f]{64}\Z")
 SRI = re.compile(r"sha256-[A-Za-z0-9+/]{43}=\Z")
@@ -105,7 +108,18 @@ def archive_identity(data: bytes, revision: str) -> tuple[str, str]:
 
 def prepare(files: dict[str, str], old_archive: bytes, revision: str, new_archive: bytes) -> dict[str, str]:
     """Return all seven replacement texts after validating every input."""
-    if set(files) != set(SITES):
+    return _prepare(files, old_archive, revision, new_archive, SITES)
+
+
+def prepare_operator(files: dict[str, str], old_archive: bytes, revision: str,
+                     new_archive: bytes) -> dict[str, str]:
+    """Project only the standalone operator derivation and its integrity module."""
+    return _prepare(files, old_archive, revision, new_archive, OPERATOR_SITES)
+
+
+def _prepare(files: dict[str, str], old_archive: bytes, revision: str, new_archive: bytes,
+             sites: dict[str, tuple[int, ...]]) -> dict[str, str]:
+    if set(files) != set(sites):
         raise ValueError("pin file set changed")
     old = read_pin(files)
     if sri(old_archive) != old.source_hash:
@@ -122,7 +136,7 @@ def prepare(files: dict[str, str], old_archive: bytes, revision: str, new_archiv
     replacements = dict(zip(old.tokens, new.tokens))
     pattern = re.compile("|".join(re.escape(token) for token in sorted(old.tokens, key=len, reverse=True)))
     changed = {}
-    for path, counts in SITES.items():
+    for path, counts in sites.items():
         before = files[path]
         actual = dict.fromkeys(old.tokens, 0)
 

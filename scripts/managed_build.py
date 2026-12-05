@@ -2836,7 +2836,7 @@ def _native_operator_projection(plan: dict[str, Any], home: Path, scratch: Path)
         with tarfile.open(fileobj=output) as archive:
             archive.extractall(scratch, filter="data")
     files = {}
-    for path in pin.SITES:
+    for path in pin.OPERATOR_SITES:
         target = scratch / path
         if target.resolve(strict=True) != target or not target.is_file():
             raise ManagedBuildError("operator recipe projection contains non-regular pin")
@@ -2845,7 +2845,7 @@ def _native_operator_projection(plan: dict[str, Any], home: Path, scratch: Path)
     old_archive = pin.download_archive(old.revision)
     revision = plan["operator_revision"]
     new_archive = old_archive if revision == old.revision else pin.download_archive(revision)
-    projected = pin.prepare(files, old_archive, revision, new_archive)
+    projected = pin.prepare_operator(files, old_archive, revision, new_archive)
     expected = pin.read_pin(projected)
     if (expected.revision, expected.release, expected.lock) != (
             revision, plan["operator_release_id"], plan["operator_lock_sha256"]):
