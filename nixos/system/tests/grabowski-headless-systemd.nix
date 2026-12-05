@@ -303,7 +303,7 @@ pkgs.testers.runNixOSTest {
   name = "heim-pc-grabowski-headless-systemd";
   globalTimeout = 2400;
 
-  nodes.machine = { pkgs, ... }: {
+  nodes.machine = { config, lib, pkgs, ... }: {
     imports = [
       ../modules/grabowski-production.nix
       ../modules/grabowski-broker-package.nix
@@ -325,6 +325,12 @@ pkgs.testers.runNixOSTest {
       createHome = true;
     };
     services.getty.autologinUser = null;
+    # Use the actual production rule and upstream PPD action definitions,
+    # without starting PPD or applying hardware-specific thermal settings.
+    security.polkit.enable = true;
+    security.polkit.extraConfig = (import ../modules/thermal-mitigation.nix {
+      inherit config lib pkgs;
+    }).security.polkit.extraConfig;
     # This VM has no physical Btrfs/Seagate partition. Use the SAME
     # virtualisation.fileSystems + fileSystems pattern as the existing
     # firstboot-credentials VM test: otherwise the NixOS test driver discards
@@ -373,7 +379,7 @@ pkgs.testers.runNixOSTest {
     virtualisation.memorySize = 4096;
     virtualisation.cores = 2;
     documentation.enable = false;
-    environment.systemPackages = [ pkgs.coreutils pkgs.shadow pkgs.gnugrep ];
+    environment.systemPackages = [ pkgs.coreutils pkgs.shadow pkgs.gnugrep pkgs.power-profiles-daemon ];
   };
 
   testScript = ''
@@ -422,6 +428,27 @@ pkgs.testers.runNixOSTest {
         machine.succeed("test $(stat -c %U /run/grabowski/privileged-broker.sock) = root")
         machine.succeed("test $(stat -c %G /run/grabowski/privileged-broker.sock) = grabowski")
         machine.fail("id -nG alex | grep -qw grabowski")
+    with subtest("headless service can hold only the transient power profile permission"):
+        machine.succeed("systemctl start polkit.service")
+        hold = "org.freedesktop.UPower.PowerProfiles.hold-profile"
+        check = "${pkgs.polkit.bin}/bin/pkcheck --action-id "
+        pid = machine.succeed("systemctl show -P MainPID grabowski-operator.service").strip()
+        assert pid.isdigit() and int(pid) > 1
+        machine.succeed("test $(systemctl show -P NoNewPrivileges grabowski-operator.service) = yes")
+        machine.succeed(check + hold + " --process " + pid)
+        for action in ("switch-profile", "configure-action", "configure-battery-aware"):
+            code, output = machine.execute(
+                check + "org.freedesktop.UPower.PowerProfiles." + action + " --process " + pid
+            )
+            assert code == 1, (action, code, output)
+        # A separate system unit with the same UID and sandbox flag has no
+        # active desktop seat and must not inherit the operator's grant.
+        machine.succeed(
+            "systemd-run --wait --collect --property=User=alex "
+            "--property=NoNewPrivileges=yes --pipe "
+            "${pkgs.bash}/bin/bash -c '"
+            + check + hold + " --process $$; test $? = 1'"
+        )
     with subtest("packaged Grabowski job retention runs under real systemd sandbox"):
         # Real VM: test the pinned executable and root provisioning under
         # ProtectHome, not a bypass through the developer checkout.

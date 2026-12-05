@@ -12,6 +12,19 @@ in
   # mixed-load thermal reserve still requires monitoring.
   boot.kernelModules = [ "nct6775" ];
 
+  # Permit only lifetime-bound PPD holds from the real headless system
+  # service. Do not grant permanent profile changes, configuration changes,
+  # or permissions to other processes running under the same UID.
+  security.polkit.extraConfig = ''
+    polkit.addRule(function(action, subject) {
+      if (action.id === "org.freedesktop.UPower.PowerProfiles.hold-profile" &&
+          subject.system_unit === "grabowski-operator.service" &&
+          subject.no_new_privileges === true) {
+        return polkit.Result.YES;
+      }
+    });
+  '';
+
   systemd.services.heim-pc-thermal-mitigation = {
     description = "Apply measured Heim-PC CPU and automatic fan mitigation";
     wantedBy = [ "multi-user.target" ];
