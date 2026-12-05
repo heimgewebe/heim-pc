@@ -145,15 +145,58 @@ class NativeReleaseTests(unittest.TestCase):
                  patch.object(release, "TRIAL_GC_ROOT", pin), \
                  patch.object(release, "trusted_regular", side_effect=lambda path, **kw: path.read_bytes()), \
                  patch.object(release, "selected_package", return_value=serving), \
-                 patch.object(release, "manager", side_effect=lambda c, *args, **kw: events.append(args)), \
+                 patch.object(release, "manager", side_effect=lambda c, *args, **kw: "active" if args[0] == "show" else events.append(args)), \
+                 patch.object(release, "assert_serving", side_effect=RuntimeError("trial still serving")), \
                  patch.object(release, "health", side_effect=lambda c, p: events.append(("health", p))), \
                  patch.object(release, "release_trial_pin", side_effect=lambda: events.append(("unpin",))):
                 self.assertFalse(release.reconcile_trial({}, 123, invocation="b" * 32))
                 self.assertTrue(trial.exists())
                 self.assertTrue(release.reconcile_trial({}, 123))
             self.assertFalse(trial.exists())
-            self.assertEqual(events, [("daemon-reload",), ("restart", release.UNIT),
+            self.assertEqual(events, [("daemon-reload",), ("--job-mode=fail", "try-restart", release.UNIT),
                                       ("health", serving), ("unpin",)])
+
+    def test_restore_committed_preserves_stopped_service(self):
+        with patch.object(release, "manager", side_effect=[None, "inactive"]) as manager, \
+             patch.object(release, "health") as health:
+            release.restore_committed_service({}, 123)
+        self.assertEqual([call.args[1] for call in manager.call_args_list],
+                         ["daemon-reload", "show"])
+        health.assert_not_called()
+
+    def test_restore_committed_restarts_failed_trial_not_healthy_service(self):
+        for state in ("failed", "active"):
+            with self.subTest(state=state):
+                package = Path("/nix/store/committed")
+                with patch.object(release, "manager", side_effect=[None, state] + ([None] if state == "failed" else []) + ["active"]) as manager, \
+                     patch.object(release, "selected_package", return_value=package), \
+                     patch.object(release, "assert_serving"), patch.object(release, "health") as health:
+                    release.restore_committed_service({}, 123)
+                self.assertEqual(any("restart" in call.args for call in manager.call_args_list),
+                                 state == "failed")
+                health.assert_called_once_with({}, package)
+
+    def test_cleanup_waits_for_shared_lock_only_while_system_running(self):
+        for state in (b"running", b"stopping"):
+            with self.subTest(state=state):
+                with patch.object(release, "invocation_id", return_value="a" * 32), \
+                     patch.object(release, "trial_pending", return_value=True), \
+                     patch.object(release.subprocess, "run", return_value=type("Result", (), {"stdout": state})()), \
+                     patch.object(release, "activation_lock", return_value=nullcontext(123)) as lock, \
+                     patch.object(release, "reconcile_trial") as reconcile:
+                    release.cleanup({"systemctl": "/run/current-system/sw/bin/systemctl"})
+                if state == b"running":
+                    lock.assert_called_once_with(wait=True)
+                    reconcile.assert_called_once()
+                else:
+                    lock.assert_not_called()
+                    reconcile.assert_not_called()
+
+    def test_periodic_work_reports_pending_trial(self):
+        with patch.object(release.os, "geteuid", return_value=1000), \
+             patch.object(release, "trial_pending", return_value=True):
+            with self.assertRaisesRegex(RuntimeError, "trial pending"):
+                release.active_command({}, "snapshot")
 
     def test_rollback_uses_native_previous_generation_after_trial(self):
         events, state, _, candidate = self.transaction(rollback=True)

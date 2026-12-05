@@ -243,14 +243,14 @@ def expected_package(config: dict) -> Path:
 
 
 @contextmanager
-def activation_lock():
+def activation_lock(*, wait: bool = False):
     # Same kernel lock as native Day2, not a second application lease store.
     fd = os.open(LOCK, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o600:
             raise ValueError("native activation lock is unsafe")
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
         yield fd
     finally:
         os.close(fd)
@@ -290,6 +290,30 @@ def release_trial_pin() -> None:
     TRIAL_GC_ROOT.unlink()
 
 
+def restore_committed_service(config: dict, lock_fd: int) -> None:
+    # Reload first so an interrupted drop-in removal cannot leave PID 1
+    # selecting an uncommitted candidate. Preserve an explicit service stop.
+    manager(config, "daemon-reload", lock_fd=lock_fd)
+    state = manager(config, "show", UNIT, "--property=ActiveState", "--value")
+    if state == "inactive":
+        return
+    if state == "deactivating":
+        raise RuntimeError("operator stop still in progress; retain trial GC root")
+    package = selected_package(config)
+    if state == "failed":
+        manager(config, "--job-mode=fail", "restart", UNIT, lock_fd=lock_fd)
+    else:
+        try:
+            assert_serving(config, package)
+        except (OSError, RuntimeError):
+            # Unlike restart, this does not start a service stopped since
+            # the preceding state observation.
+            manager(config, "--job-mode=fail", "try-restart", UNIT, lock_fd=lock_fd)
+    if manager(config, "show", UNIT, "--property=ActiveState", "--value") == "inactive":
+        return
+    health(config, package)
+
+
 def reconcile_trial(config: dict, lock_fd: int, *, invocation: str | None = None,
                     restart: bool = True) -> bool:
     # Called only while owning the same kernel lock as all normal mutations.
@@ -309,9 +333,7 @@ def reconcile_trial(config: dict, lock_fd: int, *, invocation: str | None = None
     # During shutdown /run will disappear and the profile selects the next
     # boot. Do not start a service against an in-progress shutdown.
     if restart:
-        manager(config, "daemon-reload", lock_fd=lock_fd)
-        manager(config, "restart", UNIT, lock_fd=lock_fd)
-        health(config, selected_package(config))
+        restore_committed_service(config, lock_fd)
         release_trial_pin()
     return True
 
@@ -395,7 +417,7 @@ def activate(config: dict, mode: str) -> dict:
         write_dropin(TRIAL, dropin(candidate, Path(config["rebind"]), invocation=invocation))
         try:
             manager(config, "daemon-reload", lock_fd=lock_fd)
-            manager(config, "restart", UNIT, lock_fd=lock_fd)
+            manager(config, "--job-mode=fail", "try-restart", UNIT, lock_fd=lock_fd)
             health(config, candidate)
             if approved_system() != system:
                 raise RuntimeError("system generation changed during application trial")
@@ -424,9 +446,7 @@ def activate(config: dict, mode: str) -> dict:
             if profile_state() != (prior_generation, serving):
                 raise RuntimeError("native application rollback profile not verified")
             remove_trial(invocation)
-            manager(config, "daemon-reload", lock_fd=lock_fd)
-            manager(config, "restart", UNIT, lock_fd=lock_fd)
-            health(config, serving)
+            restore_committed_service(config, lock_fd)
             release_trial_pin()
             raise
         # Profile and serving identity are already committed. A failed GC
@@ -445,11 +465,16 @@ def cleanup(config: dict) -> None:
     invocation = invocation_id()
     if not trial_pending():
         return
-    with activation_lock() as lock_fd:
-        state = subprocess.run([config["systemctl"], "--system", "is-system-running"],
-                               env=ENV, capture_output=True, timeout=10, check=False)
-        reconcile_trial(config, lock_fd, invocation=invocation,
-                        restart=state.stdout.strip() in {b"running", b"degraded"})
+    state = subprocess.run([config["systemctl"], "--system", "is-system-running"],
+                           env=ENV, capture_output=True, timeout=10, check=False)
+    if state.stdout.strip() not in {b"running", b"degraded"}:
+        # /run is discarded on shutdown. Do not wait on a system switch
+        # or queue an operator start while PID 1 is stopping services.
+        return
+    # Day2 checks the same pending trial paths under this lock before
+    # switching the system. Waiting here cannot deadlock with a Day2 switch.
+    with activation_lock(wait=True) as lock_fd:
+        reconcile_trial(config, lock_fd, invocation=invocation)
 
 
 def generator(config: dict, normal: Path) -> None:
@@ -475,8 +500,8 @@ def active_command(config: dict, operation: str) -> None:
         raise PermissionError("active application jobs must run unprivileged")
     # Trial health is handled by the release service; periodic jobs must not
     # publish trial state or start work against a not-yet-serving package.
-    if TRIAL.exists() or TRIAL.is_symlink():
-        return
+    if trial_pending():
+        raise RuntimeError("native release trial pending; periodic work deferred")
     package = selected_package(config)
     assert_serving(config, package)
     meta = compatible(package, Path(config["base"]))
