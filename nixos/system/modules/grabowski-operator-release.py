@@ -1,0 +1,486 @@
+#!/usr/bin/env python3
+"""Native Grabowski application releases: one Nix profile, one systemd unit.
+
+Only the root-owned NixOS recipe may derive an update candidate. No caller
+path, writable checkout, build receipt or candidate Python is root authority.
+A runtime-only drop-in trials the new package before committing its profile.
+The existing rootbroker, ingress rebind and authenticated snapshot observer
+remain responsible for peer authority and health. No second release registry.
+"""
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import stat
+import subprocess
+import sys
+import tempfile
+from contextlib import contextmanager
+
+PROFILE = Path("/nix/var/nix/profiles/grabowski-operator")
+TRIAL = Path("/run/systemd/system/grabowski-operator.service.d/99-native-release-trial.conf")
+LOCK = Path("/run/lock/heim-pc-nixos-activation.lock")
+UNIT = "grabowski-operator.service"
+STORE = Path("/nix/store")
+PACKAGE = re.compile(r"[0-9a-z]{32}-grabowski-operator-([0-9a-f]{8})\Z")
+GENERATION = re.compile(r"grabowski-operator-([1-9][0-9]*)-link\Z")
+REVISION = re.compile(r"[0-9a-f]{40}\Z")
+SHA256 = re.compile(r"[0-9a-f]{64}\Z")
+MANIFEST = "share/grabowski/nixos-integrity-manifest.json"
+RELEASE = "share/grabowski/nixos-release.json"
+SCHEMA = "lib/python3.12/site-packages/grabowski_runtime_contract.py"
+ALEX = "/home/alex"
+ENV = {"PATH": "/run/current-system/sw/bin", "LANG": "C", "LC_ALL": "C",
+       "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "HOME": "/root"}
+
+
+def trusted_regular(path: Path, *, uid: int = 0, maximum: int = 1024 * 1024) -> bytes:
+    info = path.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != uid
+            or info.st_mode & 0o022 or not 0 < info.st_size <= maximum):
+        raise ValueError("untrusted or oversized immutable release file")
+    return path.read_bytes()
+
+
+def trusted_directory(path: Path, *, uid: int = 0) -> None:
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid or info.st_mode & 0o022:
+        raise ValueError("release directory is not owner-controlled")
+
+
+def package_identity(path: Path, *, store: Path = STORE, uid: int = 0) -> dict:
+    match = PACKAGE.fullmatch(path.name)
+    if path.parent != store or path.resolve(strict=True) != path or match is None:
+        raise ValueError("not a direct immutable Grabowski operator package")
+    trusted_directory(path, uid=uid)
+    manifest = json.loads(trusted_regular(path / MANIFEST, uid=uid))
+    release = json.loads(trusted_regular(path / RELEASE, uid=uid, maximum=4096))
+    revision = release.get("source_revision")
+    release_id = release.get("release_id")
+    lock = release.get("runtime_lock_sha256")
+    contract = manifest.get("entrypoint_contract_sha256")
+    if (not isinstance(revision, str) or not REVISION.fullmatch(revision)
+            or revision[:8] != match.group(1)
+            or not isinstance(lock, str) or not SHA256.fullmatch(lock)
+            or not isinstance(contract, str) or not SHA256.fullmatch(contract)
+            or release_id != f"{revision[:8]}-nixos-lock{lock[:12]}-contract{contract[:12]}"
+            or release.get("schema_version") != 1
+            or release.get("entrypoint") != "bin/grabowski-operator"
+            or release.get("transport") != "streamable-http"
+            or release.get("host") != "127.0.0.1" or release.get("port") != 18181
+            or manifest.get("schema_version") != 1
+            or manifest.get("kind") != "grabowski-nixos-immutable-runtime-integrity"
+            or manifest.get("repo_head") != revision
+            or manifest.get("release_id") != release_id
+            or manifest.get("runtime_lock_sha256") != lock):
+        raise ValueError("immutable package release binding invalid")
+    return {"revision": revision, "release_id": release_id,
+            "abi": (lock, contract, hashlib.sha256(
+                trusted_regular(path / SCHEMA, uid=uid)).hexdigest())}
+
+
+def compatible(path: Path, base: Path, *, store: Path = STORE, uid: int = 0) -> dict:
+    candidate = package_identity(path, store=store, uid=uid)
+    if candidate["abi"] != package_identity(base, store=store, uid=uid)["abi"]:
+        raise ValueError("application changes the system-owned runtime ABI; use a system release")
+    return candidate
+
+
+def generation_target(link: Path, *, uid: int = 0) -> Path:
+    info = link.lstat()
+    if not stat.S_ISLNK(info.st_mode) or info.st_uid != uid or not GENERATION.fullmatch(link.name):
+        raise ValueError("invalid native release generation link")
+    target = Path(os.readlink(link))
+    if not target.is_absolute():
+        raise ValueError("native release generation target is not absolute")
+    return target
+
+
+def profile_state(profile: Path = PROFILE, *, uid: int = 0) -> tuple[int, Path] | None:
+    trusted_directory(profile.parent, uid=uid)
+    try:
+        info = profile.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISLNK(info.st_mode) or info.st_uid != uid:
+        raise ValueError("native release profile is not root-controlled")
+    name = os.readlink(profile)
+    match = GENERATION.fullmatch(name)
+    if match is None:
+        raise ValueError("native release profile does not select a generation")
+    return int(match.group(1)), generation_target(profile.parent / name, uid=uid)
+
+
+def previous_generation(profile: Path, current: int, *, uid: int = 0) -> tuple[int, Path]:
+    generations = [(int(m.group(1)), p) for p in profile.parent.iterdir()
+                   if (m := GENERATION.fullmatch(p.name)) and int(m.group(1)) < current]
+    if not generations:
+        raise ValueError("no prior application generation")
+    number, path = max(generations)
+    return number, generation_target(path, uid=uid)
+
+
+def dropin(package: Path, rebind: Path, *, invocation: str | None = None) -> str:
+    if package.parent != STORE or not PACKAGE.fullmatch(package.name):
+        raise ValueError("invalid package for systemd ExecStart")
+    if not str(rebind).startswith("/nix/store/") or any(c.isspace() for c in str(rebind)):
+        raise ValueError("ingress rebind must be immutable")
+    marker = "" if invocation is None else "# invocation " + invocation + "\n"
+    return (marker + "[Service]\nExecStart=\n"
+            f"ExecStart={package}/bin/grabowski-operator\nExecStartPost=\n"
+            f"ExecStartPost={package}/bin/python3 -I -B {rebind} {package}/{MANIFEST}\n")
+
+
+def write_dropin(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
+    trusted_directory(path.parent)
+    fd, temporary = tempfile.mkstemp(prefix=".native-release-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(content)
+            stream.flush()
+            os.fchmod(stream.fileno(), 0o644)
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def run(config: dict, argv: list[str], *, timeout: int | None = 60,
+        cwd: Path = Path("/"), env: dict | None = None, lock_fd: int | None = None) -> str:
+    result = subprocess.run(argv, cwd=cwd, env=ENV if env is None else env,
+                            capture_output=True, timeout=timeout, check=False,
+                            pass_fds=() if lock_fd is None else (lock_fd,))
+    if result.returncode or len(result.stdout) > 1024 * 1024:
+        raise RuntimeError(f"native release command failed: {Path(argv[0]).name} ({result.returncode})")
+    return result.stdout.decode("utf-8", "strict").strip()
+
+
+def manager(config: dict, *args: str, lock_fd: int | None = None) -> str:
+    # PID 1 owns start/stop completion. Do not time out a restart client and
+    # then assume the native transaction has stopped.
+    return run(config, [config["systemctl"], "--system", *args], timeout=None, lock_fd=lock_fd)
+
+
+def selected_package(config: dict) -> Path:
+    # The existing Rootbroker adapter already parses the exact effective
+    # manager ExecStart, including immutable package identity.
+    adapter = runpy.run_path(config["unit_authority"])
+    entry = Path(adapter["expected_operator_argv"]()[0])
+    package = entry.parent.parent
+    compatible(package, Path(config["base"]))
+    return package
+
+
+def assert_serving(config: dict, package: Path) -> None:
+    if selected_package(config) != package or manager(config, "is-active", UNIT) != "active":
+        raise RuntimeError("native manager is not serving the selected package")
+    pid = int(manager(config, "show", UNIT, "--property=MainPID", "--value"))
+    expected = runpy.run_path(config["unit_authority"])["expected_operator_argv"]()
+    if pid <= 0 or Path(f"/proc/{pid}/cmdline").read_bytes().rstrip(b"\x00").split(b"\x00") != [os.fsencode(arg) for arg in expected]:
+        raise RuntimeError("serving MainPID is not the selected immutable entrypoint")
+
+
+def observe_main(config: dict, env: dict) -> str:
+    output = run(config, [config["git"], "ls-remote", "--exit-code", "--refs",
+                          "https://github.com/heimgewebe/grabowski.git", "refs/heads/main"],
+                 env=env)
+    revision, sep, ref = output.partition("\t")
+    if not sep or ref != "refs/heads/main" or not REVISION.fullmatch(revision):
+        raise ValueError("protected upstream main observation invalid")
+    return revision
+
+
+def expected_package(config: dict) -> Path:
+    # Reuse the two-file source projection in the root-owned NixOS recipe.
+    # Evaluate the derivation only; never build or execute candidate code as
+    # root, or trust a user-supplied receipt/path as activation authority.
+    recipe = Path(config["recipe"])
+    sys.path.insert(0, str(recipe))
+    try:
+        import grabowski_source_pin as pin
+    finally:
+        sys.path.pop(0)
+    files = {path: trusted_regular(recipe / path).decode("utf-8") for path in pin.OPERATOR_SITES}
+    old = pin.read_pin(files)
+    with tempfile.TemporaryDirectory(prefix="grabowski-release-") as directory:
+        root = Path(directory)
+        env = {**ENV, "HOME": directory, "SSL_CERT_FILE": config["ca_file"],
+               "GIT_SSL_CAINFO": config["ca_file"]}
+        revision = observe_main(config, env)
+        old_archive = pin.download_archive(old.revision)
+        new_archive = old_archive if revision == old.revision else pin.download_archive(revision)
+        changed = pin.prepare_operator(files, old_archive, revision, new_archive)
+        for path, content in changed.items():
+            dest = root / path
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(content, encoding="utf-8")
+        expression = root / "default.nix"
+        expression.write_bytes(trusted_regular(recipe / "default.nix"))
+        argv = [config["nix"], "--store", "daemon", "eval", "--raw",
+                "--option", "allow-import-from-derivation", "false",
+                "--option", "accept-flake-config", "false", "--file", str(expression)]
+        package = Path(run(config, [*argv, "outPath"], timeout=180, env=env))
+        drv = run(config, [*argv, "drvPath"], timeout=180, env=env)
+        info = json.loads(run(config, [config["nix"], "--store", "daemon",
+                                        "path-info", "--json", str(package)], env=env))
+        row = info.get(str(package), {})
+        if row.get("deriver") != drv or row.get("ultimate") is not True:
+            raise ValueError("expected local Nix derivation is not realized")
+        if compatible(package, Path(config["base"]))["revision"] != revision:
+            raise ValueError("realized package does not match protected main")
+        if observe_main(config, env) != revision:
+            raise ValueError("protected main advanced during candidate verification")
+        return package
+
+
+@contextmanager
+def activation_lock():
+    # Same kernel lock as native Day2, not a second application lease store.
+    fd = os.open(LOCK, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o600:
+            raise ValueError("native activation lock is unsafe")
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def invocation_id() -> str:
+    value = os.environ.get("INVOCATION_ID", "")
+    if not re.fullmatch(r"[0-9a-f]{32}", value):
+        raise ValueError("release activation requires a native systemd invocation")
+    return value
+
+
+def remove_trial(invocation: str) -> bool:
+    try:
+        content = trusted_regular(TRIAL, maximum=4096).decode("utf-8")
+    except FileNotFoundError:
+        return False
+    if not content.startswith("# invocation " + invocation + "\n"):
+        return False
+    TRIAL.unlink()
+    return True
+
+
+def profile_command(config: dict, *args: str, lock_fd: int) -> str:
+    return run(config, [config["nix_env"], "--profile", str(PROFILE), *args], timeout=None, lock_fd=lock_fd)
+
+
+def pin_trial_candidate(config: dict, candidate: Path, gc_root: Path) -> None:
+    run(config, [config["nix_store"], "--realise", str(candidate), "--add-root",
+                 str(gc_root), "--option", "substitute", "false",
+                 "--option", "max-jobs", "0", "--option", "builders", ""], timeout=60)
+    if gc_root.resolve(strict=True) != candidate or gc_root.lstat().st_uid != 0:
+        raise RuntimeError("native trial GC root did not bind the candidate")
+
+
+def health(config: dict, package: Path) -> None:
+    assert_serving(config, package)
+    meta = compatible(package, Path(config["base"]))
+    # Wait for the same MCP listener as the existing snapshot service.
+    run(config, [config["curl"], "--silent", "--show-error", "--output", "/dev/null",
+                 "--retry", "25", "--retry-delay", "1", "--retry-connrefused",
+                 "--retry-max-time", "40", "--connect-timeout", "2", "--max-time", "4",
+                 "http://127.0.0.1:18181/mcp"], timeout=45)
+    # The existing signed observer runs as the ordinary user, never root.
+    env = {**ENV, "HOME": ALEX, "XDG_RUNTIME_DIR": "/run/user/1000",
+           "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/bus"}
+    output = run(config, [config["runuser"], "-u", "alex", "--",
+                          str(package / "bin/python3"), "-I", "-B", config["snapshot"],
+                          "--expected-release-id", meta["release_id"],
+                          "--runtime-manifest", str(package / MANIFEST), "--health-only"],
+                 timeout=90, env=env)
+    result = json.loads(output)
+    if result.get("state") != "renewed" or result.get("schema_contract_matches") is not True:
+        raise RuntimeError("authenticated candidate health check did not verify")
+    assert_serving(config, package)
+
+
+def approved_system() -> Path:
+    paths = [Path(p).resolve(strict=True) for p in (
+        "/run/current-system", "/run/booted-system", "/nix/var/nix/profiles/system",
+        "/nix/var/nix/profiles/system-profiles/heim-pc-approved")]
+    if len(set(paths)) != 1:
+        raise ValueError("application release requires a persistently approved booted system")
+    return paths[0]
+
+
+def activate(config: dict, mode: str) -> dict:
+    invocation = invocation_id()
+    with activation_lock() as lock_fd, tempfile.TemporaryDirectory(prefix="grabowski-release-root-", dir="/run") as directory:
+        system = approved_system()
+        base = Path(config["base"])
+        serving = selected_package(config)
+        assert_serving(config, serving)
+        if TRIAL.exists() or TRIAL.is_symlink():
+            raise RuntimeError("existing native trial must be reconciled")
+        candidate = expected_package(config) if mode == "update" else None
+        if candidate == serving:
+            return {"status": "already_current", "package": str(serving)}
+        current = profile_state()
+        if mode == "rollback" and (current is None or current[1] != serving):
+            raise ValueError("no serving application profile to roll back")
+        # Seed the normal profile from the actual trusted serving fallback.
+        # If a new system ABI invalidated an older profile, retain its history
+        # but use the active fallback as the safe rollback predecessor.
+        if current is None or current[1] != serving:
+            profile_command(config, "--set", str(serving), lock_fd=lock_fd)
+            current = profile_state()
+        if current is None or current[1] != serving:
+            raise RuntimeError("native profile baseline did not match the serving package")
+        prior_generation = current[0]
+        if mode == "update":
+            generation = None
+        else:
+            generation, candidate = previous_generation(PROFILE, prior_generation)
+            compatible(candidate, base)
+        if candidate == serving:
+            return {"status": "already_current", "package": str(serving)}
+        # Pin the already-realized candidate through the trial, even if its
+        # unprivileged build root is concurrently cleaned. No builds/substitutes.
+        pin_trial_candidate(config, candidate, Path(directory) / "candidate")
+        write_dropin(TRIAL, dropin(candidate, Path(config["rebind"]), invocation=invocation))
+        try:
+            manager(config, "daemon-reload", lock_fd=lock_fd)
+            manager(config, "restart", UNIT, lock_fd=lock_fd)
+            health(config, candidate)
+            if approved_system() != system:
+                raise RuntimeError("system generation changed during application trial")
+            if mode == "update":
+                profile_command(config, "--set", str(candidate), lock_fd=lock_fd)
+            else:
+                profile_command(config, "--switch-generation", str(generation), lock_fd=lock_fd)
+            committed = profile_state()
+            if committed is None or committed[1] != candidate:
+                raise RuntimeError("native application profile commit did not match candidate")
+            if not remove_trial(invocation):
+                raise RuntimeError("native application trial changed unexpectedly")
+            manager(config, "daemon-reload", lock_fd=lock_fd)
+            assert_serving(config, candidate)
+            if approved_system() != system:
+                raise RuntimeError("system generation changed during application commit")
+            return {"status": "activated", "package": str(candidate),
+                    "previous": str(serving), "generation": committed[0],
+                    "system_closure": str(system), "system_generation_changed": False}
+        except BaseException:
+            observed = profile_state()
+            if observed is not None and observed[0] != prior_generation:
+                if observed[1] != candidate:
+                    raise RuntimeError("native application profile drift; refuse foreign rollback")
+                profile_command(config, "--switch-generation", str(prior_generation), lock_fd=lock_fd)
+            if profile_state() != (prior_generation, serving):
+                raise RuntimeError("native application rollback profile not verified")
+            remove_trial(invocation)
+            manager(config, "daemon-reload", lock_fd=lock_fd)
+            manager(config, "restart", UNIT, lock_fd=lock_fd)
+            health(config, serving)
+            raise
+
+
+def cleanup(config: dict) -> None:
+    # systemd runs this after interruption of the root executor too. A
+    # foreign invocation's trial is never removed. On reboot /run disappears
+    # and only the last committed profile is selected by the generator.
+    invocation = invocation_id()
+    if not TRIAL.exists():
+        return
+    with activation_lock() as lock_fd:
+        if remove_trial(invocation):
+            manager(config, "daemon-reload", lock_fd=lock_fd)
+            # Do not fight the manager's shutdown transaction.
+            state = subprocess.run([config["systemctl"], "--system", "is-system-running"],
+                                   env=ENV, capture_output=True, timeout=10, check=False)
+            if state.stdout.strip() in {b"running", b"degraded"}:
+                manager(config, "restart", UNIT, lock_fd=lock_fd)
+
+
+def generator(config: dict, normal: Path) -> None:
+    try:
+        current = profile_state()
+        if current is None:
+            return
+        package = current[1]
+        compatible(package, Path(config["base"]))
+    except (OSError, ValueError, KeyError) as exc:
+        # Keep the existing immutable system fallback on incompatible profile.
+        print("Grabowski native release profile unavailable; using system fallback: "
+              + type(exc).__name__, file=sys.stderr)
+        return
+    write_dropin(normal / (UNIT + ".d") / "50-native-release.conf",
+                 dropin(package, Path(config["rebind"])))
+
+
+def active_command(config: dict, operation: str) -> None:
+    # Existing unprivileged periodic jobs use the same actual manager-selected
+    # package as the operator. They do not gain any release-selection authority.
+    if os.geteuid() == 0:
+        raise PermissionError("active application jobs must run unprivileged")
+    # Trial health is handled by the release service; periodic jobs must not
+    # publish trial state or start work against a not-yet-serving package.
+    if TRIAL.exists():
+        return
+    package = selected_package(config)
+    assert_serving(config, package)
+    meta = compatible(package, Path(config["base"]))
+    maintain = str(package / "share/grabowski/tools/maintain_runtime_state.py")
+    commands = {
+        "snapshot": [config["snapshot"], "--expected-release-id", meta["release_id"],
+                     "--runtime-manifest", str(package / MANIFEST)],
+        "retention-provision": [maintain, "--provision-receipt-root"],
+        "retention": [maintain, "--periodic-apply", "--minimum-job-age-seconds",
+                      "86400", "--max-archive-jobs", "128"],
+        "ntfy": ["-m", "grabowski_ntfy_dispatch"],
+        "hygiene": [config["hygiene"], maintain],
+        "repoground": ["-m", "grabowski_repoground_post_merge",
+                       "--reconcile-audit-followups", "--reconcile-lookback-seconds", "25200"],
+        "bureau": ["-m", "grabowski_bureau_runtime_refresh_reconcile"],
+        "recovery": [config["recovery"]],
+    }
+    if operation not in commands:
+        raise ValueError("unknown application job")
+    executable = str(package / "bin/python3")
+    os.execve(executable, [executable, "-I", "-B", *commands[operation]],
+              {**os.environ, "PATH": str(package / "bin") + ":" + os.environ.get("PATH", "")})
+
+
+def main() -> int:
+    if len(sys.argv) < 3:
+        raise ValueError("missing immutable configuration and operation")
+    config_path = Path(sys.argv[1])
+    if config_path.parent != STORE or config_path.resolve(strict=True) != config_path:
+        raise ValueError("configuration is not an immutable store file")
+    config = json.loads(trusted_regular(config_path))
+    mode, args = sys.argv[2], sys.argv[3:]
+    if mode == "active" and len(args) == 1:
+        active_command(config, args[0])
+        return 0
+    if os.geteuid() != 0:
+        raise PermissionError("native profile selection requires root")
+    if mode == "generator" and len(args) == 3:
+        generator(config, Path(args[0]))
+    elif mode in {"update", "rollback"} and not args:
+        print(json.dumps(activate(config, mode), sort_keys=True))
+    elif mode == "cleanup" and not args:
+        cleanup(config)
+    else:
+        raise ValueError("invalid native release operation")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except Exception as exc:
+        # Never print provider output or private observer state.
+        print("Grabowski native application release failed: " + type(exc).__name__, file=sys.stderr)
+        raise SystemExit(1)

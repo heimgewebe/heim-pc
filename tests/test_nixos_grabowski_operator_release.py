@@ -1,0 +1,142 @@
+"""Exercise the native profile transaction without privileged production effects."""
+from __future__ import annotations
+
+import importlib.util
+import json
+from contextlib import ExitStack, nullcontext
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+SOURCE = Path(__file__).resolve().parents[1] / "nixos/system/modules/grabowski-operator-release.py"
+spec = importlib.util.spec_from_file_location("native_operator_release", SOURCE)
+assert spec is not None and spec.loader is not None
+release = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(release)
+
+
+class NativeReleaseTests(unittest.TestCase):
+    def fixture_package(self, store, short, lock="a" * 64):
+        revision = short + "0" * 32
+        contract = "b" * 64
+        package = store / ("0" * 32 + "-grabowski-operator-" + short)
+        rid = f"{short}-nixos-lock{lock[:12]}-contract{contract[:12]}"
+        meta = {"schema_version": 1, "source_revision": revision,
+                "release_id": rid, "runtime_lock_sha256": lock,
+                "entrypoint": "bin/grabowski-operator", "transport": "streamable-http",
+                "host": "127.0.0.1", "port": 18181}
+        manifest = {"schema_version": 1, "kind": "grabowski-nixos-immutable-runtime-integrity",
+                    "release_id": rid, "repo_head": revision,
+                    "runtime_lock_sha256": lock, "entrypoint_contract_sha256": contract}
+        for relative, content in ((release.MANIFEST, json.dumps(manifest)),
+                                  (release.RELEASE, json.dumps(meta)),
+                                  (release.SCHEMA, "schema = 1\n")):
+            path = package / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content)
+        return package
+
+    def test_application_abi_is_not_release_revision(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = Path(directory)
+            base = self.fixture_package(store, "01234567")
+            target = self.fixture_package(store, "89abcdef")
+            self.assertEqual(release.compatible(target, base, store=store, uid=base.stat().st_uid)["revision"],
+                             "89abcdef" + "0" * 32)
+            (target / release.SCHEMA).write_text("schema = 2\n")
+            with self.assertRaisesRegex(ValueError, "system-owned runtime ABI"):
+                release.compatible(target, base, store=store, uid=base.stat().st_uid)
+
+    def test_profile_only_selects_owner_controlled_native_generations(self):
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory)
+            uid = parent.stat().st_uid
+            profile = parent / "grabowski-operator"
+            self.assertIsNone(release.profile_state(profile, uid=uid))
+            first = parent / "grabowski-operator-1-link"
+            second = parent / "grabowski-operator-2-link"
+            first.symlink_to("/nix/store/first")
+            second.symlink_to("/nix/store/second")
+            profile.symlink_to(second.name)
+            self.assertEqual(release.profile_state(profile, uid=uid), (2, Path("/nix/store/second")))
+            self.assertEqual(release.previous_generation(profile, 2, uid=uid), (1, Path("/nix/store/first")))
+            profile.unlink()
+            profile.symlink_to("/tmp/foreign")
+            with self.assertRaises(ValueError):
+                release.profile_state(profile, uid=uid)
+
+    def test_dropin_retains_exact_rootbroker_peer_and_ingress_rebind(self):
+        package = Path("/nix/store/" + "0" * 32 + "-grabowski-operator-01234567")
+        result = release.dropin(package, Path("/nix/store/rebind.py"), invocation="a" * 32)
+        self.assertIn(f"ExecStart=\nExecStart={package}/bin/grabowski-operator\n", result)
+        self.assertIn(f"ExecStartPost=\nExecStartPost={package}/bin/python3 -I -B", result)
+        with self.assertRaises(ValueError):
+            release.dropin(Path("/tmp/foreign"), Path("/nix/store/rebind.py"))
+
+    def transaction(self, *, reject=False, rollback=False):
+        serving = Path("/nix/store/" + "0" * 32 + "-grabowski-operator-01234567")
+        candidate = Path("/nix/store/" + "1" * 32 + "-grabowski-operator-89abcdef")
+        system = Path("/nix/store/system")
+        config = {"base": str(serving), "rebind": "/nix/store/rebind.py"}
+        events = []
+        profile = [(2, serving)]
+        def profile_command(config, *args, **kwargs):
+            events.append(("profile", args))
+            profile[0] = (1, candidate) if rollback else (3, candidate)
+        def health(config, package):
+            events.append(("health", package))
+            if reject and package == candidate:
+                raise RuntimeError("trial rejected")
+        with tempfile.TemporaryDirectory() as temp:
+            with ExitStack() as stack:
+                mocks = {
+                    "invocation_id": lambda: "a" * 32,
+                    "activation_lock": lambda: nullcontext(123),
+                    "approved_system": lambda: system,
+                    "selected_package": lambda c: serving,
+                    "assert_serving": lambda *a: None,
+                    "profile_state": lambda: profile[0],
+                    "expected_package": lambda c: candidate,
+                    "previous_generation": lambda *a: (1, candidate),
+                    "compatible": lambda *a: {},
+                    "pin_trial_candidate": lambda *a: events.append(("pin", a[1])),
+                    "write_dropin": lambda *a: events.append(("trial",)),
+                    "remove_trial": lambda *a: True,
+                    "profile_command": profile_command,
+                    "manager": lambda c, *args, **kw: events.append(("manager", args)),
+                    "health": health,
+                }
+                stack.enter_context(patch.object(release, "TRIAL", Path(temp) / "trial"))
+                stack.enter_context(patch.object(release.tempfile, "TemporaryDirectory", lambda **kw: nullcontext(temp)))
+                for name, effect in mocks.items():
+                    stack.enter_context(patch.object(release, name, side_effect=effect))
+                if reject:
+                    with self.assertRaisesRegex(RuntimeError, "trial rejected"):
+                        release.activate(config, "update")
+                else:
+                    result = release.activate(config, "rollback" if rollback else "update")
+                    self.assertEqual(result["status"], "activated")
+                    self.assertFalse(result["system_generation_changed"])
+        return events, profile[0], serving, candidate
+
+    def test_commit_only_after_authenticated_candidate_health(self):
+        events, state, serving, candidate = self.transaction()
+        self.assertEqual(state, (3, candidate))
+        self.assertLess(events.index(("pin", candidate)), events.index(("trial",)))
+        self.assertLess(events.index(("health", candidate)), events.index(("profile", ("--set", str(candidate)))))
+
+    def test_failed_trial_does_not_change_profile_and_recovers_old_release(self):
+        events, state, serving, candidate = self.transaction(reject=True)
+        self.assertEqual(state, (2, serving))
+        self.assertNotIn("profile", [event[0] for event in events])
+        self.assertEqual(events[-1], ("health", serving))
+
+    def test_rollback_uses_native_previous_generation_after_trial(self):
+        events, state, _, candidate = self.transaction(rollback=True)
+        self.assertEqual(state, (1, candidate))
+        self.assertLess(events.index(("health", candidate)), events.index(("profile", ("--switch-generation", "1"))))
+
+
+if __name__ == "__main__":
+    unittest.main()

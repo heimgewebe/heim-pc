@@ -1241,6 +1241,12 @@ PY
           assert !(builtins.hasAttr "grabowski-runtime-retention" inactive.systemd.timers);
           assert !(builtins.hasAttr "grabowski-bureau-runtime-refresh" inactive.systemd.services);
           assert !(builtins.hasAttr "grabowski-bureau-runtime-refresh" inactive.systemd.timers);
+          assert !(builtins.hasAttr "grabowski-native-release" inactive.systemd.generators);
+          assert builtins.hasAttr "grabowski-native-release" proof.systemd.generators;
+          assert proof.systemd.services."grabowski-operator-release@".serviceConfig.User == "root";
+          assert proof.systemd.services."grabowski-operator-release@".serviceConfig.Type == "oneshot";
+          assert proof.systemd.services."grabowski-operator-release@".serviceConfig.TimeoutStopSec == "infinity";
+          assert proof.systemd.services."grabowski-operator-release@".wantedBy == [ ];
           assert refresh.User == "alex" && refresh.Group == "users";
           assert refresh.Type == "oneshot" && refresh.NoNewPrivileges;
           assert refresh.ProtectHome == "read-only" && refresh.ProtectSystem == "strict";
@@ -1248,8 +1254,7 @@ PY
             "/home/alex/.local/state/grabowski"
             "/home/alex/.local/state/bureau"
           ];
-          assert refresh.ExecStart ==
-            "${pinnedOperator}/bin/python3 -I -B -m grabowski_bureau_runtime_refresh_reconcile";
+          assert builtins.match "/nix/store/[0-9a-z]{32}-grabowski-native-release active bureau" refresh.ExecStart != null;
           assert refreshUnit.unitConfig.RequiresMountsFor == "/home/alex";
           assert refreshUnit.unitConfig.Requisite == "grabowski-operator.service";
           assert refreshUnit.unitConfig.ConditionPathExists == [
@@ -1271,8 +1276,7 @@ PY
           assert ntfyRetry.Type == "oneshot" && ntfyRetry.NoNewPrivileges;
           assert ntfyRetry.ProtectHome == "read-only" && ntfyRetry.ProtectSystem == "strict";
           assert ntfyRetry.ReadWritePaths == [ "/home/alex/.local/state/grabowski" ];
-          assert ntfyRetry.ExecStart ==
-            "${pinnedOperator}/bin/python3 -I -B -m grabowski_ntfy_dispatch";
+          assert builtins.match "/nix/store/[0-9a-z]{32}-grabowski-native-release active ntfy" ntfyRetry.ExecStart != null;
           assert ntfyRetryUnit.unitConfig.RequiresMountsFor == "/home/alex";
           assert ntfyRetryUnit.unitConfig.ConditionPathExists == "/home/alex/.config/grabowski/ntfy-topic";
           assert ntfyRetryUnit.wantedBy == [ ];
@@ -1285,10 +1289,8 @@ PY
           assert retention.SuccessExitStatus == "2";
           assert retention.ProtectHome == "read-only" && retention.ProtectSystem == "strict";
           assert retention.ReadWritePaths == [ "-/home/alex/.local/state/grabowski" ];
-          assert retention.ExecStartPre ==
-            "${pinnedOperator}/bin/python3 -I -B ${pinnedOperator}/share/grabowski/tools/maintain_runtime_state.py --provision-receipt-root";
-          assert retention.ExecStart ==
-            "${pinnedOperator}/bin/python3 -I -B ${pinnedOperator}/share/grabowski/tools/maintain_runtime_state.py --periodic-apply --minimum-job-age-seconds 86400 --max-archive-jobs 128";
+          assert builtins.match "/nix/store/[0-9a-z]{32}-grabowski-native-release active retention-provision" retention.ExecStartPre != null;
+          assert builtins.match "/nix/store/[0-9a-z]{32}-grabowski-native-release active retention" retention.ExecStart != null;
           assert builtins.elem "grabowski-operator.service" retentionUnit.after;
           assert builtins.elem "user@1000.service" retentionUnit.after;
           assert retentionTimer.wantedBy == [ "timers.target" ];
