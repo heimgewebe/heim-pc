@@ -106,6 +106,7 @@ in
       # Retention treats a missing jobs root as an error, even on a fresh host.
       "d /home/alex/.local/state/grabowski/jobs 0700 alex users -"
       "d /home/alex/.local/state/bureau 0700 alex users -"
+      "d /home/alex/.local/state/bureau/runtime-refresh 0700 alex users -"
       "d /home/alex/repos 0755 alex users -"
       "d /home/alex/grabowski-workspace 0700 alex users -"
       "d /home/alex/worktrees 0700 alex users -"
@@ -592,6 +593,62 @@ in
         AccuracySec = "5s";
         Persistent = true;
         Unit = "grabowski-repoground-post-merge-reconcile.service";
+      };
+    };
+
+    # The packaged reconciler observes and prepares native Bureau intents.
+    # All apply, release and closeout effects still cross the existing MCP
+    # authority boundary. Do not start a second operator or start an operator
+    # which was intentionally stopped.
+    systemd.services."grabowski-bureau-runtime-refresh" = lib.mkIf admit {
+      description = "Reconcile Bureau runtime refresh through native Grabowski";
+      after = [ "grabowski-operator.service" ];
+      unitConfig = {
+        Requisite = "grabowski-operator.service";
+        RequiresMountsFor = "/home/alex";
+        ConditionPathExists = [
+          "!/var/lib/grabowski/operator-blockade/operator-kill-switch"
+          "!/home/alex/.local/state/grabowski/operator-kill-switch"
+        ];
+      };
+      path = [ pkgs.coreutils pkgs.gh pkgs.git pkgs.openssh pkgs.bash pkgs.systemd ];
+      serviceConfig = {
+        Type = "oneshot";
+        User = "alex";
+        Group = "users";
+        WorkingDirectory = "/home/alex";
+        ExecStartPre = mcpListenerReady;
+        ExecStart = "${cfg.operatorPackage}/bin/python3 -I -B -m grabowski_bureau_runtime_refresh_reconcile";
+        Environment = [
+          "HOME=/home/alex"
+          "XDG_CACHE_HOME=/var/cache/grabowski-bureau-refresh"
+          "GH_PROMPT_DISABLED=1"
+          "GH_NO_UPDATE_NOTIFIER=1"
+          "PYTHONDONTWRITEBYTECODE=1"
+        ];
+        CacheDirectory = "grabowski-bureau-refresh";
+        CacheDirectoryMode = "0700";
+        TimeoutStartSec = "15min";
+        NoNewPrivileges = true;
+        PrivateTmp = true;
+        ProtectHome = "read-only";
+        ProtectSystem = "strict";
+        ReadWritePaths = [
+          "/home/alex/.local/state/grabowski"
+          "/home/alex/.local/state/bureau"
+        ];
+        RestrictAddressFamilies = [ "AF_UNIX" "AF_INET" "AF_INET6" ];
+        UMask = "0077";
+      };
+    };
+    systemd.timers."grabowski-bureau-runtime-refresh" = lib.mkIf admit {
+      description = "Periodically reconcile pending Bureau runtime refresh";
+      wantedBy = [ "timers.target" ];
+      timerConfig = {
+        OnActiveSec = "90s";
+        OnUnitInactiveSec = "2min";
+        AccuracySec = "15s";
+        Unit = "grabowski-bureau-runtime-refresh.service";
       };
     };
 

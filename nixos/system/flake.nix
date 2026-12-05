@@ -601,6 +601,9 @@
           } ''
             set -euo pipefail
             test -x ${operator}/bin/grabowski-operator
+            # Import only: bind the actual scheduler module to the pinned
+            # package, without running a reconciliation or any runtime effect.
+            ${operator}/bin/python3 -I -B -c 'from grabowski_bureau_runtime_refresh_reconcile import main; from mcp.client.streamable_http import streamablehttp_client; import filelock; assert callable(main) and callable(streamablehttp_client)'
             test -x ${broker}/bin/grabowski-privileged-broker
             test -x ${broker}/bin/grabowski-privileged-request
             # Bind the new unit's actual packaged executable and CLI flags,
@@ -1211,6 +1214,9 @@ PY
             policy = policyUnit.serviceConfig;
             broker = proof.systemd.services."grabowski-privileged-broker@".serviceConfig;
             operator = proof.systemd.services.grabowski-operator.serviceConfig;
+            refreshUnit = proof.systemd.services."grabowski-bureau-runtime-refresh";
+            refresh = refreshUnit.serviceConfig;
+            refreshTimer = proof.systemd.timers."grabowski-bureau-runtime-refresh";
             retentionUnit = proof.systemd.services."grabowski-runtime-retention";
             retention = retentionUnit.serviceConfig;
             retentionTimer = proof.systemd.timers."grabowski-runtime-retention";
@@ -1233,6 +1239,32 @@ PY
           assert !(builtins.hasAttr "grabowski-privileged-broker" inactive.systemd.sockets);
           assert !(builtins.hasAttr "grabowski-runtime-retention" inactive.systemd.services);
           assert !(builtins.hasAttr "grabowski-runtime-retention" inactive.systemd.timers);
+          assert !(builtins.hasAttr "grabowski-bureau-runtime-refresh" inactive.systemd.services);
+          assert !(builtins.hasAttr "grabowski-bureau-runtime-refresh" inactive.systemd.timers);
+          assert refresh.User == "alex" && refresh.Group == "users";
+          assert refresh.Type == "oneshot" && refresh.NoNewPrivileges;
+          assert refresh.ProtectHome == "read-only" && refresh.ProtectSystem == "strict";
+          assert refresh.ReadWritePaths == [
+            "/home/alex/.local/state/grabowski"
+            "/home/alex/.local/state/bureau"
+          ];
+          assert refresh.ExecStart ==
+            "${pinnedOperator}/bin/python3 -I -B -m grabowski_bureau_runtime_refresh_reconcile";
+          assert refreshUnit.unitConfig.RequiresMountsFor == "/home/alex";
+          assert refreshUnit.unitConfig.Requisite == "grabowski-operator.service";
+          assert refreshUnit.unitConfig.ConditionPathExists == [
+            "!/var/lib/grabowski/operator-blockade/operator-kill-switch"
+            "!/home/alex/.local/state/grabowski/operator-kill-switch"
+          ];
+          assert builtins.elem "grabowski-operator.service" refreshUnit.after;
+          assert !(builtins.elem "grabowski-operator.service" refreshUnit.wants);
+          assert refreshUnit.wantedBy == [ ];
+          assert refreshTimer.wantedBy == [ "timers.target" ];
+          assert refreshTimer.timerConfig.OnActiveSec == "90s";
+          assert refreshTimer.timerConfig.OnUnitInactiveSec == "2min";
+          assert refreshTimer.timerConfig.Unit == "grabowski-bureau-runtime-refresh.service";
+          assert builtins.elem "d /home/alex/.local/state/bureau/runtime-refresh 0700 alex users -"
+            proof.systemd.tmpfiles.rules;
           assert !(builtins.hasAttr "grabowski-ntfy-retry" inactive.systemd.services);
           assert !(builtins.hasAttr "grabowski-ntfy-retry" inactive.systemd.timers);
           assert ntfyRetry.User == "alex" && ntfyRetry.Group == "users";
