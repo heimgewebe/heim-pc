@@ -23,13 +23,15 @@ LEGACY_FAN_CURVES = {
 
 
 # Native Smart Fan IV curves verified on the physical workstation and
-# preferred by the user on 2026-12-03. Calibration (source 8) tracked
-# Tctl closely, about 11–12 °C lower; TSI0 is not a PWM source.
+# updated after the 2026-12-05 hardware trials. Calibration (source 8)
+# tracks Tctl about 11–12 °C lower; TSI0 is not a PWM source.
+# The fifth point is critical duty, not an ordinary interpolation point.
+# Full duty at source 72/73 °C was verified by a temporary lower-threshold test.
 FAN_CURVES = {
-    1: ((37_000, 47_000, 66_000, 73_000, 125_000), (102, 128, 153, 255, 255)),
-    2: ((37_000, 47_000, 66_000, 72_000, 125_000), (127, 153, 179, 255, 255)),
-    3: ((37_000, 47_000, 66_000, 73_000, 125_000), (102, 128, 153, 255, 255)),
-    4: ((37_000, 47_000, 66_000, 73_000, 125_000), (102, 128, 153, 255, 255)),
+    1: ((37_000, 66_000, 70_000, 72_000, 73_000), (102, 115, 153, 217, 255)),
+    2: ((37_000, 57_000, 66_000, 70_000, 72_000), (115, 140, 179, 217, 255)),
+    3: ((37_000, 66_000, 70_000, 72_000, 73_000), (102, 115, 153, 217, 255)),
+    4: ((37_000, 66_000, 70_000, 72_000, 73_000), (102, 115, 153, 217, 255)),
 }
 CURVE_FIELDS = tuple(
     f"auto_point{i}_{kind}" for kind in ("temp", "pwm") for i in range(1, 6)
@@ -60,11 +62,24 @@ def known_firmware(channel: int, snapshot: dict[str, str]) -> bool:
     # Do not silently override an unrelated or deliberately changed curve.
     if (set(snapshot) not in (set(FAN_FIELDS), {*FAN_FIELDS, "weight_temp_sel"})
             or snapshot["enable"] != "5" or snapshot["mode"] != "1"
-            or snapshot.get("weight_temp_sel", "0") != "0"
-            or snapshot["step_down_time"] != "800"):
+            or snapshot.get("weight_temp_sel", "0") != "0"):
         return False
     temps = tuple(int(snapshot[f"auto_point{i}_temp"]) for i in range(1, 6))
     duty = tuple(int(snapshot[f"auto_point{i}_pwm"]) for i in range(1, 6))
+    # Accept only exact previously managed curves, never arbitrary custom curves.
+    if snapshot["step_down_time"] == "4000":
+        if snapshot["temp_sel"] != "8":
+            return False
+        if channel == 2:
+            return (temps, duty) == ((37_000, 47_000, 66_000, 72_000, 125_000),
+                                     (127, 153, 179, 255, 255))
+        return (temps, duty) in (
+            ((37_000, 47_000, 66_000, 73_000, 125_000), (102, 128, 153, 255, 255)),
+            ((37_000, 47_000, 66_000, 73_000, 125_000), (102, 102, 115, 255, 255)),
+            ((37_000, 66_000, 70_000, 73_000, 125_000), (102, 115, 153, 255, 255)),
+        )
+    if snapshot["step_down_time"] != "800":
+        return False
     if channel == 2:
         return (snapshot["temp_sel"] == "8"
                 and temps in ((55_000, 70_000, 80_000, 100_000, 125_000),
