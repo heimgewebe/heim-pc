@@ -4525,6 +4525,13 @@ class NativeNixBuildTests(unittest.TestCase):
         self.assertIn("activation_authority", plan["does_not_establish"])
         self.assertIn("per_build_store_quota", plan["does_not_establish"])
 
+    def test_native_system_argv_preserves_legacy_minimal_projection(self):
+        plan = self.plan()
+        minimal = {key: plan[key] for key in ("source_ref", "source_revision",
+                                             "nix_executable", "out_link")}
+        self.assertEqual(managed_build._native_build_argv(minimal),
+                         managed_build._native_build_argv(plan))
+
     def test_native_plan_refuses_low_free_space_or_missing_policy(self):
         self._native_free_bytes.return_value = 1
         self.assertTrue(self.plan()["blocked"])

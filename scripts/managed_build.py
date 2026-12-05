@@ -2904,7 +2904,7 @@ def _native_build_argv(plan: dict[str, Any]) -> list[str]:
     source = ("git+" + NATIVE_NIX_REPOSITORY + "?ref=" +
               quote(plan["source_ref"], safe="") + "&rev=" + plan["source_revision"] +
               "&dir=nixos/system#" + NATIVE_NIX_TARGET)
-    if plan["target"] == NATIVE_OPERATOR_TARGET:
+    if plan.get("target", NATIVE_NIX_TARGET) == NATIVE_OPERATOR_TARGET:
         # Relative to the private Git-export projection; stable across readback.
         source = "path:.#" + NATIVE_OPERATOR_TARGET
     return [plan["nix_executable"], "--store", "daemon", "build",
