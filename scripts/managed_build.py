@@ -2693,6 +2693,8 @@ def execute_plan(
 NATIVE_NIX_PROFILE = "nixos-day2-native"
 NATIVE_NIX_REPOSITORY = "https://github.com/heimgewebe/heim-pc.git"
 NATIVE_NIX_TARGET = "nixosConfigurations.heim-pc-seagate-grabowski-headless-candidate.config.system.build.toplevel"
+NATIVE_OPERATOR_TARGET = "grabowski-operator-pinned"
+NATIVE_OPERATOR_REPOSITORY = "https://github.com/heimgewebe/grabowski.git"
 NATIVE_NIX_REVISION_RE = re.compile(r"[0-9a-f]{40}\Z")
 NATIVE_NIX_REF_RE = re.compile(r"refs/heads/(?:main|bureau/[A-Za-z0-9_-]+/[A-Za-z0-9_-]+)\Z")
 NATIVE_NIX_CLOSURE_RE = re.compile(r"/nix/store/[0-9a-z]{32}-nixos-system-heim-pc-[A-Za-z0-9._+-]+\Z")
@@ -2781,8 +2783,84 @@ def _native_free_bytes() -> int:
     return store.f_bavail * store.f_frsize
 
 
+def _native_operator_pin_module():
+    # Keep the existing standalone Cargo maintenance projection independent.
+    try:
+        from scripts import grabowski_source_pin
+    except ModuleNotFoundError:
+        try:
+            import grabowski_source_pin
+        except ModuleNotFoundError as exc:
+            raise ManagedBuildError(
+                "operator package mode requires the canonical repository managed_build.py entry"
+            ) from exc
+    return grabowski_source_pin
+
+
+def _native_operator_identity(source: dict[str, Any], home: Path) -> dict[str, str]:
+    if source["source_ref"] != "refs/heads/main":
+        raise ManagedBuildError("operator build requires observed Heim-PC main")
+    git = source["git_executable"]
+    env = _native_environment(home)
+    raw = _native_read([git, "ls-remote", "--exit-code", "--refs",
+                        NATIVE_OPERATOR_REPOSITORY, "refs/heads/main"], cwd=Path("/"), env=env)
+    fields = raw.decode("ascii").strip().split("\t")
+    if len(fields) != 2 or not NATIVE_NIX_REVISION_RE.fullmatch(fields[0]) or fields[1] != "refs/heads/main":
+        raise ManagedBuildError("operator upstream main observation invalid")
+    revision = fields[0]
+    pin = _native_operator_pin_module()
+    root = Path(source["repository_root"])
+    raw = _native_read([git, "-C", str(root), "show",
+                        source["source_revision"] + ":" + pin.OPERATOR], cwd=root, env=env)
+    old = pin.read_pin({pin.OPERATOR: raw.decode("utf-8")})
+    prefix = f"{old.revision[:8]}-nixos-lock{old.lock[:12]}-contract"
+    if not old.release.startswith(prefix) or not re.fullmatch(r"[0-9a-f]{12}", old.release[len(prefix):]):
+        raise ManagedBuildError("operator recipe release identity invalid")
+    return {"operator_revision": revision,
+            "operator_release_id": revision[:8] + old.release[8:],
+            "operator_lock_sha256": old.lock}
+
+
+def _native_operator_projection(plan: dict[str, Any], home: Path, scratch: Path) -> None:
+    """Prepare only the existing pinned package recipe; no Nix client runs here."""
+    import tarfile
+    pin = _native_operator_pin_module()
+    root = Path(plan["repository_root"])
+    with tempfile.TemporaryFile() as output:
+        subprocess.run([plan["git_executable"], "-C", str(root), "archive",
+                        plan["source_revision"]], cwd=root, env=_native_environment(home),
+                       stdout=output, check=True, timeout=60)
+        if output.tell() > pin.MAX_ARCHIVE_BYTES:
+            raise ManagedBuildError("operator recipe archive exceeds bound")
+        output.seek(0)
+        with tarfile.open(fileobj=output) as archive:
+            archive.extractall(scratch, filter="data")
+    files = {}
+    for path in pin.SITES:
+        target = scratch / path
+        if target.resolve(strict=True) != target or not target.is_file():
+            raise ManagedBuildError("operator recipe projection contains non-regular pin")
+        files[path] = target.read_text(encoding="utf-8")
+    old = pin.read_pin(files)
+    old_archive = pin.download_archive(old.revision)
+    revision = plan["operator_revision"]
+    new_archive = old_archive if revision == old.revision else pin.download_archive(revision)
+    projected = pin.prepare(files, old_archive, revision, new_archive)
+    expected = pin.read_pin(projected)
+    if (expected.revision, expected.release, expected.lock) != (
+            revision, plan["operator_release_id"], plan["operator_lock_sha256"]):
+        raise ManagedBuildError("operator projection identity changed")
+    for path, content in projected.items():
+        (scratch / path).write_text(content, encoding="utf-8")
+    # The source recipe was exported by exact commit, not local mutable files.
+    # Do not silently build a now-superseded upstream main.
+    if _native_operator_identity(plan, home) != {
+            key: plan[key] for key in ("operator_revision", "operator_release_id", "operator_lock_sha256")}:
+        raise ManagedBuildError("operator upstream main changed during projection")
+
+
 def native_nix_plan(policy: dict[str, Any], *, repo: Path, revision: str,
-                    ref: str, home: Path) -> dict[str, Any]:
+                    ref: str, home: Path, operator: bool = False) -> dict[str, Any]:
     reserve = policy.get("native_nix_minimum_free_bytes")
     if type(reserve) is not int or reserve < 1024**3:
         raise ManagedBuildError("native Nix minimum free-space policy is missing or invalid")
@@ -2794,7 +2872,9 @@ def native_nix_plan(policy: dict[str, Any], *, repo: Path, revision: str,
     nix = _native_system_executable("nix")
     identity = {"profile": NATIVE_NIX_PROFILE, **source,
                 "nix_executable": nix, "policy_sha256": _sha256_json(policy),
-                "target": NATIVE_NIX_TARGET}
+                "target": NATIVE_OPERATOR_TARGET if operator else NATIVE_NIX_TARGET}
+    if operator:
+        identity.update(_native_operator_identity(source, home))
     key = _sha256_json(identity)
     state = _expand_home(policy["state_root"], home) / "native-nix"
     root = Path(source["repository_root"])
@@ -2824,6 +2904,9 @@ def _native_build_argv(plan: dict[str, Any]) -> list[str]:
     source = ("git+" + NATIVE_NIX_REPOSITORY + "?ref=" +
               quote(plan["source_ref"], safe="") + "&rev=" + plan["source_revision"] +
               "&dir=nixos/system#" + NATIVE_NIX_TARGET)
+    if plan.get("target", NATIVE_NIX_TARGET) == NATIVE_OPERATOR_TARGET:
+        # Relative to the private Git-export projection; stable across readback.
+        source = "path:.#" + NATIVE_OPERATOR_TARGET
     return [plan["nix_executable"], "--store", "daemon", "build",
             "--no-update-lock-file", "--no-write-lock-file",
             "--option", "accept-flake-config", "false",
@@ -2843,11 +2926,28 @@ def _native_verify_closure(plan: dict[str, Any], home: Path) -> dict[str, Any]:
     if not link.is_symlink():
         raise ManagedBuildError("native Nix result GC link missing")
     closure = str(link.resolve(strict=True))
-    if not NATIVE_NIX_CLOSURE_RE.fullmatch(closure):
-        raise ManagedBuildError("native Nix returned a non-system closure")
-    revision_file = Path(closure) / "etc/heim-pc/source-revision"
-    if revision_file.read_text(encoding="utf-8").strip() != plan["source_revision"]:
-        raise ManagedBuildError("native Nix closure embedded revision mismatch")
+    package = plan["target"] == NATIVE_OPERATOR_TARGET
+    release = None
+    if package:
+        if not re.fullmatch(r"/nix/store/[0-9a-z]{32}-grabowski-operator-" + plan["operator_revision"][:8], closure):
+            raise ManagedBuildError("native Nix returned a non-operator package")
+        try:
+            release = json.loads(_native_store_file(
+                Path(closure) / "share/grabowski/nixos-release.json", Path("/nix/store")))
+        except (ValueError, TypeError) as exc:
+            raise ManagedBuildError("native operator release manifest invalid") from exc
+        if (not isinstance(release, dict)
+                or release.get("source_revision") != plan["operator_revision"]
+                or release.get("release_id") != plan["operator_release_id"]
+                or release.get("runtime_lock_sha256") != plan["operator_lock_sha256"]
+                or not (Path(closure) / "bin/grabowski-operator").is_file()):
+            raise ManagedBuildError("native operator package identity mismatch")
+    else:
+        if not NATIVE_NIX_CLOSURE_RE.fullmatch(closure):
+            raise ManagedBuildError("native Nix returned a non-system closure")
+        revision_file = Path(closure) / "etc/heim-pc/source-revision"
+        if revision_file.read_text(encoding="utf-8").strip() != plan["source_revision"]:
+            raise ManagedBuildError("native Nix closure embedded revision mismatch")
     raw = _native_read([plan["nix_executable"], "--store", "daemon", "path-info",
                         "--json", "--closure-size", closure],
                        cwd=Path("/"), env=_native_environment(home))
@@ -2862,8 +2962,11 @@ def _native_verify_closure(plan: dict[str, Any], home: Path) -> dict[str, Any]:
             raise ValueError("invalid closure size")
     except (ValueError, KeyError, TypeError) as exc:
         raise ManagedBuildError("native Nix closure readback invalid") from exc
-    return {"system_closure": closure, "nar_hash": nar_hash, "closure_size_bytes": closure_size,
-            "gc_root": str(link), "path_info_sha256": _sha256_json({"closure": closure, "narHash": nar_hash, "closureSize": closure_size})}
+    result = {"nar_hash": nar_hash, "closure_size_bytes": closure_size,
+              "gc_root": str(link), "path_info_sha256": _sha256_json({"closure": closure, "narHash": nar_hash, "closureSize": closure_size})}
+    if package:
+        return {**result, "package_path": closure, "release": release}
+    return {**result, "system_closure": closure}
 
 
 def _native_store_file(path: Path, store_root: Path) -> bytes:
@@ -2959,7 +3062,8 @@ def _native_build_inputs(plan: dict[str, Any], closure: dict[str, Any]) -> dict[
                 "observed_growth_headroom_ceiling_bytes", "runtime_limit_seconds",
             )},
         },
-        "day2_metadata": _native_closure_metadata(plan, closure["system_closure"]),
+        **({"operator_release": closure["release"]} if plan["target"] == NATIVE_OPERATOR_TARGET
+           else {"day2_metadata": _native_closure_metadata(plan, closure["system_closure"])}),
     }
 
 
@@ -3016,6 +3120,11 @@ def execute_native_nix(policy: dict[str, Any], plan: dict[str, Any], *, home: Pa
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
     fence = Path(plan["active_fence"])
     receipt_path = Path(plan["receipt"])
+    scratch = None
+    package = plan["target"] == NATIVE_OPERATOR_TARGET
+    receipt_kind = ("heim_pc.native_nix_operator_build_receipt" if package
+                    else "heim_pc.native_nix_build_receipt")
+    result_key = "package_path" if package else "system_closure"
     try:
         lock_info = os.fstat(fd)
         if not stat.S_ISREG(lock_info.st_mode) or lock_info.st_uid != os.getuid() or lock_info.st_mode & 0o077:
@@ -3025,7 +3134,8 @@ def execute_native_nix(policy: dict[str, Any], plan: dict[str, Any], *, home: Pa
         except BlockingIOError as exc:
             raise ManagedBuildError("native Nix build lifecycle is busy") from exc
         fresh = native_nix_plan(policy, repo=Path(plan["repository_root"]),
-                                revision=plan["source_revision"], ref=plan["source_ref"], home=home)
+                                revision=plan["source_revision"], ref=plan["source_ref"], home=home,
+                                **({"operator": True} if package else {}))
         if any(fresh[k] != plan[k] for k in fresh if k not in {"available_bytes", "blocked"}):
             raise ManagedBuildError("native Nix build identity drifted after planning")
         boot_id = _native_boot_id()
@@ -3040,10 +3150,13 @@ def execute_native_nix(policy: dict[str, Any], plan: dict[str, Any], *, home: Pa
             prior = _read_reconciliation_file(receipt_path)["payload"]
             bound_keys = ("identity_sha256", "source_revision", "source_ref", "source_authority",
                           "lock_sha256", "nix_executable", "policy_sha256", "target")
+            if package:
+                bound_keys += ("operator_revision", "operator_release_id", "operator_lock_sha256")
             version = prior.get("schema_version")
             if (any(prior.get(key) != plan[key] for key in bound_keys)
                     or type(version) is not int or version not in (1, 2)
-                    or prior.get("kind") != "heim_pc.native_nix_build_receipt"
+                    or prior.get("kind") != receipt_kind
+                    or (package and version != 2)
                     or prior.get("status") != "success"
                     or prior.get("activation_authorized") is not False
                     or prior.get("argv_sha256") != _sha256_json(_native_build_argv(plan))
@@ -3059,6 +3172,17 @@ def execute_native_nix(policy: dict[str, Any], plan: dict[str, Any], *, home: Pa
         link = Path(plan["out_link"])
         if link.exists() or link.is_symlink():
             raise ManagedBuildError("native Nix unreceipted GC root requires reconciliation")
+        cwd = Path("/")
+        if package:
+            # Use the same lock, admission, monitor and failure fence as system
+            # builds. Projection errors occur before the daemon effect.
+            scratch = tempfile.TemporaryDirectory(prefix="grabowski-operator-source-")
+            cwd = Path(scratch.name)
+            try:
+                _native_operator_projection(plan, home, cwd)
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                raise ManagedBuildError("native operator source projection failed") from exc
+            _native_space_check(plan, fresh["available_bytes"])
         incarnation = secrets.token_hex(32)
         _atomic_create_json(fence, {"schema_version": 1, "kind": "heim_pc.native_nix_active_fence",
                                    "identity_sha256": plan["identity_sha256"], "incarnation_id": incarnation,
@@ -3071,7 +3195,7 @@ def execute_native_nix(policy: dict[str, Any], plan: dict[str, Any], *, home: Pa
         argv = _native_build_argv(plan)
         try:
             with tempfile.TemporaryFile() as output:
-                process = subprocess.Popen(argv, cwd=Path("/"), env=_native_environment(home),
+                process = subprocess.Popen(argv, cwd=cwd, env=_native_environment(home),
                                            stdout=output, start_new_session=True)
                 deadline = time.monotonic() + plan["runtime_limit_seconds"]
                 while process.poll() is None:
@@ -3086,9 +3210,9 @@ def execute_native_nix(policy: dict[str, Any], plan: dict[str, Any], *, home: Pa
                 output.seek(0)
                 reported = output.read(4097).decode("utf-8").strip()
                 closure = _native_verify_closure(plan, home)
-                if reported != closure["system_closure"]:
+                if reported != closure[result_key]:
                     raise ManagedBuildError("native Nix stdout and GC-root closure disagree")
-            result = {"schema_version": 2, "kind": "heim_pc.native_nix_build_receipt",
+            result = {"schema_version": 2, "kind": receipt_kind,
                       "status": "success", "identity_sha256": plan["identity_sha256"],
                       "source_revision": plan["source_revision"], "source_ref": plan["source_ref"],
                       "source_authority": plan["source_authority"], "lock_sha256": plan["lock_sha256"],
@@ -3097,6 +3221,8 @@ def execute_native_nix(policy: dict[str, Any], plan: dict[str, Any], *, home: Pa
                       "incarnation_id": incarnation, "started_at": started, "finished_at": _utc_now(),
                       "closure": closure, "available_bytes_before": initial, "available_bytes_after": _native_free_bytes(),
                       "native_build_inputs": _native_build_inputs(plan, closure),
+                      **({key: plan[key] for key in ("operator_revision", "operator_release_id", "operator_lock_sha256")}
+                         if package else {}),
                       "activation_authorized": False,
                       "does_not_establish": [*plan["does_not_establish"], "server_task_lease_binding",
                                              "canonical_day2_build_receipt"]}
@@ -3112,7 +3238,11 @@ def execute_native_nix(policy: dict[str, Any], plan: dict[str, Any], *, home: Pa
             # quiescence. Never auto-delete store objects or result roots.
             raise
     finally:
-        os.close(fd)
+        try:
+            if scratch is not None:
+                scratch.cleanup()
+        finally:
+            os.close(fd)
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -3120,11 +3250,12 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--policy", type=Path, default=DEFAULT_POLICY_PATH)
     subparsers = parser.add_subparsers(dest="operation", required=True)
 
-    native = subparsers.add_parser("native-nix", help="plan or realize the fixed native Day2 system closure")
+    native = subparsers.add_parser("native-nix", help="plan or realize the fixed native Day2 system or operator package")
     native.add_argument("--repo", type=Path, required=True)
     native.add_argument("--revision", required=True)
     native.add_argument("--ref", required=True)
     native.add_argument("--dry-run", action="store_true")
+    native.add_argument("--operator", action="store_true", help="build only the independent operator package (repository entrypoint)")
 
     plan = subparsers.add_parser("plan", help="emit a read-only managed-build plan")
     plan.add_argument("--repo", type=Path, required=True)
@@ -3223,7 +3354,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         policy = load_policy(args.policy)
         home = Path(os.environ.get("HOME", "~")).expanduser().resolve()
         if args.operation == "native-nix":
-            plan = native_nix_plan(policy, repo=args.repo, revision=args.revision, ref=args.ref, home=home)
+            plan = native_nix_plan(policy, repo=args.repo, revision=args.revision, ref=args.ref, home=home,
+                                   **({"operator": True} if args.operator else {}))
             if args.dry_run:
                 print(json.dumps(plan, indent=2, sort_keys=True))
                 return 3 if plan["blocked"] else 0
