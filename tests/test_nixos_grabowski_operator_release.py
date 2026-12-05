@@ -117,9 +117,11 @@ class NativeReleaseTests(unittest.TestCase):
                 release.write_dropin(link / "trial.conf", "[Service]\n")
             self.assertFalse((writable / "trial.conf").exists())
 
-    def transaction(self, *, reject=False, rollback=False, post_commit_reject=False, existing_candidate=False, failed_operator=False):
+    def transaction(self, *, reject=False, rollback=False, post_commit_reject=False, existing_candidate=False, failed_operator=False, same_candidate=False):
         serving = Path("/nix/store/" + "0" * 32 + "-grabowski-operator-01234567")
         candidate = Path("/nix/store/" + "1" * 32 + "-grabowski-operator-89abcdef")
+        if same_candidate:
+            candidate = serving
         system = Path("/nix/store/system")
         config = {"base": str(serving), "rebind": "/nix/store/rebind.py"}
         events = []
@@ -142,6 +144,8 @@ class NativeReleaseTests(unittest.TestCase):
                 raise RuntimeError("post-commit verification rejected")
         def health(config, package):
             events.append(("health", package))
+            if same_candidate:
+                assert_serving(config, package)
             if reject and package == candidate:
                 raise RuntimeError("trial rejected")
         with tempfile.TemporaryDirectory() as temp:
@@ -172,14 +176,18 @@ class NativeReleaseTests(unittest.TestCase):
                 stack.enter_context(patch.object(release, "TRIAL_GC_ROOT", Path(temp) / "pin"))
                 for name, effect in mocks.items():
                     stack.enter_context(patch.object(release, name, side_effect=effect))
-                if reject or post_commit_reject:
+                if same_candidate and failed_operator:
+                    with self.assertRaisesRegex(RuntimeError, "previous operator is failed"):
+                        release.activate(config, "rollback" if rollback else "update")
+                elif reject or post_commit_reject:
                     message = "trial rejected" if reject else "post-commit verification rejected"
                     with self.assertRaisesRegex(RuntimeError, message):
                         release.activate(config, "update")
                 else:
                     result = release.activate(config, "rollback" if rollback else "update")
-                    self.assertEqual(result["status"], "activated")
-                    self.assertFalse(result["system_generation_changed"])
+                    self.assertEqual(result["status"], "already_current" if same_candidate else "activated")
+                    if not same_candidate:
+                        self.assertFalse(result["system_generation_changed"])
         return events, profile[0], serving, candidate
 
     def test_commit_only_after_authenticated_candidate_health(self):
@@ -223,6 +231,18 @@ class NativeReleaseTests(unittest.TestCase):
         self.assertEqual(state, (1, candidate))
         self.assertIn(("manager", ("--job-mode=fail", "restart", release.UNIT)), events)
         self.assertLess(events.index(("health", candidate)), events.index(("profile", ("--switch-generation", "1"))))
+
+    def test_current_package_noop_requires_serving_health(self):
+        for rollback in (False, True):
+            for failed in (False, True):
+                with self.subTest(rollback=rollback, failed=failed):
+                    events, state, serving, _ = self.transaction(
+                        rollback=rollback, failed_operator=failed, same_candidate=True,
+                    )
+                    self.assertEqual(state, (2, serving))
+                    self.assertIn(("health", serving), events)
+                    self.assertNotIn("profile", [event[0] for event in events])
+                    self.assertNotIn("trial", [event[0] for event in events])
 
     def test_trial_action_distinguishes_failed_from_deliberate_stop(self):
         for state, substate, action in (

@@ -484,6 +484,8 @@ def activate(config: dict, mode: str) -> dict:
         elif serving != committed_package(config):
             raise RuntimeError("failed operator is not bound to the committed application")
         if candidate == serving:
+            # Equal package identity is not evidence that the operator is serving.
+            health(config, serving)
             return {"status": "already_current", "package": str(serving)}
         current = profile_state()
         if mode == "rollback" and (current is None or current[1] != serving):
@@ -503,6 +505,8 @@ def activate(config: dict, mode: str) -> dict:
             generation, candidate = previous_generation(PROFILE, prior_generation)
             compatible(candidate, base)
         if candidate == serving:
+            # Equal package identity is not evidence that the operator is serving.
+            health(config, serving)
             return {"status": "already_current", "package": str(serving)}
         # Pin the already-realized candidate through the trial, even if its
         # unprivileged build root is concurrently cleaned. No builds/substitutes.
