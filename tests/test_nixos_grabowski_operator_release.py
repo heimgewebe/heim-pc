@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
+import stat
 from contextlib import ExitStack, nullcontext
 from pathlib import Path
 import tempfile
@@ -73,6 +75,47 @@ class NativeReleaseTests(unittest.TestCase):
         self.assertIn(f"ExecStartPost=\nExecStartPost={package}/bin/python3 -I -B", result)
         with self.assertRaises(ValueError):
             release.dropin(Path("/tmp/foreign"), Path("/nix/store/rebind.py"))
+
+    def test_dropin_directory_traversable_under_release_umask(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "unit.d" / "trial.conf"
+            real_fstat = os.fstat
+
+            class RootOwnedStat:
+                def __init__(self, fd):
+                    self._stat = real_fstat(fd)
+
+                st_uid = 0
+
+                def __getattr__(self, name):
+                    return getattr(self._stat, name)
+
+            previous = os.umask(0o077)
+            try:
+                with patch.object(release.os, "fstat", RootOwnedStat):
+                    release.write_dropin(path, "[Service]\n")
+                    self.assertEqual(stat.S_IMODE(path.parent.stat().st_mode), 0o755)
+                    self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o644)
+                    path.unlink()
+                    path.parent.chmod(0o700)
+                    release.write_dropin(path, "[Service]\n")
+                    self.assertEqual(stat.S_IMODE(path.parent.stat().st_mode), 0o755)
+            finally:
+                os.umask(previous)
+
+    def test_dropin_refuses_writable_or_symlink_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory)
+            writable = parent / "writable"
+            writable.mkdir()
+            writable.chmod(0o777)
+            with self.assertRaises(ValueError):
+                release.write_dropin(writable / "trial.conf", "[Service]\n")
+            link = parent / "link"
+            link.symlink_to(writable, target_is_directory=True)
+            with self.assertRaises(OSError):
+                release.write_dropin(link / "trial.conf", "[Service]\n")
+            self.assertFalse((writable / "trial.conf").exists())
 
     def transaction(self, *, reject=False, rollback=False):
         serving = Path("/nix/store/" + "0" * 32 + "-grabowski-operator-01234567")

@@ -138,8 +138,18 @@ def dropin(package: Path, rebind: Path, *, invocation: str | None = None) -> str
 
 
 def write_dropin(path: Path, content: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
-    trusted_directory(path.parent)
+    # Both systemd-owned parent directories already exist. The unit runs
+    # with UMask=0077; mode=0755 alone would leave a new drop-in directory
+    # inaccessible to the unprivileged periodic jobs.
+    path.parent.mkdir(exist_ok=True, mode=0o755)
+    directory_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(directory_fd)
+        if info.st_uid != 0 or info.st_mode & 0o022:
+            raise ValueError("release directory is not root-controlled")
+        os.fchmod(directory_fd, 0o755)
+    finally:
+        os.close(directory_fd)
     fd, temporary = tempfile.mkstemp(prefix=".native-release-", dir=path.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
