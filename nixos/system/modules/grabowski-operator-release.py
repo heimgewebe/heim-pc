@@ -233,8 +233,12 @@ def expected_package(config: dict) -> Path:
         revision = observe_main(config, env)
         old_archive = pin.download_archive(old.revision)
         new_archive = old_archive if revision == old.revision else pin.download_archive(revision)
-        changed = pin.prepare_operator(files, old_archive, revision, new_archive)
-        for path, content in changed.items():
+        projected = pin.prepare_operator(files, old_archive, revision, new_archive)
+        # prepare_operator returns both complete recipe files even for a
+        # no-op revision, not a sparse patch. Enforce that at this boundary.
+        if set(projected) != set(files):
+            raise ValueError("native operator projection is incomplete")
+        for path, content in projected.items():
             dest = root / path
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_text(content, encoding="utf-8")
@@ -457,10 +461,21 @@ def trial_action(config: dict) -> str:
 
 def activate(config: dict, mode: str) -> dict:
     invocation = invocation_id()
+    if system_state(config) not in {"running", "degraded"}:
+        raise RuntimeError("application trial requires a running system manager")
+    system = approved_system()
+    # Read-only candidate preparation may involve network and Nix evaluation.
+    # It must never hold Day2's mutation lock. A concurrent system or profile
+    # change invalidates this prepared update, not the concurrent operation.
+    prepared_profile = profile_state() if mode == "update" else None
+    candidate = expected_package(config) if mode == "update" else None
     with activation_lock() as lock_fd:
         if system_state(config) not in {"running", "degraded"}:
             raise RuntimeError("application trial requires a running system manager")
-        system = approved_system()
+        if approved_system() != system:
+            raise RuntimeError("system generation changed during application preparation")
+        if mode == "update" and profile_state() != prepared_profile:
+            raise RuntimeError("application profile changed during candidate preparation")
         base = Path(config["base"])
         reconcile_trial(config, lock_fd)
         serving = selected_package(config)
@@ -468,7 +483,6 @@ def activate(config: dict, mode: str) -> dict:
             assert_serving(config, serving)
         elif serving != committed_package(config):
             raise RuntimeError("failed operator is not bound to the committed application")
-        candidate = expected_package(config) if mode == "update" else None
         if candidate == serving:
             return {"status": "already_current", "package": str(serving)}
         current = profile_state()
@@ -507,6 +521,10 @@ def activate(config: dict, mode: str) -> dict:
                 # After a rollback, forward generations are abandoned history,
                 # not the predecessor of the next accepted update. Let Nix
                 # maintain a linear rollback history, only after trial health.
+                # This intentionally drops rejected forward generations even
+                # if commit subsequently fails; the current predecessor and
+                # all earlier history stay pinned. Pruning after commit would
+                # expose a wrong predecessor if interrupted in that window.
                 forward = sorted(n for n in native_generations(PROFILE) if n > prior_generation)
                 if forward:
                     profile_command(config, "--delete-generations",

@@ -148,7 +148,7 @@ class NativeReleaseTests(unittest.TestCase):
             with ExitStack() as stack:
                 mocks = {
                     "invocation_id": lambda: "a" * 32,
-                    "activation_lock": lambda: nullcontext(123),
+                    "activation_lock": lambda: events.append(("lock",)) or nullcontext(123),
                     "approved_system": lambda: system,
                     "system_state": lambda c: "running",
                     "trial_action": lambda c: "restart" if failed_operator else "try-restart",
@@ -157,7 +157,7 @@ class NativeReleaseTests(unittest.TestCase):
                     "assert_serving": assert_serving,
                     "profile_state": lambda: profile[0],
                     "native_generations": lambda p: dict(generations),
-                    "expected_package": lambda c: candidate,
+                    "expected_package": lambda c: events.append(("prepare",)) or candidate,
                     "previous_generation": lambda *a: (1, candidate),
                     "compatible": lambda *a: {},
                     "pin_trial_candidate": lambda *a: events.append(("pin", a[1])),
@@ -185,6 +185,8 @@ class NativeReleaseTests(unittest.TestCase):
     def test_commit_only_after_authenticated_candidate_health(self):
         events, state, serving, candidate = self.transaction()
         self.assertEqual(state, (3, candidate))
+        self.assertLess(events.index(("prepare",)), events.index(("lock",)))
+        self.assertLess(events.index(("lock",)), events.index(("pin", candidate)))
         self.assertLess(events.index(("pin", candidate)), events.index(("trial",)))
         self.assertLess(events.index(("health", candidate)), events.index(("profile", ("--set", str(candidate)))))
 
@@ -248,6 +250,30 @@ class NativeReleaseTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "running system manager"):
                 release.activate({}, "update")
         approved.assert_not_called()
+
+    def test_prepared_update_refuses_concurrent_system_or_profile_change(self):
+        base = Path("/nix/store/system")
+        candidate = Path("/nix/store/candidate")
+        prior = (1, Path("/nix/store/previous"))
+        for systems, profiles, error in (
+            ([base, Path("/nix/store/other-system")], [prior],
+             "system generation changed during application preparation"),
+            ([base, base], [prior, (2, candidate)],
+             "application profile changed during candidate preparation"),
+        ):
+            with self.subTest(error=error), ExitStack() as stack:
+                stack.enter_context(patch.object(release, "invocation_id", return_value="a" * 32))
+                stack.enter_context(patch.object(release, "activation_lock", return_value=nullcontext(123)))
+                stack.enter_context(patch.object(release, "system_state", return_value="running"))
+                stack.enter_context(patch.object(release, "approved_system", side_effect=systems))
+                stack.enter_context(patch.object(release, "profile_state", side_effect=profiles))
+                stack.enter_context(patch.object(release, "expected_package", return_value=candidate))
+                reconcile = stack.enter_context(patch.object(release, "reconcile_trial"))
+                profile = stack.enter_context(patch.object(release, "profile_command"))
+                with self.assertRaisesRegex(RuntimeError, error):
+                    release.activate({}, "update")
+                reconcile.assert_not_called()
+                profile.assert_not_called()
 
     def test_interrupted_trial_recovers_committed_profile_before_unpin(self):
         with tempfile.TemporaryDirectory() as directory:
