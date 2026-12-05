@@ -75,6 +75,9 @@ class ThermalMitigationTest(unittest.TestCase):
         self.assertEqual(self.value(self.policy + "energy_performance_preference"), "balance_power")
         self.assert_target()
         self.assertEqual(self.value(self.fan + "pwm2_auto_point3_pwm"), "179")
+        self.assertEqual(self.value(self.fan + "pwm1_auto_point2_temp"), "66000")
+        self.assertEqual(self.value(self.fan + "pwm1_auto_point2_pwm"), "115")
+        self.assertEqual(self.value(self.fan + "pwm1_auto_point3_temp"), "70000")
         self.assertEqual(self.value(self.fan + "pwm1_auto_point3_pwm"), "153")
         thermal.restore(self.root, self.state)
         self.assertEqual(self.snapshot(), before)
@@ -184,6 +187,32 @@ class ThermalMitigationTest(unittest.TestCase):
         before = self.snapshot()
         thermal.apply(self.root, self.state)
         self.assertFalse(any("fan_group" in c for c in json.loads(self.state.read_text())))
+        thermal.restore(self.root, self.state)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_upgrade_exact_previous_managed_curves(self):
+        previous = {
+            1: ((37000, 47000, 66000, 73000, 125000), (102, 128, 153, 255, 255)),
+            2: ((37000, 47000, 66000, 72000, 125000), (127, 153, 179, 255, 255)),
+            3: ((37000, 66000, 70000, 73000, 125000), (102, 115, 153, 255, 255)),
+            4: ((37000, 47000, 66000, 73000, 125000), (102, 102, 115, 255, 255)),
+        }
+        for n, before in self.snapshot().items():
+            for key, value in thermal.fan_target(n, before).items():
+                self.put(self.fan + f"pwm{n}_" + key, value)
+            for i, (temp, pwm) in enumerate(zip(*previous[n]), 1):
+                self.put(self.fan + f"pwm{n}_auto_point{i}_temp", str(temp))
+                self.put(self.fan + f"pwm{n}_auto_point{i}_pwm", str(pwm))
+        self.put(self.fan + "pwm4_auto_point3_pwm", "160")
+        before = self.snapshot()
+        thermal.apply(self.root, self.state)
+        after = self.snapshot()
+        for n in (1, 2, 3):
+            self.assertEqual(after[n], thermal.fan_target(n, before[n]))
+            self.assertEqual(after[n]["auto_point4_pwm"], "217")
+            self.assertEqual(after[n]["auto_point5_pwm"], "255")
+            self.assertEqual(after[n]["auto_point5_temp"], "72000" if n == 2 else "73000")
+        self.assertEqual(after[4], before[4])
         thermal.restore(self.root, self.state)
         self.assertEqual(self.snapshot(), before)
 
