@@ -1397,6 +1397,7 @@ PY
           assert !(builtins.elem "grabowski" proof.users.users.alex.extraGroups);
           assert builtins.elem "grabowski" operator.SupplementaryGroups;
           pkgs.runCommand "heim-pc-grabowski-production-unit-contract" {} ''
+            test -x ${proof.systemd.generators."grabowski-native-release"}
             mkdir -p "$out"
           '';
 

@@ -35,7 +35,7 @@ let
     cp ${./grabowski-nixos-integrity.py} "$out/nixos/system/modules/grabowski-nixos-integrity.py"
     cp ${../../../scripts/grabowski_source_pin.py} "$out/grabowski_source_pin.py"
     cat > "$out/default.nix" <<'EOF'
-    import ./nixos/system/modules/grabowski-operator-package.nix {
+    { operatorRecipe }: import operatorRecipe {
       pkgs = import ${pkgs.path} { system = "${pkgs.stdenv.hostPlatform.system}"; config.allowUnfree = true; };
     }
     EOF

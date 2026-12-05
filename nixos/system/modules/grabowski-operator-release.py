@@ -24,6 +24,7 @@ from contextlib import contextmanager
 
 PROFILE = Path("/nix/var/nix/profiles/grabowski-operator")
 TRIAL = Path("/run/systemd/system/grabowski-operator.service.d/99-native-release-trial.conf")
+TRIAL_GC_ROOT = Path("/run/grabowski-native-release-candidate")
 LOCK = Path("/run/lock/heim-pc-nixos-activation.lock")
 UNIT = "grabowski-operator.service"
 STORE = Path("/nix/store")
@@ -221,11 +222,12 @@ def expected_package(config: dict) -> Path:
             dest = root / path
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_text(content, encoding="utf-8")
-        expression = root / "default.nix"
-        expression.write_bytes(trusted_regular(recipe / "default.nix"))
+        expression = recipe / "default.nix"
+        operator_recipe = root / pin.OPERATOR
         argv = [config["nix"], "--store", "daemon", "eval", "--raw",
                 "--option", "allow-import-from-derivation", "false",
-                "--option", "accept-flake-config", "false", "--file", str(expression)]
+                "--option", "accept-flake-config", "false", "--file", str(expression),
+                "--arg", "operatorRecipe", str(operator_recipe)]
         package = Path(run(config, [*argv, "outPath"], timeout=180, env=env))
         drv = run(config, [*argv, "drvPath"], timeout=180, env=env)
         info = json.loads(run(config, [config["nix"], "--store", "daemon",
@@ -269,6 +271,48 @@ def remove_trial(invocation: str) -> bool:
     if not content.startswith("# invocation " + invocation + "\n"):
         return False
     TRIAL.unlink()
+    return True
+
+
+def trial_pending() -> bool:
+    return any(path.exists() or path.is_symlink() for path in (TRIAL, TRIAL_GC_ROOT))
+
+
+def release_trial_pin() -> None:
+    try:
+        info = TRIAL_GC_ROOT.lstat()
+    except FileNotFoundError:
+        return
+    target = Path(os.readlink(TRIAL_GC_ROOT)) if stat.S_ISLNK(info.st_mode) else None
+    if (info.st_uid != 0 or target is None or target.parent != STORE
+            or not PACKAGE.fullmatch(target.name)):
+        raise ValueError("foreign native trial GC root")
+    TRIAL_GC_ROOT.unlink()
+
+
+def reconcile_trial(config: dict, lock_fd: int, *, invocation: str | None = None,
+                    restart: bool = True) -> bool:
+    # Called only while owning the same kernel lock as all normal mutations.
+    # A previous executor may have died before or after committing the profile.
+    # That profile alone decides what to serve, not an ephemeral trial marker.
+    if not trial_pending():
+        return False
+    if TRIAL.exists() or TRIAL.is_symlink():
+        marker = trusted_regular(TRIAL, maximum=4096).decode("utf-8").splitlines()[0]
+        match = re.fullmatch(r"# invocation ([0-9a-f]{32})", marker)
+        if match is None:
+            raise ValueError("unrecognized native trial drop-in")
+        if invocation is not None and match.group(1) != invocation:
+            return False
+        if not remove_trial(match.group(1)):
+            raise RuntimeError("native trial changed during reconciliation")
+    # During shutdown /run will disappear and the profile selects the next
+    # boot. Do not start a service against an in-progress shutdown.
+    if restart:
+        manager(config, "daemon-reload", lock_fd=lock_fd)
+        manager(config, "restart", UNIT, lock_fd=lock_fd)
+        health(config, selected_package(config))
+        release_trial_pin()
     return True
 
 
@@ -317,13 +361,12 @@ def approved_system() -> Path:
 
 def activate(config: dict, mode: str) -> dict:
     invocation = invocation_id()
-    with activation_lock() as lock_fd, tempfile.TemporaryDirectory(prefix="grabowski-release-root-", dir="/run") as directory:
+    with activation_lock() as lock_fd:
         system = approved_system()
         base = Path(config["base"])
+        reconcile_trial(config, lock_fd)
         serving = selected_package(config)
         assert_serving(config, serving)
-        if TRIAL.exists() or TRIAL.is_symlink():
-            raise RuntimeError("existing native trial must be reconciled")
         candidate = expected_package(config) if mode == "update" else None
         if candidate == serving:
             return {"status": "already_current", "package": str(serving)}
@@ -348,7 +391,7 @@ def activate(config: dict, mode: str) -> dict:
             return {"status": "already_current", "package": str(serving)}
         # Pin the already-realized candidate through the trial, even if its
         # unprivileged build root is concurrently cleaned. No builds/substitutes.
-        pin_trial_candidate(config, candidate, Path(directory) / "candidate")
+        pin_trial_candidate(config, candidate, TRIAL_GC_ROOT)
         write_dropin(TRIAL, dropin(candidate, Path(config["rebind"]), invocation=invocation))
         try:
             manager(config, "daemon-reload", lock_fd=lock_fd)
@@ -369,9 +412,9 @@ def activate(config: dict, mode: str) -> dict:
             assert_serving(config, candidate)
             if approved_system() != system:
                 raise RuntimeError("system generation changed during application commit")
-            return {"status": "activated", "package": str(candidate),
-                    "previous": str(serving), "generation": committed[0],
-                    "system_closure": str(system), "system_generation_changed": False}
+            result = {"status": "activated", "package": str(candidate),
+                      "previous": str(serving), "generation": committed[0],
+                      "system_closure": str(system), "system_generation_changed": False}
         except BaseException:
             observed = profile_state()
             if observed is not None and observed[0] != prior_generation:
@@ -384,7 +427,15 @@ def activate(config: dict, mode: str) -> dict:
             manager(config, "daemon-reload", lock_fd=lock_fd)
             manager(config, "restart", UNIT, lock_fd=lock_fd)
             health(config, serving)
+            release_trial_pin()
             raise
+        # Profile and serving identity are already committed. A failed GC
+        # root cleanup must not undo the healthy application activation.
+        try:
+            release_trial_pin()
+        except (OSError, ValueError):
+            result["cleanup_pending"] = True
+        return result
 
 
 def cleanup(config: dict) -> None:
@@ -392,16 +443,13 @@ def cleanup(config: dict) -> None:
     # foreign invocation's trial is never removed. On reboot /run disappears
     # and only the last committed profile is selected by the generator.
     invocation = invocation_id()
-    if not TRIAL.exists():
+    if not trial_pending():
         return
     with activation_lock() as lock_fd:
-        if remove_trial(invocation):
-            manager(config, "daemon-reload", lock_fd=lock_fd)
-            # Do not fight the manager's shutdown transaction.
-            state = subprocess.run([config["systemctl"], "--system", "is-system-running"],
-                                   env=ENV, capture_output=True, timeout=10, check=False)
-            if state.stdout.strip() in {b"running", b"degraded"}:
-                manager(config, "restart", UNIT, lock_fd=lock_fd)
+        state = subprocess.run([config["systemctl"], "--system", "is-system-running"],
+                               env=ENV, capture_output=True, timeout=10, check=False)
+        reconcile_trial(config, lock_fd, invocation=invocation,
+                        restart=state.stdout.strip() in {b"running", b"degraded"})
 
 
 def generator(config: dict, normal: Path) -> None:
@@ -427,7 +475,7 @@ def active_command(config: dict, operation: str) -> None:
         raise PermissionError("active application jobs must run unprivileged")
     # Trial health is handled by the release service; periodic jobs must not
     # publish trial state or start work against a not-yet-serving package.
-    if TRIAL.exists():
+    if TRIAL.exists() or TRIAL.is_symlink():
         return
     package = selected_package(config)
     assert_serving(config, package)

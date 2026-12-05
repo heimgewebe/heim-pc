@@ -101,6 +101,7 @@ class NativeReleaseTests(unittest.TestCase):
                     "previous_generation": lambda *a: (1, candidate),
                     "compatible": lambda *a: {},
                     "pin_trial_candidate": lambda *a: events.append(("pin", a[1])),
+                    "release_trial_pin": lambda: events.append(("unpin",)),
                     "write_dropin": lambda *a: events.append(("trial",)),
                     "remove_trial": lambda *a: True,
                     "profile_command": profile_command,
@@ -108,7 +109,7 @@ class NativeReleaseTests(unittest.TestCase):
                     "health": health,
                 }
                 stack.enter_context(patch.object(release, "TRIAL", Path(temp) / "trial"))
-                stack.enter_context(patch.object(release.tempfile, "TemporaryDirectory", lambda **kw: nullcontext(temp)))
+                stack.enter_context(patch.object(release, "TRIAL_GC_ROOT", Path(temp) / "pin"))
                 for name, effect in mocks.items():
                     stack.enter_context(patch.object(release, name, side_effect=effect))
                 if reject:
@@ -130,7 +131,29 @@ class NativeReleaseTests(unittest.TestCase):
         events, state, serving, candidate = self.transaction(reject=True)
         self.assertEqual(state, (2, serving))
         self.assertNotIn("profile", [event[0] for event in events])
-        self.assertEqual(events[-1], ("health", serving))
+        self.assertEqual(events[-2:], [("health", serving), ("unpin",)])
+
+    def test_interrupted_trial_recovers_committed_profile_before_unpin(self):
+        with tempfile.TemporaryDirectory() as directory:
+            trial = Path(directory) / "trial"
+            pin = Path(directory) / "pin"
+            trial.write_text("# invocation " + "a" * 32 + "\n[Service]\n")
+            pin.symlink_to("/nix/store/candidate")
+            serving = Path("/nix/store/committed")
+            events = []
+            with patch.object(release, "TRIAL", trial), \
+                 patch.object(release, "TRIAL_GC_ROOT", pin), \
+                 patch.object(release, "trusted_regular", side_effect=lambda path, **kw: path.read_bytes()), \
+                 patch.object(release, "selected_package", return_value=serving), \
+                 patch.object(release, "manager", side_effect=lambda c, *args, **kw: events.append(args)), \
+                 patch.object(release, "health", side_effect=lambda c, p: events.append(("health", p))), \
+                 patch.object(release, "release_trial_pin", side_effect=lambda: events.append(("unpin",))):
+                self.assertFalse(release.reconcile_trial({}, 123, invocation="b" * 32))
+                self.assertTrue(trial.exists())
+                self.assertTrue(release.reconcile_trial({}, 123))
+            self.assertFalse(trial.exists())
+            self.assertEqual(events, [("daemon-reload",), ("restart", release.UNIT),
+                                      ("health", serving), ("unpin",)])
 
     def test_rollback_uses_native_previous_generation_after_trial(self):
         events, state, _, candidate = self.transaction(rollback=True)
