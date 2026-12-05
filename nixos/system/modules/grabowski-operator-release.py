@@ -556,7 +556,7 @@ def generator(config: dict, normal: Path) -> None:
         return
     # A compatible profile deliberately has precedence over the system's
     # fallback, including across system-only updates. No parallel version pin.
-    print("Grabowski native application profile selects " + str(package), file=sys.stderr)
+    print("Grabowski native application profile overrides the system fallback", file=sys.stderr)
     write_dropin(normal / (UNIT + ".d") / "50-native-release.conf",
                  dropin(package, Path(config["rebind"])))
 
