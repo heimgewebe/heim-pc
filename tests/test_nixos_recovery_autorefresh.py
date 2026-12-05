@@ -486,18 +486,18 @@ class BusyProbeTests(unittest.IsolatedAsyncioTestCase):
 
 
 class DeclarationTests(unittest.TestCase):
-    def test_fixed_nonroot_operator_path_is_used(self):
+    def test_active_nonroot_operator_path_is_used(self):
         module = MODULE.read_text()
-        self.assertIn('systemd.services."grabowski-recovery-refresh" = lib.mkIf admit', module)
+        marker = 'systemd.services."grabowski-recovery-refresh" = lib.mkIf admit'
+        self.assertIn(marker, module)
         self.assertIn('systemd.timers."grabowski-recovery-refresh" = lib.mkIf admit', module)
-        self.assertIn('User = "alex";', module)
-        self.assertIn(
-            'ExecStart = "${cfg.operatorPackage}/bin/python3 -I -B '
-            '${./grabowski-recovery-mcp-refresh.py}";', module
-        )
-        self.assertIn('NoNewPrivileges = true;', module)
-        self.assertIn('RestrictAddressFamilies = [ "AF_UNIX" "AF_INET" ];', module)
-        self.assertIn('CapabilityBoundingSet = [ ];', module)
+        service = module.split(marker, 1)[1].split("systemd.timers.", 1)[0]
+        self.assertIn('User = "alex";', service)
+        self.assertIn('ExecStart = "${nativeReleaseRunner} active recovery";', service)
+        self.assertIn('recovery = "${./grabowski-recovery-mcp-refresh.py}";', module)
+        self.assertIn('NoNewPrivileges = true;', service)
+        self.assertIn('RestrictAddressFamilies = [ "AF_UNIX" "AF_INET" ];', service)
+        self.assertIn('CapabilityBoundingSet = [ ];', service)
 
     def test_calendar_recovery_and_boot_catchup_share_one_service(self):
         module = MODULE.read_text()

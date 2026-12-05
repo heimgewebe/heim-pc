@@ -29,6 +29,7 @@ NIX_EXACT_PATHS = frozenset(
         "scripts/ci/nix_changed.py",
         "scripts/ci/check_flake_lock.py",
         "scripts/grabowski_memory_guard.py",
+        "scripts/grabowski_source_pin.py",
         "scripts/home_hygiene.py",
         "scripts/heimberry_deadman.py",
         "scripts/incident_recorder.py",
