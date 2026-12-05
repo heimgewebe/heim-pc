@@ -16,13 +16,8 @@ class RepoGroundPostMergeNixOSContractTests(unittest.TestCase):
         )[1].split("systemd.timers.", 1)[0]
         # The publisher wrapper has a /usr/bin/env bash shebang, and the
         # unit PATH cannot assume an interactive shell environment.
-        self.assertIn('path = [ cfg.operatorPackage pkgs.bash pkgs.git pkgs.openssh pkgs.systemd ];', service)
-        self.assertIn(
-            '${cfg.operatorPackage}/bin/python3 -I -B -m '
-            'grabowski_repoground_post_merge --reconcile-audit-followups '
-            '--reconcile-lookback-seconds 25200',
-            service,
-        )
+        self.assertIn('path = [ pkgs.bash pkgs.git pkgs.openssh pkgs.systemd ];', service)
+        self.assertIn('ExecStart = "${nativeReleaseRunner} active repoground";', service)
         self.assertIn('User = "alex";', service)
         self.assertIn('Group = "users";', service)
         self.assertIn('"XDG_RUNTIME_DIR=/run/user/1000"', service)

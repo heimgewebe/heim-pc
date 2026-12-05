@@ -42,7 +42,7 @@ class GrabowskiProductionPackagingTests(unittest.TestCase):
             'User = "alex";',
             'Group = "users";',
             'Type = "oneshot";',
-            'ExecStart = "${cfg.operatorPackage}/bin/python3 -I -B -m grabowski_ntfy_dispatch";',
+            'ExecStart = "${nativeReleaseRunner} active ntfy";',
             'NoNewPrivileges = true;',
             'ProtectHome = "read-only";',
             'ProtectSystem = "strict";',
@@ -51,6 +51,8 @@ class GrabowskiProductionPackagingTests(unittest.TestCase):
             'RequiresMountsFor = "/home/alex";',
         ):
             self.assertIn(contract, service)
+        release = (MODULES / "grabowski-operator-release.py").read_text()
+        self.assertIn('"ntfy": ["-m", "grabowski_ntfy_dispatch"]', release)
         self.assertNotIn("enqueue", service)
         self.assertNotIn("ExecStartPre", service)
         self.assertNotIn("delivery-hold.json", service)
@@ -323,7 +325,16 @@ class GrabowskiProductionPackagingTests(unittest.TestCase):
         self.assertIn('stat.S_IMODE(before.st_mode) != 0o600', installer)
         self.assertIn('os.replace(temp_path, destination)', installer)
         self.assertNotIn("environment.etc.\"grabowski/privileged-actions.json\"", production)
-        self.assertNotIn("pkgs.writeText", production)
+        # The only public JSON text derivation is the native release adapter's
+        # exact non-secret package/executable/recipe path configuration.
+        self.assertEqual(production.count("pkgs.writeText"), 1)
+        config = production.split('nativeReleaseConfig = pkgs.writeText "grabowski-native-release-config.json" (builtins.toJSON {', 1)[1].split("});", 1)[0]
+        self.assertEqual(set(re.findall(r"(?m)^\s*(\w+) = ", config)), {
+            "base", "recipe", "systemctl", "nix", "nix_env", "nix_store", "git", "curl",
+            "runuser", "ca_file", "unit_authority", "rebind", "snapshot", "hygiene", "recovery",
+        })
+        for forbidden in ("readFile", "/persist", "privileged-actions.json", "secret", "token"):
+            self.assertNotIn(forbidden, config)
         self.assertIn('policyUnit.unitConfig.AssertPathIsMountPoint == "/persist"', flake)
 
     def test_nixos_broker_port_keeps_original_peer_authority_checks(self):

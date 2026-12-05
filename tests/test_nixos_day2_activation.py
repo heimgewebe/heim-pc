@@ -2984,6 +2984,32 @@ def test_exclusive_lock_rechecks_scope_after_flock(
             pytest.fail("scope drift must block before mutation")
 
 
+def test_exclusive_lock_refuses_pending_application_recovery(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setattr(executor, "LOCK_PATH", tmp_path / "activation.lock")
+    real_fstat = executor.os.fstat
+    class RootOwnedStat:
+        def __init__(self, fd):
+            self._stat = real_fstat(fd)
+        st_uid = 0
+        def __getattr__(self, name):
+            return getattr(self._stat, name)
+    monkeypatch.setattr(executor.os, "fstat", RootOwnedStat)
+    monkeypatch.setattr(executor.os.path, "lexists", lambda path: path == "/run/grabowski-native-release-candidate")
+    # Mere lifetime protection cannot prevent repairing the system.
+    with executor._exclusive_lock():
+        pass
+    monkeypatch.setattr(
+        executor.os.path, "lexists",
+        lambda path: path.endswith("/99-native-release-trial.conf"),
+    )
+    with pytest.raises(executor.RuntimeExecutorError, match="application trial recovery pending"):
+        with executor._exclusive_lock():
+            pytest.fail("Day2 must not switch while an application trial is pending")
+
+
 def test_exclusive_lock_close_keeps_inherited_detached_holder_locked(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
