@@ -1257,6 +1257,8 @@ PY
           assert proof.systemd.services."grabowski-operator-release@".wantedBy == [ ];
           assert refresh.User == "alex" && refresh.Group == "users";
           assert refresh.Type == "oneshot" && refresh.NoNewPrivileges;
+          assert builtins.elem "XDG_RUNTIME_DIR=/run/user/1000" refresh.Environment;
+          assert builtins.elem "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus" refresh.Environment;
           assert refresh.ProtectHome == "read-only" && refresh.ProtectSystem == "strict";
           assert refresh.ReadWritePaths == [
             "/home/alex/.local/state/grabowski"

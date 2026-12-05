@@ -695,6 +695,8 @@ in
         SuccessExitStatus = "75"; # EX_TEMPFAIL: explicit trial deferral, no work done.
         Environment = [
           "HOME=/home/alex"
+          "XDG_RUNTIME_DIR=/run/user/1000"
+          "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus"
           "XDG_CACHE_HOME=/var/cache/grabowski-bureau-refresh"
           "GH_PROMPT_DISABLED=1"
           "GH_NO_UPDATE_NOTIFIER=1"
