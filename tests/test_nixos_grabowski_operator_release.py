@@ -124,10 +124,15 @@ class NativeReleaseTests(unittest.TestCase):
         config = {"base": str(serving), "rebind": "/nix/store/rebind.py"}
         events = []
         profile = [(2, serving)]
+        generations = {2: serving, **({3: candidate} if existing_candidate else {})}
         def profile_command(config, *args, **kwargs):
             events.append(("profile", args))
             if args[0] == "--set":
                 profile[0] = (3, candidate)
+                generations[3] = candidate
+            elif args[0] == "--delete-generations":
+                for number in args[1:]:
+                    generations.pop(int(number), None)
             elif args[0] == "--switch-generation":
                 profile[0] = (2, serving) if args[1] == "2" else (1, candidate)
         def assert_serving(config, package):
@@ -151,7 +156,7 @@ class NativeReleaseTests(unittest.TestCase):
                     "committed_package": lambda c: serving,
                     "assert_serving": assert_serving,
                     "profile_state": lambda: profile[0],
-                    "native_generations": lambda p: {2: serving, **({3: candidate} if existing_candidate else {})},
+                    "native_generations": lambda p: dict(generations),
                     "expected_package": lambda c: candidate,
                     "previous_generation": lambda *a: (1, candidate),
                     "compatible": lambda *a: {},
@@ -189,7 +194,7 @@ class NativeReleaseTests(unittest.TestCase):
         self.assertNotIn("profile", [event[0] for event in events])
         self.assertEqual(events[-2:], [("unpin",), ("health", serving)])
 
-    def test_failed_commit_removes_only_newly_created_generation(self):
+    def test_failed_commit_removes_new_generation_after_forward_pruning(self):
         for existing in (False, True):
             with self.subTest(existing=existing):
                 events, state, serving, candidate = self.transaction(
@@ -198,9 +203,18 @@ class NativeReleaseTests(unittest.TestCase):
                 self.assertEqual(state, (2, serving))
                 self.assertIn(("profile", ("--switch-generation", "2")), events)
                 self.assertEqual(
-                    ("profile", ("--delete-generations", "3")) in events,
-                    not existing,
+                    events.count(("profile", ("--delete-generations", "3"))),
+                    2 if existing else 1,
                 )
+
+    def test_forward_history_pruned_only_after_healthy_trial(self):
+        events, state, serving, candidate = self.transaction(existing_candidate=True)
+        self.assertEqual(state, (3, candidate))
+        self.assertLess(events.index(("health", candidate)), events.index(("profile", ("--delete-generations", "3"))))
+        self.assertLess(events.index(("profile", ("--delete-generations", "3"))), events.index(("profile", ("--set", str(candidate)))))
+        rejected, state, serving, _ = self.transaction(existing_candidate=True, reject=True)
+        self.assertEqual(state, (2, serving))
+        self.assertNotIn("profile", [event[0] for event in rejected])
 
     def test_rollback_of_failed_operator_can_start_previous_generation(self):
         events, state, serving, candidate = self.transaction(rollback=True, failed_operator=True)
@@ -305,9 +319,12 @@ class NativeReleaseTests(unittest.TestCase):
     def test_periodic_mcp_work_reports_pending_trial(self):
         with patch.object(release.os, "geteuid", return_value=1000), \
              patch.object(release, "committed_package", return_value=Path("/nix/store/committed")), \
-             patch.object(release, "trial_dropin_pending", return_value=True):
-            with self.assertRaisesRegex(RuntimeError, "trial pending"):
+             patch.object(release, "trial_dropin_pending", return_value=True), \
+             patch.object(release.os, "execve") as execute:
+            with self.assertRaises(SystemExit) as result:
                 release.active_command({}, "snapshot")
+            self.assertEqual(result.exception.code, 75)
+            execute.assert_not_called()
 
     def test_offline_ntfy_uses_committed_package_during_outage_or_trial(self):
         package = Path("/nix/store/committed")

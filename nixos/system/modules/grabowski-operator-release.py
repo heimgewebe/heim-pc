@@ -504,6 +504,13 @@ def activate(config: dict, mode: str) -> dict:
             if approved_system() != system:
                 raise RuntimeError("system generation changed during application trial")
             if mode == "update":
+                # After a rollback, forward generations are abandoned history,
+                # not the predecessor of the next accepted update. Let Nix
+                # maintain a linear rollback history, only after trial health.
+                forward = sorted(n for n in native_generations(PROFILE) if n > prior_generation)
+                if forward:
+                    profile_command(config, "--delete-generations",
+                                    *(str(n) for n in forward), lock_fd=lock_fd)
                 existing_generations = set(native_generations(PROFILE))
                 profile_command(config, "--set", str(candidate), lock_fd=lock_fd)
             else:
@@ -605,7 +612,10 @@ def active_command(config: dict, operation: str) -> None:
     package = committed_package(config)
     if operation in {"snapshot", "bureau", "recovery"}:
         if trial_dropin_pending():
-            raise RuntimeError("native release trial pending; MCP work deferred")
+            # EX_TEMPFAIL is accepted by the three existing periodic units,
+            # while the exit status and log distinguish deferral from work done.
+            print("native release trial pending; MCP work deferred", file=sys.stderr)
+            raise SystemExit(75)
         assert_serving(config, package)
     meta = compatible(package, Path(config["base"]))
     maintain = str(package / "share/grabowski/tools/maintain_runtime_state.py")

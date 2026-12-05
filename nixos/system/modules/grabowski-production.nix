@@ -600,6 +600,7 @@ in
         WorkingDirectory = "/home/alex";
         ExecStartPre = mcpListenerReady;
         ExecStart = "${nativeReleaseRunner} active snapshot";
+        SuccessExitStatus = "75"; # EX_TEMPFAIL: explicit trial deferral, no work done.
         Environment = [
           "HOME=/home/alex"
           "XDG_RUNTIME_DIR=/run/user/1000"
@@ -691,6 +692,7 @@ in
         WorkingDirectory = "/home/alex";
         ExecStartPre = mcpListenerReady;
         ExecStart = "${nativeReleaseRunner} active bureau";
+        SuccessExitStatus = "75"; # EX_TEMPFAIL: explicit trial deferral, no work done.
         Environment = [
           "HOME=/home/alex"
           "XDG_CACHE_HOME=/var/cache/grabowski-bureau-refresh"
@@ -738,6 +740,7 @@ in
         WorkingDirectory = "/";
         ExecStartPre = mcpListenerReady;
         ExecStart = "${nativeReleaseRunner} active recovery";
+        SuccessExitStatus = "75"; # EX_TEMPFAIL: explicit trial deferral, no work done.
         Environment = [ "HOME=/home/alex" "PYTHONDONTWRITEBYTECODE=1" ];
         TimeoutStartSec = "100min";
         NoNewPrivileges = true;
