@@ -20,7 +20,8 @@ import stat
 import subprocess
 import sys
 import tempfile
-from contextlib import contextmanager
+import time
+from contextlib import ExitStack, contextmanager
 
 PROFILE = Path("/nix/var/nix/profiles/grabowski-operator")
 TRIAL = Path("/run/systemd/system/grabowski-operator.service.d/99-native-release-trial.conf")
@@ -117,9 +118,14 @@ def profile_state(profile: Path = PROFILE, *, uid: int = 0) -> tuple[int, Path] 
     return int(match.group(1)), generation_target(profile.parent / name, uid=uid)
 
 
+def native_generations(profile: Path) -> dict[int, Path]:
+    return {int(m.group(1)): p for p in profile.parent.iterdir()
+            if (m := GENERATION.fullmatch(p.name))}
+
+
 def previous_generation(profile: Path, current: int, *, uid: int = 0) -> tuple[int, Path]:
-    generations = [(int(m.group(1)), p) for p in profile.parent.iterdir()
-                   if (m := GENERATION.fullmatch(p.name)) and int(m.group(1)) < current]
+    generations = [(number, path) for number, path in native_generations(profile).items()
+                   if number < current]
     if not generations:
         raise ValueError("no prior application generation")
     number, path = max(generations)
@@ -260,7 +266,16 @@ def activation_lock(*, wait: bool = False):
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o600:
             raise ValueError("native activation lock is unsafe")
-        fcntl.flock(fd, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                # A GC pin alone is not a pending unit change. In particular
+                # ExecStopPost must not wait on a Day2 switch for mere cleanup.
+                if not wait or not trial_dropin_pending():
+                    raise
+                time.sleep(0.1)
         yield fd
     finally:
         os.close(fd)
@@ -284,8 +299,16 @@ def remove_trial(invocation: str) -> bool:
     return True
 
 
+def trial_dropin_pending() -> bool:
+    try:
+        TRIAL.lstat()
+    except FileNotFoundError:
+        return False
+    return True
+
+
 def trial_pending() -> bool:
-    return any(path.exists() or path.is_symlink() for path in (TRIAL, TRIAL_GC_ROOT))
+    return trial_dropin_pending() or TRIAL_GC_ROOT.exists() or TRIAL_GC_ROOT.is_symlink()
 
 
 def release_trial_pin() -> None:
@@ -304,12 +327,17 @@ def restore_committed_service(config: dict, lock_fd: int) -> None:
     # Reload first so an interrupted drop-in removal cannot leave PID 1
     # selecting an uncommitted candidate. Preserve an explicit service stop.
     manager(config, "daemon-reload", lock_fd=lock_fd)
+    package = committed_package(config)
+    if selected_package(config) != package:
+        raise RuntimeError("manager did not return to the committed application package")
     state = manager(config, "show", UNIT, "--property=ActiveState", "--value")
     if state == "inactive":
+        release_trial_pin()
         return
     if state == "deactivating":
-        raise RuntimeError("operator stop still in progress; retain trial GC root")
-    package = selected_package(config)
+        # Do not reverse a deliberate stop. The GC pin alone cannot block
+        # system repair or independent periodic jobs.
+        return
     if state == "failed":
         manager(config, "--job-mode=fail", "restart", UNIT, lock_fd=lock_fd)
     else:
@@ -319,8 +347,16 @@ def restore_committed_service(config: dict, lock_fd: int) -> None:
             # Unlike restart, this does not start a service stopped since
             # the preceding state observation.
             manager(config, "--job-mode=fail", "try-restart", UNIT, lock_fd=lock_fd)
-    if manager(config, "show", UNIT, "--property=ActiveState", "--value") == "inactive":
+    state = manager(config, "show", UNIT, "--property=ActiveState", "--value")
+    if state == "inactive":
+        release_trial_pin()
         return
+    if state == "deactivating":
+        return
+    assert_serving(config, package)
+    # Once the manager and process have converged, GC protection is no
+    # longer needed. Observer health is a separate outcome, not a cleanup gate.
+    release_trial_pin()
     health(config, package)
 
 
@@ -331,7 +367,7 @@ def reconcile_trial(config: dict, lock_fd: int, *, invocation: str | None = None
     # That profile alone decides what to serve, not an ephemeral trial marker.
     if not trial_pending():
         return False
-    if TRIAL.exists() or TRIAL.is_symlink():
+    if trial_dropin_pending():
         marker = trusted_regular(TRIAL, maximum=4096).decode("utf-8").splitlines()[0]
         match = re.fullmatch(r"# invocation ([0-9a-f]{32})", marker)
         if match is None:
@@ -344,7 +380,6 @@ def reconcile_trial(config: dict, lock_fd: int, *, invocation: str | None = None
     # boot. Do not start a service against an in-progress shutdown.
     if restart:
         restore_committed_service(config, lock_fd)
-        release_trial_pin()
     return True
 
 
@@ -425,6 +460,7 @@ def activate(config: dict, mode: str) -> dict:
         # unprivileged build root is concurrently cleaned. No builds/substitutes.
         pin_trial_candidate(config, candidate, TRIAL_GC_ROOT)
         write_dropin(TRIAL, dropin(candidate, Path(config["rebind"]), invocation=invocation))
+        existing_generations = None
         try:
             manager(config, "daemon-reload", lock_fd=lock_fd)
             manager(config, "--job-mode=fail", "try-restart", UNIT, lock_fd=lock_fd)
@@ -432,6 +468,7 @@ def activate(config: dict, mode: str) -> dict:
             if approved_system() != system:
                 raise RuntimeError("system generation changed during application trial")
             if mode == "update":
+                existing_generations = set(native_generations(PROFILE))
                 profile_command(config, "--set", str(candidate), lock_fd=lock_fd)
             else:
                 profile_command(config, "--switch-generation", str(generation), lock_fd=lock_fd)
@@ -456,8 +493,16 @@ def activate(config: dict, mode: str) -> dict:
             if profile_state() != (prior_generation, serving):
                 raise RuntimeError("native application rollback profile not verified")
             remove_trial(invocation)
-            restore_committed_service(config, lock_fd)
-            release_trial_pin()
+            try:
+                restore_committed_service(config, lock_fd)
+            finally:
+                # nix-env --set can reuse an existing generation. Remove only
+                # a newly created, failed commit; never erase retained history.
+                if (existing_generations is not None and observed is not None
+                        and observed[0] != prior_generation
+                        and observed[0] not in existing_generations):
+                    profile_command(config, "--delete-generations", str(observed[0]),
+                                    lock_fd=lock_fd)
             raise
         # Profile and serving identity are already committed. A failed GC
         # root cleanup must not undo the healthy application activation.
@@ -481,24 +526,37 @@ def cleanup(config: dict) -> None:
         # /run is discarded on shutdown. Do not wait on a system switch
         # or queue an operator start while PID 1 is stopping services.
         return
-    # Day2 checks the same pending trial paths under this lock before
-    # switching the system. Waiting here cannot deadlock with a Day2 switch.
-    with activation_lock(wait=True) as lock_fd:
+    # Wait only for an unresolved trial. A retained GC pin must not keep
+    # ExecStopPost waiting for a system switch which may itself stop this unit.
+    with ExitStack() as stack:
+        try:
+            lock_fd = stack.enter_context(activation_lock(wait=True))
+        except BlockingIOError:
+            return
         reconcile_trial(config, lock_fd, invocation=invocation)
 
 
-def generator(config: dict, normal: Path) -> None:
+def committed_package(config: dict) -> Path:
+    base = Path(config["base"])
     try:
         current = profile_state()
-        if current is None:
-            return
-        package = current[1]
-        compatible(package, Path(config["base"]))
+        if current is not None:
+            package = current[1]
+            compatible(package, base)
+            return package
     except (OSError, ValueError, KeyError) as exc:
-        # Keep the existing immutable system fallback on incompatible profile.
         print("Grabowski native release profile unavailable; using system fallback: "
               + type(exc).__name__, file=sys.stderr)
+    return base
+
+
+def generator(config: dict, normal: Path) -> None:
+    package = committed_package(config)
+    if package == Path(config["base"]):
         return
+    # A compatible profile deliberately has precedence over the system's
+    # fallback, including across system-only updates. No parallel version pin.
+    print("Grabowski native application profile selects " + str(package), file=sys.stderr)
     write_dropin(normal / (UNIT + ".d") / "50-native-release.conf",
                  dropin(package, Path(config["rebind"])))
 
@@ -508,12 +566,13 @@ def active_command(config: dict, operation: str) -> None:
     # package as the operator. They do not gain any release-selection authority.
     if os.geteuid() == 0:
         raise PermissionError("active application jobs must run unprivileged")
-    # Trial health is handled by the release service; periodic jobs must not
-    # publish trial state or start work against a not-yet-serving package.
-    if trial_pending():
-        raise RuntimeError("native release trial pending; periodic work deferred")
-    package = selected_package(config)
-    assert_serving(config, package)
+    # Offline jobs (especially ntfy) must work even when the operator is
+    # unavailable. They use the committed package, never the trial package.
+    package = committed_package(config)
+    if operation in {"snapshot", "bureau", "recovery"}:
+        if trial_dropin_pending():
+            raise RuntimeError("native release trial pending; MCP work deferred")
+        assert_serving(config, package)
     meta = compatible(package, Path(config["base"]))
     maintain = str(package / "share/grabowski/tools/maintain_runtime_state.py")
     commands = {

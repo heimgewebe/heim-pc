@@ -117,7 +117,7 @@ class NativeReleaseTests(unittest.TestCase):
                 release.write_dropin(link / "trial.conf", "[Service]\n")
             self.assertFalse((writable / "trial.conf").exists())
 
-    def transaction(self, *, reject=False, rollback=False):
+    def transaction(self, *, reject=False, rollback=False, post_commit_reject=False, existing_candidate=False):
         serving = Path("/nix/store/" + "0" * 32 + "-grabowski-operator-01234567")
         candidate = Path("/nix/store/" + "1" * 32 + "-grabowski-operator-89abcdef")
         system = Path("/nix/store/system")
@@ -126,7 +126,13 @@ class NativeReleaseTests(unittest.TestCase):
         profile = [(2, serving)]
         def profile_command(config, *args, **kwargs):
             events.append(("profile", args))
-            profile[0] = (1, candidate) if rollback else (3, candidate)
+            if args[0] == "--set":
+                profile[0] = (3, candidate)
+            elif args[0] == "--switch-generation":
+                profile[0] = (2, serving) if args[1] == "2" else (1, candidate)
+        def assert_serving(config, package):
+            if post_commit_reject and package == candidate and profile[0] == (3, candidate):
+                raise RuntimeError("post-commit verification rejected")
         def health(config, package):
             events.append(("health", package))
             if reject and package == candidate:
@@ -138,8 +144,10 @@ class NativeReleaseTests(unittest.TestCase):
                     "activation_lock": lambda: nullcontext(123),
                     "approved_system": lambda: system,
                     "selected_package": lambda c: serving,
-                    "assert_serving": lambda *a: None,
+                    "committed_package": lambda c: serving,
+                    "assert_serving": assert_serving,
                     "profile_state": lambda: profile[0],
+                    "native_generations": lambda p: {2: serving, **({3: candidate} if existing_candidate else {})},
                     "expected_package": lambda c: candidate,
                     "previous_generation": lambda *a: (1, candidate),
                     "compatible": lambda *a: {},
@@ -148,15 +156,16 @@ class NativeReleaseTests(unittest.TestCase):
                     "write_dropin": lambda *a: events.append(("trial",)),
                     "remove_trial": lambda *a: True,
                     "profile_command": profile_command,
-                    "manager": lambda c, *args, **kw: events.append(("manager", args)),
+                    "manager": lambda c, *args, **kw: "active" if args[0] == "show" else events.append(("manager", args)),
                     "health": health,
                 }
                 stack.enter_context(patch.object(release, "TRIAL", Path(temp) / "trial"))
                 stack.enter_context(patch.object(release, "TRIAL_GC_ROOT", Path(temp) / "pin"))
                 for name, effect in mocks.items():
                     stack.enter_context(patch.object(release, name, side_effect=effect))
-                if reject:
-                    with self.assertRaisesRegex(RuntimeError, "trial rejected"):
+                if reject or post_commit_reject:
+                    message = "trial rejected" if reject else "post-commit verification rejected"
+                    with self.assertRaisesRegex(RuntimeError, message):
                         release.activate(config, "update")
                 else:
                     result = release.activate(config, "rollback" if rollback else "update")
@@ -174,7 +183,20 @@ class NativeReleaseTests(unittest.TestCase):
         events, state, serving, candidate = self.transaction(reject=True)
         self.assertEqual(state, (2, serving))
         self.assertNotIn("profile", [event[0] for event in events])
-        self.assertEqual(events[-2:], [("health", serving), ("unpin",)])
+        self.assertEqual(events[-2:], [("unpin",), ("health", serving)])
+
+    def test_failed_commit_removes_only_newly_created_generation(self):
+        for existing in (False, True):
+            with self.subTest(existing=existing):
+                events, state, serving, candidate = self.transaction(
+                    post_commit_reject=True, existing_candidate=existing,
+                )
+                self.assertEqual(state, (2, serving))
+                self.assertIn(("profile", ("--switch-generation", "2")), events)
+                self.assertEqual(
+                    ("profile", ("--delete-generations", "3")) in events,
+                    not existing,
+                )
 
     def test_interrupted_trial_recovers_committed_profile_before_unpin(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -188,8 +210,9 @@ class NativeReleaseTests(unittest.TestCase):
                  patch.object(release, "TRIAL_GC_ROOT", pin), \
                  patch.object(release, "trusted_regular", side_effect=lambda path, **kw: path.read_bytes()), \
                  patch.object(release, "selected_package", return_value=serving), \
+                 patch.object(release, "committed_package", return_value=serving), \
                  patch.object(release, "manager", side_effect=lambda c, *args, **kw: "active" if args[0] == "show" else events.append(args)), \
-                 patch.object(release, "assert_serving", side_effect=RuntimeError("trial still serving")), \
+                 patch.object(release, "assert_serving", side_effect=[RuntimeError("trial still serving"), None]), \
                  patch.object(release, "health", side_effect=lambda c, p: events.append(("health", p))), \
                  patch.object(release, "release_trial_pin", side_effect=lambda: events.append(("unpin",))):
                 self.assertFalse(release.reconcile_trial({}, 123, invocation="b" * 32))
@@ -197,14 +220,19 @@ class NativeReleaseTests(unittest.TestCase):
                 self.assertTrue(release.reconcile_trial({}, 123))
             self.assertFalse(trial.exists())
             self.assertEqual(events, [("daemon-reload",), ("--job-mode=fail", "try-restart", release.UNIT),
-                                      ("health", serving), ("unpin",)])
+                                      ("unpin",), ("health", serving)])
 
     def test_restore_committed_preserves_stopped_service(self):
+        package = Path("/nix/store/committed")
         with patch.object(release, "manager", side_effect=[None, "inactive"]) as manager, \
+             patch.object(release, "committed_package", return_value=package), \
+             patch.object(release, "selected_package", return_value=package), \
+             patch.object(release, "release_trial_pin") as unpin, \
              patch.object(release, "health") as health:
             release.restore_committed_service({}, 123)
         self.assertEqual([call.args[1] for call in manager.call_args_list],
                          ["daemon-reload", "show"])
+        unpin.assert_called_once()
         health.assert_not_called()
 
     def test_restore_committed_restarts_failed_trial_not_healthy_service(self):
@@ -213,6 +241,8 @@ class NativeReleaseTests(unittest.TestCase):
                 package = Path("/nix/store/committed")
                 with patch.object(release, "manager", side_effect=[None, state] + ([None] if state == "failed" else []) + ["active"]) as manager, \
                      patch.object(release, "selected_package", return_value=package), \
+                     patch.object(release, "committed_package", return_value=package), \
+                     patch.object(release, "release_trial_pin"), \
                      patch.object(release, "assert_serving"), patch.object(release, "health") as health:
                     release.restore_committed_service({}, 123)
                 self.assertEqual(any("restart" in call.args for call in manager.call_args_list),
@@ -235,11 +265,57 @@ class NativeReleaseTests(unittest.TestCase):
                     lock.assert_not_called()
                     reconcile.assert_not_called()
 
-    def test_periodic_work_reports_pending_trial(self):
+    def test_periodic_mcp_work_reports_pending_trial(self):
         with patch.object(release.os, "geteuid", return_value=1000), \
-             patch.object(release, "trial_pending", return_value=True):
+             patch.object(release, "committed_package", return_value=Path("/nix/store/committed")), \
+             patch.object(release, "trial_dropin_pending", return_value=True):
             with self.assertRaisesRegex(RuntimeError, "trial pending"):
                 release.active_command({}, "snapshot")
+
+    def test_offline_ntfy_uses_committed_package_during_outage_or_trial(self):
+        package = Path("/nix/store/committed")
+        with patch.object(release.os, "geteuid", return_value=1000), \
+             patch.object(release, "committed_package", return_value=package), \
+             patch.object(release, "compatible", return_value={"release_id": "test"}), \
+             patch.object(release, "trial_dropin_pending", return_value=True), \
+             patch.object(release, "assert_serving", side_effect=RuntimeError("operator unavailable")) as serving, \
+             patch.object(release.os, "execve") as execute:
+            release.active_command({"base": str(package), "snapshot": "snapshot", "hygiene": "hygiene", "recovery": "recovery"}, "ntfy")
+        serving.assert_not_called()
+        self.assertEqual(execute.call_args.args[0], str(package / "bin/python3"))
+        self.assertEqual(execute.call_args.args[1][-2:], ["-m", "grabowski_ntfy_dispatch"])
+
+    def test_health_failure_does_not_retain_completed_trial_pin(self):
+        package = Path("/nix/store/committed")
+        events = []
+        with patch.object(release, "manager", side_effect=[None, "active", "active"]), \
+             patch.object(release, "committed_package", return_value=package), \
+             patch.object(release, "selected_package", return_value=package), \
+             patch.object(release, "assert_serving"), \
+             patch.object(release, "release_trial_pin", side_effect=lambda: events.append("unpin")), \
+             patch.object(release, "health", side_effect=RuntimeError("observer unavailable")):
+            with self.assertRaisesRegex(RuntimeError, "observer unavailable"):
+                release.restore_committed_service({}, 123)
+        self.assertEqual(events, ["unpin"])
+
+    def test_cleanup_does_not_wait_on_day2_for_residual_gc_pin(self):
+        with patch.object(release, "invocation_id", return_value="a" * 32), \
+             patch.object(release, "trial_pending", return_value=True), \
+             patch.object(release.subprocess, "run", return_value=type("Result", (), {"stdout": b"running"})()), \
+             patch.object(release, "activation_lock", side_effect=BlockingIOError), \
+             patch.object(release, "reconcile_trial") as reconcile:
+            release.cleanup({"systemctl": "/run/current-system/sw/bin/systemctl"})
+        reconcile.assert_not_called()
+
+    def test_compatible_profile_is_application_authority_across_system_updates(self):
+        base, selected = Path("/nix/store/fallback"), Path("/nix/store/selected")
+        with patch.object(release, "profile_state", return_value=(2, selected)), \
+             patch.object(release, "compatible") as compatible:
+            self.assertEqual(release.committed_package({"base": str(base)}), selected)
+            compatible.assert_called_once_with(selected, base)
+        with patch.object(release, "profile_state", return_value=(2, selected)), \
+             patch.object(release, "compatible", side_effect=ValueError("incompatible")):
+            self.assertEqual(release.committed_package({"base": str(base)}), base)
 
     def test_rollback_uses_native_previous_generation_after_trial(self):
         events, state, _, candidate = self.transaction(rollback=True)

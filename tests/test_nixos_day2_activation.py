@@ -2998,6 +2998,13 @@ def test_exclusive_lock_refuses_pending_application_recovery(
             return getattr(self._stat, name)
     monkeypatch.setattr(executor.os, "fstat", RootOwnedStat)
     monkeypatch.setattr(executor.os.path, "lexists", lambda path: path == "/run/grabowski-native-release-candidate")
+    # Mere lifetime protection cannot prevent repairing the system.
+    with executor._exclusive_lock():
+        pass
+    monkeypatch.setattr(
+        executor.os.path, "lexists",
+        lambda path: path.endswith("/99-native-release-trial.conf"),
+    )
     with pytest.raises(executor.RuntimeExecutorError, match="application trial recovery pending"):
         with executor._exclusive_lock():
             pytest.fail("Day2 must not switch while an application trial is pending")

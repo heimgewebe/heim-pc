@@ -1423,13 +1423,11 @@ def _exclusive_lock(scope_path: str | None = None) -> Iterator[None]:
             raise RuntimeExecutorError(
                 "another NixOS activation executor holds the lock"
             ) from exc
-        # A terminated application executor may have left its root-owned
-        # trial artifacts while its ExecStopPost is waiting for this lock.
-        # Do not switch systemd units under that pending recovery.
-        if any(os.path.lexists(path) for path in (
-            "/run/systemd/system/grabowski-operator.service.d/99-native-release-trial.conf",
-            "/run/grabowski-native-release-candidate",
-        )):
+        # Only an unresolved trial drop-in can override systemd unit selection.
+        # A residual GC pin is lifetime protection, not an activation authority.
+        if os.path.lexists(
+            "/run/systemd/system/grabowski-operator.service.d/99-native-release-trial.conf"
+        ):
             raise RuntimeExecutorError("native Grabowski application trial recovery pending")
         if (
             scope_cgroup is not None
