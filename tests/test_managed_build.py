@@ -4532,6 +4532,103 @@ class NativeNixBuildTests(unittest.TestCase):
         with self.assertRaises(managed_build.ManagedBuildError):
             self.plan()
 
+    def _operator_plan(self):
+        self.ref = "refs/heads/main"
+        self.source.update(source_ref=self.ref, source_authority="observed-main")
+        identity = {"operator_revision": "c" * 40,
+                    "operator_release_id": "cccccccc-nixos-lock" + "d" * 12 + "-contract" + "e" * 12,
+                    "operator_lock_sha256": "d" * 64}
+        mock = patch.object(managed_build, "_native_operator_identity", return_value=identity)
+        mock.start()
+        self.addCleanup(mock.stop)
+        return managed_build.native_nix_plan(
+            self.policy, repo=self.repo, revision=self.rev, ref=self.ref, home=self.home,
+            operator=True)
+
+    def test_operator_uses_same_fence_and_only_package_target(self):
+        plan = self._operator_plan()
+        system = self.plan()
+        self.assertEqual(plan["active_fence"], system["active_fence"])
+        self.assertEqual(plan["state_root"], system["state_root"])
+        self.assertNotEqual(plan["receipt"], system["receipt"])
+        self.assertNotEqual(plan["out_link"], system["out_link"])
+        self.assertEqual(plan["target"], managed_build.NATIVE_OPERATOR_TARGET)
+        self.assertEqual(managed_build._native_build_argv(plan)[-1],
+                         "path:.#grabowski-operator-pinned")
+
+    def test_operator_projection_failure_never_launches_daemon(self):
+        plan = self._operator_plan()
+        with patch.object(managed_build, "_native_operator_projection",
+                          side_effect=managed_build.ManagedBuildError("projection refused")), \
+             patch.object(managed_build.subprocess, "Popen") as start:
+            with self.assertRaisesRegex(managed_build.ManagedBuildError, "projection refused"):
+                managed_build.execute_native_nix(self.policy, plan, home=self.home)
+            start.assert_not_called()
+        self.assertFalse(Path(plan["active_fence"]).exists())
+        self.assertFalse(Path(plan["receipt"]).exists())
+
+    def test_operator_receipt_is_not_day2_and_reuses_root(self):
+        plan = self._operator_plan()
+        package = "/nix/store/" + "a" * 32 + "-grabowski-operator-cccccccc"
+        release = {"source_revision": plan["operator_revision"],
+                   "release_id": plan["operator_release_id"],
+                   "runtime_lock_sha256": plan["operator_lock_sha256"]}
+        closure = {"package_path": package, "release": release,
+                   "nar_hash": "sha256-" + "A" * 43 + "=",
+                   "closure_size_bytes": 100, "gc_root": plan["out_link"],
+                   "path_info_sha256": "b" * 64}
+        process = Mock(returncode=0)
+        process.poll.return_value = 0
+        scratch = []
+        def project(p, home, path):
+            self.assertEqual(plan, p)
+            self.assertFalse(Path(plan["active_fence"]).exists())
+            scratch.append(path)
+        def start(*args, **kwargs):
+            self.assertEqual(kwargs["cwd"], scratch[0])
+            self.assertTrue(Path(plan["active_fence"]).exists())
+            kwargs["stdout"].write((package + "\n").encode())
+            return process
+        with patch.object(managed_build, "_native_operator_projection", side_effect=project) as projection, \
+             patch.object(managed_build.subprocess, "Popen", side_effect=start) as popen, \
+             patch.object(managed_build, "_terminate_process_group"), \
+             patch.object(managed_build, "_native_verify_closure", return_value=closure), \
+             patch.object(managed_build, "_native_closure_metadata") as metadata:
+            result = managed_build.execute_native_nix(self.policy, plan, home=self.home)
+            self.assertEqual(result["kind"], "heim_pc.native_nix_operator_build_receipt")
+            self.assertFalse(result["activation_authorized"])
+            self.assertEqual(result["closure"], closure)
+            self.assertNotIn("system_closure", result["closure"])
+            self.assertNotIn("day2_metadata", result["native_build_inputs"])
+            self.assertEqual(result["native_build_inputs"]["operator_release"], release)
+            self.assertFalse(Path(plan["active_fence"]).exists())
+            self.assertFalse(scratch[0].exists())
+            replay = managed_build.execute_native_nix(self.policy, plan, home=self.home)
+            self.assertTrue(replay["idempotent_readback"])
+            projection.assert_called_once()
+            popen.assert_called_once()
+            metadata.assert_not_called()
+
+    def test_operator_failed_client_retains_shared_fence(self):
+        plan = self._operator_plan()
+        process = Mock(returncode=1)
+        process.poll.return_value = 1
+        with patch.object(managed_build, "_native_operator_projection"), \
+             patch.object(managed_build.subprocess, "Popen", return_value=process) as popen, \
+             patch.object(managed_build, "_terminate_process_group"):
+            with self.assertRaises(managed_build.ManagedBuildError):
+                managed_build.execute_native_nix(self.policy, plan, home=self.home)
+            self.assertTrue(Path(plan["active_fence"]).exists())
+            with self.assertRaisesRegex(managed_build.ManagedBuildError, "reconciliation"):
+                managed_build.execute_native_nix(self.policy, self.plan(), home=self.home)
+            self.assertEqual(popen.call_count, 1)
+
+    def test_operator_requires_main_before_remote_access(self):
+        with patch.object(managed_build, "_native_read") as read:
+            with self.assertRaisesRegex(managed_build.ManagedBuildError, "observed Heim-PC main"):
+                managed_build._native_operator_identity(self.source, self.home)
+            read.assert_not_called()
+
     def test_native_source_rejects_bad_revision_and_ref(self):
         # The real verifier is available after temporarily unpatching by
         # invoking a separately retained original function below.
