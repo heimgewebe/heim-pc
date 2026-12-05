@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import importlib.util
 import io
+import json
 import subprocess
 import sys
 import tarfile
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts/grabowski_source_pin.py"
 SPEC = importlib.util.spec_from_file_location("grabowski_source_pin", SCRIPT)
@@ -138,6 +140,63 @@ class SourcePinTests(unittest.TestCase):
     def test_same_revision_archive_change_refused(self):
         with self.assertRaisesRegex(ValueError, "archive bytes changed"):
             pin.prepare(self.files, self.old, OLD, self.old + b"\x00")
+
+
+    def test_build_operator_projects_only_scratch_tree(self):
+        exported = io.BytesIO()
+        with tarfile.open(fileobj=exported, mode="w") as tar:
+            for name, value in self.files.items():
+                data = value.encode()
+                member = tarfile.TarInfo(name)
+                member.size = len(data)
+                tar.addfile(member, io.BytesIO(data))
+        target = Path("/nix/store/" + "a" * 32 + "-grabowski-operator-" + NEW[:8])
+        manifest = target / "share/grabowski/nixos-release.json"
+        launcher = target / "bin/grabowski-operator"
+        original_read = Path.read_text
+        original_file = Path.is_file
+        scratch_paths = []
+        expected = fixture_files(NEW, self.new)
+
+        def command(argv, **kwargs):
+            if argv == ["git", "rev-parse", "HEAD"]:
+                return OLD + "\n"
+            if argv == ["git", "archive", OLD]:
+                return exported.getvalue()
+            scratch = kwargs["cwd"]
+            scratch_paths.append(scratch)
+            self.assertEqual(argv, ["nix", "build", "--no-link", "--print-out-paths",
+                                   "--no-write-lock-file",
+                                   f"path:{scratch}#grabowski-operator-pinned"])
+            self.assertEqual({name: original_read(scratch / name) for name in pin.SITES}, expected)
+            return str(target) + "\n"
+
+        def read(path, *args, **kwargs):
+            if path == manifest:
+                return json.dumps({"source_revision": NEW,
+                                   "release_id": pin.read_pin(expected).release,
+                                   "runtime_lock_sha256": pin.digest(LOCK)})
+            return original_read(path, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with (patch.object(pin, "main_revision", side_effect=[OLD, NEW, NEW]),
+                  patch.object(pin, "require_clean_pin_files"),
+                  patch.object(pin, "download_archive", side_effect=[self.old, self.new]),
+                  patch.object(pin.subprocess, "check_output", side_effect=command),
+                  patch.object(Path, "read_text", read),
+                  patch.object(Path, "is_file", lambda p: p == launcher or original_file(p))):
+                self.assertEqual(pin.build_operator(root), target)
+            self.assertEqual(list(root.iterdir()), [])
+            self.assertEqual(len(scratch_paths), 1)
+            self.assertFalse(scratch_paths[0].exists())
+
+    def test_build_operator_refuses_nonprotected_recipe(self):
+        with (patch.object(pin, "main_revision", return_value=NEW),
+              patch.object(pin.subprocess, "check_output", return_value=OLD + "\n") as command):
+            with self.assertRaisesRegex(ValueError, "exact protected Heim-PC main"):
+                pin.build_operator(Path("/unused"))
+            command.assert_called_once()
 
 
 if __name__ == "__main__":

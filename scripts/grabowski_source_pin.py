@@ -3,6 +3,8 @@
 
 Default: print a Git patch. --apply: apply that patch to clean pin files in
 the current checkout. No commit, push, build, deployment or activation.
+--build-operator: realize only the immutable operator package in a temporary
+source projection; never mutate the checkout or activate a system generation.
 Lock/entrypoint changes require a separate packaging update.
 """
 from __future__ import annotations
@@ -12,10 +14,12 @@ import base64
 import difflib
 import hashlib
 import io
+import json
 import re
 import subprocess
 import sys
 import tarfile
+import tempfile
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
@@ -150,9 +154,9 @@ def render_patch(before: dict[str, str], after: dict[str, str]) -> str:
     )
 
 
-def main_revision() -> str:
+def main_revision(repository: str = REPOSITORY) -> str:
     revision = subprocess.check_output(
-        ["gh", "api", f"repos/{REPOSITORY}/branches/main", "--jq", ".commit.sha"],
+        ["gh", "api", f"repos/{repository}/branches/main", "--jq", ".commit.sha"],
         text=True, timeout=30,
     ).strip()
     if not SHA.fullmatch(revision):
@@ -178,12 +182,60 @@ def require_clean_pin_files(root: Path) -> None:
         subprocess.run(["git", "diff", "--quiet", *options, "--", *SITES], cwd=root, check=True)
 
 
+def build_operator(root: Path) -> Path:
+    """Reuse the reviewed package recipe, only projecting pins into a scratch tree."""
+    base = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=root, text=True, timeout=30
+    ).strip()
+    if not SHA.fullmatch(base) or base != main_revision("heimgewebe/heim-pc"):
+        raise ValueError("standalone build requires exact protected Heim-PC main")
+    require_clean_pin_files(root)
+    revision = main_revision()
+    with tempfile.TemporaryDirectory(prefix="grabowski-standalone-build-") as directory:
+        scratch = Path(directory)
+        # Git objects, not local mutable files, bind the recipe and flake lock.
+        exported = subprocess.check_output(["git", "archive", base], cwd=root, timeout=60)
+        with tarfile.open(fileobj=io.BytesIO(exported)) as archive:
+            archive.extractall(scratch, filter="data")
+        files = {path: (scratch / path).read_text(encoding="utf-8") for path in SITES}
+        old = read_pin(files)
+        old_archive = download_archive(old.revision)
+        new_archive = old_archive if revision == old.revision else download_archive(revision)
+        projected = prepare(files, old_archive, revision, new_archive)
+        for path, content in projected.items():
+            (scratch / path).write_text(content, encoding="utf-8")
+        if main_revision() != revision:
+            raise ValueError("upstream main advanced during standalone preparation")
+        result = subprocess.check_output(
+            ["nix", "build", "--no-link", "--print-out-paths", "--no-write-lock-file",
+             f"path:{scratch}#grabowski-operator-pinned"],
+            cwd=scratch, text=True, timeout=2400,
+        ).strip()
+        if not re.fullmatch(r"/nix/store/[0-9a-z]{32}-grabowski-operator-" + revision[:8], result):
+            raise ValueError("unexpected standalone operator output")
+        package = Path(result)
+        release = json.loads((package / "share/grabowski/nixos-release.json").read_text())
+        expected = read_pin(projected)
+        if (not isinstance(release, dict)
+                or release.get("source_revision") != expected.revision
+                or release.get("release_id") != expected.release
+                or release.get("runtime_lock_sha256") != expected.lock
+                or not (package / "bin/grabowski-operator").is_file()):
+            raise ValueError("standalone operator release identity mismatch")
+        return package
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--apply", action="store_true", help="apply only the validated Git patch")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--apply", action="store_true", help="apply only the validated Git patch")
+    mode.add_argument("--build-operator", action="store_true", help="build only the independent Nix operator package")
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
     try:
+        if args.build_operator:
+            print(build_operator(root))
+            return 0
         # Never overwrite concurrent local changes, including staged pin edits.
         require_clean_pin_files(root)
         files = {}
