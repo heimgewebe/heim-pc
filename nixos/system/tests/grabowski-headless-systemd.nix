@@ -441,14 +441,21 @@ pkgs.testers.runNixOSTest {
                 check + "org.freedesktop.UPower.PowerProfiles." + action + " --process " + pid
             )
             assert code == 1, (action, code, output)
-        # A separate system unit with the same UID and sandbox flag has no
-        # active desktop seat and must not inherit the operator's grant.
-        machine.succeed(
-            "systemd-run --wait --collect --property=User=alex "
-            "--property=NoNewPrivileges=yes --pipe "
-            "${pkgs.bash}/bin/bash -c '"
-            + check + hold + " --process $$; test $? = 1'"
-        )
+        # Use the actual operator identity, not a possibly unrelated test user.
+        # Neither a similarly sandboxed nor an ordinary separate unit may
+        # inherit the grant. Disable systemd expansion so Bash receives its
+        # own PID and status expressions verbatim.
+        import shlex
+        user = machine.succeed("systemctl show -P User grabowski-operator.service").strip()
+        assert user and user != "root"
+        for nnp in ("yes", "no"):
+            machine.succeed(
+                "systemd-run --wait --collect --expand-environment=no "
+                "--property=User=" + shlex.quote(user) + " "
+                "--property=NoNewPrivileges=" + nnp + " --pipe "
+                "${pkgs.bash}/bin/bash -c '"
+                + check + hold + " --process \"$$\"; test $? = 1'"
+            )
     with subtest("packaged Grabowski job retention runs under real systemd sandbox"):
         # Real VM: test the pinned executable and root provisioning under
         # ProtectHome, not a bypass through the developer checkout.

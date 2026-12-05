@@ -15,6 +15,10 @@ in
   # Permit only lifetime-bound PPD holds from the real headless system
   # service. Do not grant permanent profile changes, configuration changes,
   # or permissions to other processes running under the same UID.
+  # PPD authorizes the action, not the profile argument or hold duration.
+  # The grant covers any profile hold within the operator's service cgroup;
+  # use bounded powerprofilesctl launch comparisons (connection-lifetime hold),
+  # not indefinite holds. Thermal hardware safeguards remain independent.
   security.polkit.extraConfig = ''
     polkit.addRule(function(action, subject) {
       if (action.id === "org.freedesktop.UPower.PowerProfiles.hold-profile" &&
