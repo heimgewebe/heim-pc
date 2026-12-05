@@ -384,7 +384,9 @@ def reconcile_trial(config: dict, lock_fd: int, *, invocation: str | None = None
 
 
 def profile_command(config: dict, *args: str, lock_fd: int) -> str:
-    return run(config, [config["nix_env"], "--profile", str(PROFILE), *args], timeout=None, lock_fd=lock_fd)
+    return run(config, [config["nix_env"], "--profile", str(PROFILE), *args],
+               env={**ENV, "XDG_CACHE_HOME": "/tmp/grabowski-native-release-cache"},
+               timeout=None, lock_fd=lock_fd)
 
 
 def pin_trial_candidate(config: dict, candidate: Path, gc_root: Path) -> None:
@@ -426,14 +428,46 @@ def approved_system() -> Path:
     return paths[0]
 
 
+def system_state(config: dict) -> str:
+    # Degraded is a legitimate systemd state with a nonzero command exit.
+    result = subprocess.run([config["systemctl"], "--system", "is-system-running"],
+                            env=ENV, capture_output=True, timeout=10, check=False)
+    state = result.stdout.decode("ascii").strip()
+    if state not in {"initializing", "starting", "running", "degraded",
+                     "maintenance", "stopping", "offline"}:
+        raise RuntimeError("native system manager state unavailable")
+    return state
+
+
+def trial_action(config: dict) -> str:
+    properties = dict(line.split("=", 1) for line in manager(
+        config, "show", UNIT, "--property=ActiveState", "--property=SubState",
+    ).splitlines())
+    state = properties.get("ActiveState")
+    if state == "active":
+        return "try-restart"
+    if state == "failed" or (
+        state == "activating"
+        and properties.get("SubState") in {"auto-restart", "auto-restart-queued"}
+    ):
+        # Recovery must also work if the selected package cannot serve.
+        return "restart"
+    raise RuntimeError("operator deliberately stopped or changing state; no application trial")
+
+
 def activate(config: dict, mode: str) -> dict:
     invocation = invocation_id()
     with activation_lock() as lock_fd:
+        if system_state(config) not in {"running", "degraded"}:
+            raise RuntimeError("application trial requires a running system manager")
         system = approved_system()
         base = Path(config["base"])
         reconcile_trial(config, lock_fd)
         serving = selected_package(config)
-        assert_serving(config, serving)
+        if trial_action(config) == "try-restart":
+            assert_serving(config, serving)
+        elif serving != committed_package(config):
+            raise RuntimeError("failed operator is not bound to the committed application")
         candidate = expected_package(config) if mode == "update" else None
         if candidate == serving:
             return {"status": "already_current", "package": str(serving)}
@@ -463,7 +497,9 @@ def activate(config: dict, mode: str) -> dict:
         existing_generations = None
         try:
             manager(config, "daemon-reload", lock_fd=lock_fd)
-            manager(config, "--job-mode=fail", "try-restart", UNIT, lock_fd=lock_fd)
+            # Re-observe the native state after reload. Never turn an explicit
+            # stop into a start simply because the trial was prepared earlier.
+            manager(config, "--job-mode=fail", trial_action(config), UNIT, lock_fd=lock_fd)
             health(config, candidate)
             if approved_system() != system:
                 raise RuntimeError("system generation changed during application trial")
@@ -520,9 +556,7 @@ def cleanup(config: dict) -> None:
     invocation = invocation_id()
     if not trial_pending():
         return
-    state = subprocess.run([config["systemctl"], "--system", "is-system-running"],
-                           env=ENV, capture_output=True, timeout=10, check=False)
-    if state.stdout.strip() not in {b"running", b"degraded"}:
+    if system_state(config) in {"stopping", "offline"}:
         # /run is discarded on shutdown. Do not wait on a system switch
         # or queue an operator start while PID 1 is stopping services.
         return

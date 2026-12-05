@@ -321,6 +321,23 @@ in
         TimeoutStopSec = "infinity";
         KillMode = "mixed";
         UMask = "0077";
+        # Root owns native profile and manager transitions, not arbitrary
+        # persistent filesystem changes. The observer runs as alex and
+        # writes only its existing Grabowski state.
+        NoNewPrivileges = true;
+        PrivateTmp = true;
+        ProtectSystem = "strict";
+        ReadWritePaths = [
+          "/run"
+          "/nix/var/nix/profiles"
+          "/home/alex/.local/state/grabowski"
+        ];
+        ProtectKernelTunables = true;
+        ProtectKernelModules = true;
+        ProtectKernelLogs = true;
+        ProtectControlGroups = true;
+        CapabilityBoundingSet =
+          "~CAP_SYS_ADMIN CAP_SYS_MODULE CAP_SYS_RAWIO CAP_SYS_BOOT CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_TIME";
       };
     };
 

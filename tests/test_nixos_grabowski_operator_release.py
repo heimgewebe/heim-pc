@@ -117,7 +117,7 @@ class NativeReleaseTests(unittest.TestCase):
                 release.write_dropin(link / "trial.conf", "[Service]\n")
             self.assertFalse((writable / "trial.conf").exists())
 
-    def transaction(self, *, reject=False, rollback=False, post_commit_reject=False, existing_candidate=False):
+    def transaction(self, *, reject=False, rollback=False, post_commit_reject=False, existing_candidate=False, failed_operator=False):
         serving = Path("/nix/store/" + "0" * 32 + "-grabowski-operator-01234567")
         candidate = Path("/nix/store/" + "1" * 32 + "-grabowski-operator-89abcdef")
         system = Path("/nix/store/system")
@@ -131,6 +131,8 @@ class NativeReleaseTests(unittest.TestCase):
             elif args[0] == "--switch-generation":
                 profile[0] = (2, serving) if args[1] == "2" else (1, candidate)
         def assert_serving(config, package):
+            if failed_operator and package == serving:
+                raise RuntimeError("previous operator is failed")
             if post_commit_reject and package == candidate and profile[0] == (3, candidate):
                 raise RuntimeError("post-commit verification rejected")
         def health(config, package):
@@ -143,6 +145,8 @@ class NativeReleaseTests(unittest.TestCase):
                     "invocation_id": lambda: "a" * 32,
                     "activation_lock": lambda: nullcontext(123),
                     "approved_system": lambda: system,
+                    "system_state": lambda c: "running",
+                    "trial_action": lambda c: "restart" if failed_operator else "try-restart",
                     "selected_package": lambda c: serving,
                     "committed_package": lambda c: serving,
                     "assert_serving": assert_serving,
@@ -198,6 +202,39 @@ class NativeReleaseTests(unittest.TestCase):
                     not existing,
                 )
 
+    def test_rollback_of_failed_operator_can_start_previous_generation(self):
+        events, state, serving, candidate = self.transaction(rollback=True, failed_operator=True)
+        self.assertEqual(state, (1, candidate))
+        self.assertIn(("manager", ("--job-mode=fail", "restart", release.UNIT)), events)
+        self.assertLess(events.index(("health", candidate)), events.index(("profile", ("--switch-generation", "1"))))
+
+    def test_trial_action_distinguishes_failed_from_deliberate_stop(self):
+        for state, substate, action in (
+            ("active", "running", "try-restart"),
+            ("failed", "failed", "restart"),
+            ("activating", "auto-restart", "restart"),
+            ("activating", "auto-restart-queued", "restart"),
+            ("inactive", "dead", None),
+            ("deactivating", "stop-sigterm", None),
+            ("activating", "start", None),
+        ):
+            with self.subTest(state=state, substate=substate):
+                with patch.object(release, "manager", return_value=f"ActiveState={state}\nSubState={substate}"):
+                    if action is None:
+                        with self.assertRaisesRegex(RuntimeError, "deliberately stopped"):
+                            release.trial_action({})
+                    else:
+                        self.assertEqual(release.trial_action({}), action)
+
+    def test_activation_refuses_non_running_system(self):
+        with patch.object(release, "invocation_id", return_value="a" * 32), \
+             patch.object(release, "activation_lock", return_value=nullcontext(123)), \
+             patch.object(release, "system_state", return_value="starting"), \
+             patch.object(release, "approved_system") as approved:
+            with self.assertRaisesRegex(RuntimeError, "running system manager"):
+                release.activate({}, "update")
+        approved.assert_not_called()
+
     def test_interrupted_trial_recovers_committed_profile_before_unpin(self):
         with tempfile.TemporaryDirectory() as directory:
             trial = Path(directory) / "trial"
@@ -250,7 +287,7 @@ class NativeReleaseTests(unittest.TestCase):
                 health.assert_called_once_with({}, package)
 
     def test_cleanup_waits_for_shared_lock_only_while_system_running(self):
-        for state in (b"running", b"stopping"):
+        for state in (b"running", b"degraded", b"starting", b"maintenance", b"stopping", b"offline"):
             with self.subTest(state=state):
                 with patch.object(release, "invocation_id", return_value="a" * 32), \
                      patch.object(release, "trial_pending", return_value=True), \
@@ -258,7 +295,7 @@ class NativeReleaseTests(unittest.TestCase):
                      patch.object(release, "activation_lock", return_value=nullcontext(123)) as lock, \
                      patch.object(release, "reconcile_trial") as reconcile:
                     release.cleanup({"systemctl": "/run/current-system/sw/bin/systemctl"})
-                if state == b"running":
+                if state not in {b"stopping", b"offline"}:
                     lock.assert_called_once_with(wait=True)
                     reconcile.assert_called_once()
                 else:

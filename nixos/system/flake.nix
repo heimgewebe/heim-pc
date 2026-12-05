@@ -1246,6 +1246,14 @@ PY
           assert proof.systemd.services."grabowski-operator-release@".serviceConfig.User == "root";
           assert proof.systemd.services."grabowski-operator-release@".serviceConfig.Type == "oneshot";
           assert proof.systemd.services."grabowski-operator-release@".serviceConfig.TimeoutStopSec == "infinity";
+          assert proof.systemd.services."grabowski-operator-release@".serviceConfig.NoNewPrivileges;
+          assert proof.systemd.services."grabowski-operator-release@".serviceConfig.PrivateTmp;
+          assert proof.systemd.services."grabowski-operator-release@".serviceConfig.ProtectSystem == "strict";
+          assert proof.systemd.services."grabowski-operator-release@".serviceConfig.ReadWritePaths == [
+            "/run"
+            "/nix/var/nix/profiles"
+            "/home/alex/.local/state/grabowski"
+          ];
           assert proof.systemd.services."grabowski-operator-release@".wantedBy == [ ];
           assert refresh.User == "alex" && refresh.Group == "users";
           assert refresh.Type == "oneshot" && refresh.NoNewPrivileges;
