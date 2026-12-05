@@ -1000,7 +1000,10 @@ PY
         # against the actual Seagate Stage0 root, not synthetic LUKS storage.
         # A successful evaluation does NOT prove physical GPU or peripherals.
         seagate-workstation-candidate-contract =
-          let cfg = self.nixosConfigurations.heim-pc-seagate-workstation-candidate.config;
+          let
+            cfg = self.nixosConfigurations.heim-pc-seagate-workstation-candidate.config;
+            liveCfg = self.nixosConfigurations.heim-pc-seagate-grabowski-headless-candidate.config;
+            polkitAutostart = "xdg/autostart/polkit-gnome-authentication-agent-1.desktop";
           in
           assert cfg.system.configurationRevision == sourceRevision;
           assert !cfg.system.switch.enable;
@@ -1025,7 +1028,23 @@ PY
           assert !(builtins.elem "nomodeset" cfg.boot.kernelParams);
           assert cfg.services.pipewire.enable;
           assert cfg.virtualisation.podman.enable;
+          assert cfg.services.xserver.desktopManager.xfce.enable;
+          assert liveCfg.services.xserver.desktopManager.xfce.enable;
           pkgs.runCommand "heim-pc-seagate-workstation-candidate-contract" {} ''
+            for entry in "${cfg.environment.etc.${polkitAutostart}.source}" "${liveCfg.environment.etc.${polkitAutostart}.source}"; do
+              grep -Fx 'NotShowIn=KDE;' "$entry"
+              grep -E '^Exec=.*/polkit-gnome-authentication-agent-1$' "$entry"
+              if grep -Eq '^(Hidden=true|OnlyShowIn=)' "$entry"; then
+                echo "GNOME Polkit override must not disable non-KDE sessions" >&2
+                exit 1
+              fi
+            done
+            condition=${pkgs.systemd}/lib/systemd/systemd-xdg-autostart-condition
+            if XDG_CURRENT_DESKTOP=KDE "$condition" "" KDE; then
+              echo "GNOME Polkit must not start under KDE" >&2
+              exit 1
+            fi
+            XDG_CURRENT_DESKTOP=XFCE "$condition" "" KDE
             mkdir -p "$out"
           '';
 

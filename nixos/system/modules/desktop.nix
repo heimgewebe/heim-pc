@@ -46,6 +46,16 @@ in {
     # The local dual-monitor workstation remains Plasma/Wayland.
     # Xfce supplies a lightweight, independent X11 session for iPad XRDP.
     services.xserver.desktopManager.xfce.enable = true;
+
+    # The XFCE package also exports a GNOME Polkit autostart entry into the
+    # Plasma session, where a native KDE agent already handles authentication.
+    # Override only that desktop entry through /etc/xdg (higher XDG priority),
+    # retaining the upstream executable and all non-KDE session behavior.
+    environment.etc."xdg/autostart/polkit-gnome-authentication-agent-1.desktop".source =
+      pkgs.runCommand "polkit-gnome-autostart-exclude-kde.desktop" {} ''
+        substitute ${pkgs.polkit_gnome}/etc/xdg/autostart/polkit-gnome-authentication-agent-1.desktop "$out" \
+          --replace-fail '#OnlyShowIn=GNOME;XFCE;Unity;' 'NotShowIn=KDE;'
+      '';
     services.displayManager.defaultSession = "plasma";
 
     # A separate UID is required: concurrent graphical sessions of the same
