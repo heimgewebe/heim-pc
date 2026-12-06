@@ -617,9 +617,8 @@ in
       unitConfig.ConditionUser = "alex";
       wantedBy = [ "timers.target" ];
       timerConfig = {
-        OnStartupSec = "1min";
-        OnUnitInactiveSec = "3min";
-        # Recover scheduling after user-manager reload/reexec.
+        # One wall-clock cadence; Persistent catches missed calendar runs
+        # after user-manager startup/reexec without a second periodic trigger.
         OnCalendar = "*-*-* *:0/5:00";
         Persistent = true;
         AccuracySec = "10s";
