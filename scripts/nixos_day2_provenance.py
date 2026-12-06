@@ -84,6 +84,33 @@ def _main_matches(branch: Any, revision: str) -> bool:
             and branch["commit"].get("sha") == revision)
 
 
+def _protected_source_matches(
+    api: Callable[[str], Any], revision: str, *, allow_ancestor: bool,
+) -> bool:
+    branch = api(f"repos/{REPO}/branches/main")
+    if _main_matches(branch, revision):
+        return True
+    if not allow_ancestor or not isinstance(branch, dict) or branch.get("protected") is not True:
+        return False
+    commit = branch.get("commit")
+    head = commit.get("sha") if isinstance(commit, dict) else None
+    if (not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}", head)
+            or not re.fullmatch(r"[0-9a-f]{40}", revision)):
+        return False
+    # Compare immutable commit identities, never a mutable branch name.
+    # A signed merge-group build alone need not have reached protected main.
+    comparison = api(f"repos/{REPO}/compare/{revision}...{head}")
+    if not isinstance(comparison, dict):
+        return False
+    base = comparison.get("base_commit")
+    merge_base = comparison.get("merge_base_commit")
+    return (
+        comparison.get("status") == "ahead"
+        and isinstance(base, dict) and base.get("sha") == revision
+        and isinstance(merge_base, dict) and merge_base.get("sha") == revision
+    )
+
+
 def _source_ref(run: dict[str, Any]) -> str | None:
     branch, event = run.get("head_branch"), run.get("event")
     if event == "workflow_dispatch" and branch == "main":
@@ -169,14 +196,18 @@ def verify(
     path_info: Callable[[str], dict[str, Any]],
     embedded_revision: Callable[[str], str],
     attest: Callable[[bytes, dict[str, Any]], Any],
+    booted_closure: str | None = None,
 ) -> dict[str, Any]:
     receipt = managed_nix.validate_build_receipt(_load(receipt_raw))
     if receipt.get("schema_version") != 2 or receipt.get("profile") != "native-nix":
         raise ProvenanceError("canonical native build receipt required")
     revision = receipt["source_revision"]
     closure = receipt["system_closure"]
-    if not _main_matches(api(f"repos/{REPO}/branches/main"), revision):
-        raise ProvenanceError("receipt is not current protected main")
+    if booted_closure is not None and booted_closure != closure:
+        raise ProvenanceError("receipt does not bind the booted closure")
+    allow_ancestor = booted_closure is not None
+    if not _protected_source_matches(api, revision, allow_ancestor=allow_ancestor):
+        raise ProvenanceError("receipt is not current protected main or an eligible booted ancestor")
     if embedded_revision(closure) != revision:
         raise ProvenanceError("local closure source revision mismatch")
     paths = path_info(closure)
@@ -211,7 +242,7 @@ def verify(
     ), run)
     predicate = _predicate(run, material)
     _verified_predicate(attest(material, predicate), predicate)
-    if not _main_matches(api(f"repos/{REPO}/branches/main"), revision):
+    if not _protected_source_matches(api, revision, allow_ancestor=allow_ancestor):
         raise ProvenanceError("protected main changed during verification")
     return {
         "schema_version": 1,
@@ -356,10 +387,26 @@ def _live_readers() -> dict[str, Callable[..., Any]]:
     return {"api": api, "path_info": paths, "embedded_revision": source, "attest": attest}
 
 
-def verify_live(receipt_path: Path) -> dict[str, Any]:
+def _boot_identity() -> tuple[str, str]:
+    booted = str(Path("/run/booted-system").resolve(strict=True))
+    current = str(Path("/run/current-system").resolve(strict=True))
+    profile = str(Path("/nix/var/nix/profiles/system").resolve(strict=True))
+    boot_id = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+    if booted != current or booted != profile or not boot_id:
+        raise ProvenanceError("booted, current and system profile do not agree")
+    return booted, boot_id
+
+
+def verify_live(receipt_path: Path, *, booted_ancestor: bool = False) -> dict[str, Any]:
     with receipt_path.open("rb") as stream:
         raw = stream.read(MAX_OUTPUT + 1)
-    return verify(raw, **_live_readers())
+    # This read-only option is for promotion of a real test boot, not staging.
+    # The existing activation preparer always retains strict current-main verification.
+    before = _boot_identity() if booted_ancestor else None
+    result = verify(raw, **_live_readers(), booted_closure=before[0] if before else None)
+    if before is not None and _boot_identity() != before:
+        raise ProvenanceError("boot identity changed during ancestor verification")
+    return result
 
 
 def prepare_live_activation_request(
@@ -384,9 +431,11 @@ def prepare_live_activation_request(
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("receipt", type=Path)
+    parser.add_argument("--booted-ancestor", action="store_true",
+                        help="Reverify an exact, already booted ancestor of protected main for promotion; never authorize activation.")
     args = parser.parse_args()
     try:
-        result = verify_live(args.receipt)
+        result = verify_live(args.receipt, booted_ancestor=args.booted_ancestor)
     except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError, RuntimeError) as exc:
         print(f"Day2 provenance not verified: {exc}", file=sys.stderr)
         return 1
