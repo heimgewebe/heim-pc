@@ -14,7 +14,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "nixos" / "system"
-ROOT_LOCK_SHA256 = "6d37b9f781c7a3aed15c3d48470beb481e7171df234b56662cec7f50095641f6"
+ROOT_LOCK_SHA256 = "ba32265d268ce6afe794d4543a38bd315e973f854797cb1340cbc789605334e2"
 TEST_SOURCE_REVISION = "a" * 40
 
 
