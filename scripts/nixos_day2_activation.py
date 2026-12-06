@@ -169,6 +169,13 @@ def _load_contract() -> dict[str, Any]:
             "external_request_digests_required": True,
             "promotion_authorized": False,
         },
+        "read-promotion-receipt": {
+            "promotion_receipt_file": "promotion-receipt.json",
+            "effect": "read-only-same-boot-promotion-receipt-readback",
+            "external_request_digests_required": True,
+            "same_tested_boot_required": True,
+            "promotion_authorized": False,
+        },
         "observe-next-boot": {
             "staging_receipt_file": "staging-receipt.json",
             "external_expected_sha256_required": True,
@@ -192,6 +199,7 @@ def _load_contract() -> dict[str, Any]:
             "boot_critical_execution_implemented_here": True,
             "named_approved_promotion_implemented_here": True,
             "boot_critical_staging_receipt_file": "staging-receipt.json",
+            "boot_critical_promotion_receipt_file": "promotion-receipt.json",
             "boot_critical_external_expected_boot_id_required": True,
             "boot_critical_switch_argument": "boot",
         },
@@ -461,17 +469,19 @@ def _stage_bound_request_files(
         _require_canonical_digest(_read_bound_json(_request_dir(request_id) / name), digest, name)
 
 
-def _publish_staging_receipt(request_id: str, receipt: dict[str, Any]) -> None:
-    """Publish the existing receipt under the activation lock, before stdout."""
+def _publish_request_receipt(request_id: str, receipt: dict[str, Any], *, kind: str) -> None:
+    """Publish an executor result under the existing lock before stdout."""
+    if kind not in {"staging", "promotion"}:
+        raise RuntimeExecutorError("unsupported executor receipt kind")
     directory = _request_dir(request_id)
-    destination = directory / "staging-receipt.json"
+    destination = directory / (kind + "-receipt.json")
     data = _canonical_json(receipt) + b"\n"
     if len(data) > MAX_FILE_BYTES or os.path.lexists(destination):
-        raise RuntimeExecutorError("staging receipt destination is unavailable")
+        raise RuntimeExecutorError(f"{kind} receipt destination is unavailable")
     try:
         # The root-only directory and activation lock serialize all supported
         # publishers. A crash before rename leaves no published receipt.
-        fd, temporary = tempfile.mkstemp(prefix=".staging-receipt-", dir=directory)
+        fd, temporary = tempfile.mkstemp(prefix=f".{kind}-receipt-", dir=directory)
         try:
             with os.fdopen(fd, "wb") as stream:
                 os.fchmod(stream.fileno(), 0o600)
@@ -479,7 +489,7 @@ def _publish_staging_receipt(request_id: str, receipt: dict[str, Any]) -> None:
                 stream.flush()
                 os.fsync(stream.fileno())
             if os.path.lexists(destination):
-                raise RuntimeExecutorError("staging receipt destination appeared")
+                raise RuntimeExecutorError(f"{kind} receipt destination appeared")
             os.rename(temporary, destination)
             dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
             try:
@@ -490,9 +500,17 @@ def _publish_staging_receipt(request_id: str, receipt: dict[str, Any]) -> None:
             if os.path.lexists(temporary):
                 os.unlink(temporary)
     except OSError as exc:
-        raise RuntimeExecutorError("staging receipt publication failed") from exc
+        raise RuntimeExecutorError(f"{kind} receipt publication failed") from exc
     if _read_bound_json(destination) != receipt:
-        raise RuntimeExecutorError("published staging receipt differs from result")
+        raise RuntimeExecutorError(f"published {kind} receipt differs from result")
+
+
+def _publish_staging_receipt(request_id: str, receipt: dict[str, Any]) -> None:
+    _publish_request_receipt(request_id, receipt, kind="staging")
+
+
+def _publish_promotion_receipt(request_id: str, receipt: dict[str, Any]) -> None:
+    _publish_request_receipt(request_id, receipt, kind="promotion")
 
 
 def _parse_request_bundle(text: str | None) -> dict[str, Any] | None:
@@ -2527,6 +2545,78 @@ def _execute_approved_promotion(
     return result
 
 
+def read_promotion_receipt(
+    *, request_id: str, expected_build_receipt_sha256: str,
+    expected_authority_sha256: str, expected_plan_sha256: str,
+    expected_target: str, expected_source_artifact_sha256: str,
+    expected_staging_receipt_sha256: str, expected_observed_boot_id: str,
+) -> dict[str, Any]:
+    """Recover the original root-owned execution receipt without replaying.
+
+    The same tested boot and all original request bindings are required.
+    Expired authority is historical evidence only. This read does not prove
+    fresh application health or persistent-state observation; the existing
+    observe-approved-promotion operation remains responsible for fresh state.
+    """
+    _require_root()
+    executor_cgroup = _require_dedicated_scope(request_id)
+    with _exclusive_lock(executor_cgroup):
+        build, authority, candidate = _load_request(request_id)
+        _require_canonical_digest(build, expected_build_receipt_sha256, "build receipt")
+        _require_canonical_digest(authority, expected_authority_sha256, "promotion authority")
+        _require_canonical_digest(candidate, expected_plan_sha256, "promotion plan")
+        plan = managed_nix.validate_persistent_promotion_plan(candidate)
+        staging = _read_bound_json(_request_dir(request_id) / "staging-receipt.json")
+        _require_canonical_digest(staging, expected_staging_receipt_sha256, "staging receipt")
+        receipt = _read_bound_json(_request_dir(request_id) / "promotion-receipt.json")
+        material = dict(receipt)
+        if material.pop("receipt_sha256", None) != _sha256_json(material):
+            raise RuntimeExecutorError("invalid promotion receipt self digest")
+        boot_id = _require_boot_id(expected_observed_boot_id)
+        expected = {
+            "schema_version": 1,
+            "kind": "heim_pc.nixos_activation_runtime_execution_v1",
+            "result": "executed",
+            "operation": "persistent-promotion",
+            "mode": "boot-critical-approved",
+            "request_id": request_id,
+            "target": expected_target,
+            "source_revision": plan["source_revision"],
+            "system_closure": plan["system_closure"],
+            "prior_closure": plan["prior_closure"],
+            "build_receipt_sha256": expected_build_receipt_sha256,
+            "authority_sha256": expected_authority_sha256,
+            "plan_sha256": expected_plan_sha256,
+            "staging_receipt_sha256": expected_staging_receipt_sha256,
+            "boot_id": boot_id,
+            "pre_persistent_state_sha256": plan["prior_persistent_state_sha256"],
+            "named_approved_promoted": True,
+            "profile_mutated": False,
+            "transaction_gc_roots_released": True,
+            "final_activation_receipt_established": False,
+            "independent_runtime_readback_established": False,
+            "persistent_state_observation_provenance_established": False,
+        }
+        if (
+            plan["target"] != expected_target
+            or plan["authority_sha256"] != expected_authority_sha256
+            or plan["build_receipt_sha256"] != expected_build_receipt_sha256
+            or plan["source_artifact_sha256"] != _require_sha256(
+                expected_source_artifact_sha256, "expected source artifact sha256"
+            )
+            or managed_nix.validate_build_receipt(build)["effect_scope"] != "boot-critical"
+            or any(receipt.get(key) != value for key, value in expected.items())
+            or type(receipt.get("schema_version")) is not int
+            or any(receipt.get(key) is not value for key, value in expected.items()
+                   if isinstance(value, bool))
+            or _read_boot_id() != boot_id
+        ):
+            raise RuntimeExecutorError("promotion receipt does not bind the exact tested request")
+        # Return the original bytes' object, never reconstruct success from
+        # today's profile state. A separate observer checks current state.
+        return receipt
+
+
 def observe_approved_promotion(
     *, request_id: str, promotion_receipt: Mapping[str, Any],
     expected_promotion_receipt_sha256: str, expected_plan_sha256: str,
@@ -2715,7 +2805,9 @@ def execute_persistent_promotion(
                 raise RuntimeExecutorError(
                     "boot-critical persistent promotion requires a successful next-boot successor proof and externally expected tested boot ID"
                 )
-            return _execute_approved_promotion(
+            if os.path.lexists(_request_dir(request_id) / "promotion-receipt.json"):
+                raise RuntimeExecutorError("request already promoted; use read-promotion-receipt")
+            result = _execute_approved_promotion(
                 request_id=request_id, build=locked_build, authority=locked_authority,
                 candidate_plan=locked_plan, build_digest=build_digest, plan_digest=plan_digest,
                 expected_authority_sha256=expected_authority_sha256,
@@ -2724,6 +2816,16 @@ def execute_persistent_promotion(
                 expected_staging_receipt_sha256=expected_staging_receipt_sha256,
                 expected_observed_boot_id=expected_observed_boot_id, runner=runner,
             )
+            # Promotion is committed. A failure to retain its response must
+            # never trigger a second promotion or a blind recovery attempt.
+            with _defer_termination():
+                try:
+                    _publish_promotion_receipt(request_id, result)
+                except RuntimeExecutorError as exc:
+                    raise RuntimeExecutorError(
+                        "Approved promoted; receipt publication uncertain; reconcile, do not retry"
+                    ) from exc
+            return result
         if expected_staging_receipt_sha256 is not None or expected_observed_boot_id is not None:
             raise RuntimeExecutorError("staging receipt and tested boot ID are only valid for boot-critical promotion")
         structural_plan = managed_nix.validate_persistent_promotion_plan(locked_plan)
@@ -2916,6 +3018,12 @@ def build_parser() -> argparse.ArgumentParser:
     readback.add_argument("--expected-target", required=True)
     readback.add_argument("--promotion-receipt-json", required=True)
 
+    promotion_receipt = sub.add_parser("read-promotion-receipt")
+    common(promotion_receipt)
+    promotion_receipt.add_argument("--expected-source-artifact-sha256", required=True)
+    promotion_receipt.add_argument("--expected-staging-receipt-sha256", required=True)
+    promotion_receipt.add_argument("--expected-observed-boot-id", required=True)
+
     promotion = sub.add_parser("execute-persistent-promotion")
     common(promotion)
     promotion.add_argument("--expected-source-artifact-sha256", required=True)
@@ -2954,6 +3062,17 @@ def main(argv: list[str] | None = None) -> int:
                     expected_staging_receipt_sha256=args.expected_staging_receipt_sha256,
                     expected_target=args.expected_target,
                     request_bundle=_parse_request_bundle(args.request_bundle_json),
+                )
+            elif args.command == "read-promotion-receipt":
+                result = read_promotion_receipt(
+                    request_id=args.request_id,
+                    expected_build_receipt_sha256=args.expected_build_receipt_sha256,
+                    expected_authority_sha256=args.expected_authority_sha256,
+                    expected_plan_sha256=args.expected_plan_sha256,
+                    expected_target=args.expected_target,
+                    expected_source_artifact_sha256=args.expected_source_artifact_sha256,
+                    expected_staging_receipt_sha256=args.expected_staging_receipt_sha256,
+                    expected_observed_boot_id=args.expected_observed_boot_id,
                 )
             elif args.command == "observe-approved-promotion":
                 result = observe_approved_promotion(

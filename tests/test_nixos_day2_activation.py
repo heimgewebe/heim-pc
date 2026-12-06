@@ -1014,6 +1014,72 @@ def test_boot_critical_promotion_uses_bound_testboot_and_named_approved_only(
     assert not list(executor.GC_ROOT_DIR.iterdir())
 
 
+def _promotion_readback_args(args):
+    return {key: value for key, value in args.items()
+            if key not in {"runner", "request_bundle"}}
+
+
+def test_promotion_receipt_readback_and_replay_are_effect_free(
+    approved_promotion_runtime, monkeypatch,
+):
+    state, boot, calls, generation, options, before, args = approved_promotion_runtime
+    receipt = executor.execute_persistent_promotion(**args)
+    result_path = executor.REQUEST_ROOT / args["request_id"] / "promotion-receipt.json"
+    assert executor._read_bound_json(result_path) == receipt
+    assert result_path.stat().st_mode & 0o777 == 0o600
+    before_calls = list(calls)
+    readback = _promotion_readback_args(args)
+    assert executor.read_promotion_receipt(**readback) == receipt
+    with pytest.raises(executor.RuntimeExecutorError, match="already promoted"):
+        executor.execute_persistent_promotion(**args)
+    # Expired authorization is historical evidence, not a new effect grant.
+    monkeypatch.setattr(executor, "_utc_now", lambda: "2099-01-01T00:00:00Z")
+    assert executor.read_promotion_receipt(**readback) == receipt
+    assert calls == before_calls
+
+
+def test_promotion_receipt_readback_rejects_mismatched_request_and_boot(
+    approved_promotion_runtime, monkeypatch,
+):
+    state, boot, calls, generation, options, before, args = approved_promotion_runtime
+    executor.execute_persistent_promotion(**args)
+    before_calls = list(calls)
+    readback = _promotion_readback_args(args)
+    for field in ("expected_build_receipt_sha256", "expected_authority_sha256",
+                  "expected_plan_sha256", "expected_target",
+                  "expected_source_artifact_sha256", "expected_staging_receipt_sha256"):
+        with pytest.raises(executor.RuntimeExecutorError):
+            executor.read_promotion_receipt(**dict(readback, **{field: "f"*64}))
+    other_boot = "33333333-3333-3333-3333-333333333333"
+    with pytest.raises(executor.RuntimeExecutorError):
+        executor.read_promotion_receipt(**dict(readback, expected_observed_boot_id=other_boot))
+    monkeypatch.setattr(executor, "_read_boot_id", lambda: other_boot)
+    with pytest.raises(executor.RuntimeExecutorError):
+        executor.read_promotion_receipt(**readback)
+    assert calls == before_calls
+
+
+def test_promotion_receipt_publication_failure_never_repeats_effect(
+    approved_promotion_runtime, monkeypatch,
+):
+    state, boot, calls, generation, options, before, args = approved_promotion_runtime
+
+    def fail(*_args):
+        raise executor.RuntimeExecutorError("injected publication failure")
+
+    monkeypatch.setattr(executor, "_publish_promotion_receipt", fail)
+    with pytest.raises(executor.RuntimeExecutorError, match="promoted; receipt publication uncertain"):
+        executor.execute_persistent_promotion(**args)
+    assert boot["approved"] == CLOSURE
+    assert generation["value"] == 10
+    before_calls = list(calls)
+    with pytest.raises(executor.RuntimeExecutorError):
+        executor.execute_persistent_promotion(**args)
+    assert calls == before_calls
+    with pytest.raises(executor.RuntimeExecutorError, match="cannot securely open"):
+        executor.read_promotion_receipt(**_promotion_readback_args(args))
+
+
 @pytest.mark.parametrize("failure,expected_commands", [("set", 2), ("boot", 4)])
 def test_boot_critical_promotion_failure_restores_exact_approved_generation(
     approved_promotion_runtime, failure, expected_commands,
@@ -2367,6 +2433,13 @@ def test_runtime_contract_keeps_capability_and_observer_boundaries_separate() ->
         "external_request_digests_required": True,
         "promotion_authorized": False,
     }
+    assert contract["supported_operations"]["read-promotion-receipt"] == {
+        "promotion_receipt_file": "promotion-receipt.json",
+        "effect": "read-only-same-boot-promotion-receipt-readback",
+        "external_request_digests_required": True,
+        "same_tested_boot_required": True,
+        "promotion_authorized": False,
+    }
     assert contract["supported_operations"]["observe-next-boot"] == {
         "staging_receipt_file": "staging-receipt.json",
         "external_expected_sha256_required": True,
@@ -2387,6 +2460,7 @@ def test_runtime_contract_keeps_capability_and_observer_boundaries_separate() ->
     assert promotion["boot_critical_execution_implemented_here"] is True
     assert promotion["named_approved_promotion_implemented_here"] is True
     assert promotion["boot_critical_staging_receipt_file"] == "staging-receipt.json"
+    assert promotion["boot_critical_promotion_receipt_file"] == "promotion-receipt.json"
     assert promotion["boot_critical_external_expected_boot_id_required"] is True
     assert promotion["boot_critical_switch_argument"] == "boot"
     persistent_state = contract["persistent_state"]

@@ -18,6 +18,13 @@
       "external_request_digests_required": true,
       "promotion_authorized": false
     },
+    "read-promotion-receipt": {
+      "promotion_receipt_file": "promotion-receipt.json",
+      "effect": "read-only-same-boot-promotion-receipt-readback",
+      "external_request_digests_required": true,
+      "same_tested_boot_required": true,
+      "promotion_authorized": false
+    },
     "observe-next-boot": {
       "staging_receipt_file": "staging-receipt.json",
       "external_expected_sha256_required": true,
@@ -33,6 +40,7 @@
       "boot_critical_execution_implemented_here": true,
       "named_approved_promotion_implemented_here": true,
       "boot_critical_staging_receipt_file": "staging-receipt.json",
+      "boot_critical_promotion_receipt_file": "promotion-receipt.json",
       "boot_critical_switch_argument": "boot",
       "boot_critical_external_expected_boot_id_required": true
     },
