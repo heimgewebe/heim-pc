@@ -116,6 +116,9 @@ die Einheit fehlschlagen; einzelne vorhandene Snapshots sind dann kein
 vollständiges Sicherungspaar. Die NixOS-Retention bleibt unverändert.
 Ist der Heim-PC ausgeschaltet, kann diese Sicherung nicht laufen; der
 persistente vorhandene Zeitgeber holt einen verpassten Termin beim Start nach.
+Nur der entfernte Sicherungsdienst wartet dabei auf Netzwerkstart und den
+vorhandenen Tailnet-Daemon; die lokale Sicherung bleibt unabhängig. Die
+Startreihenfolge allein garantiert keine Erreichbarkeit von Commonserver.
 Der Dienst ersetzt nicht den Nachweis, dass Medium und Recovery-Schlüssel
 ohne den Heim-PC zugänglich sind und ein echter Restore gelingt.
 

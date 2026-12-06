@@ -91,6 +91,10 @@ in
 
   systemd.services."heim-pc-familiengewebe-backup" = {
     description = "Encrypted off-host Familiengewebe backup";
+    # The persistent timer can catch up immediately after boot. Order only
+    # the remote job after networking and the existing Tailnet daemon.
+    wants = [ "network-online.target" ];
+    after = [ "network-online.target" "tailscaled.service" ];
     unitConfig.RequiresMountsFor = [ "/var/lib/heim-pc-backup" "/persist" ];
     path = [ pkgs.restic pkgs.openssh pkgs.util-linux pkgs.coreutils ];
     environment = {

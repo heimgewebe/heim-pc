@@ -178,6 +178,8 @@ with (root / "log.jsonl").open("a") as log:
         self.assertIn('wants = [ "heim-pc-familiengewebe-backup.service" ];', module)
         family = module.split('systemd.services."heim-pc-familiengewebe-backup" = {', 1)[1].split('systemd.services."heim-pc-restic-retention" = {', 1)[0]
         self.assertNotIn('after = [ "restic-backups-heim-pc.service" ];', family)
+        self.assertIn('wants = [ "network-online.target" ];', family)
+        self.assertIn('after = [ "network-online.target" "tailscaled.service" ];', family)
         self.assertNotIn('systemd.timers."heim-pc-familiengewebe-backup"', module)
         self.assertIn("RESTIC_REPOSITORY = localBackup.repository;", module)
         self.assertIn("RESTIC_PASSWORD_FILE = localBackup.passwordFile;", module)
