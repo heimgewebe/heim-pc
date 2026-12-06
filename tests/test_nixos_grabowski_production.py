@@ -331,7 +331,7 @@ class GrabowskiProductionPackagingTests(unittest.TestCase):
         config = production.split('nativeReleaseConfig = pkgs.writeText "grabowski-native-release-config.json" (builtins.toJSON {', 1)[1].split("});", 1)[0]
         self.assertEqual(set(re.findall(r"(?m)^\s*(\w+) = ", config)), {
             "base", "recipe", "systemctl", "nix", "nix_env", "nix_store", "git", "curl",
-            "runuser", "ca_file", "unit_authority", "rebind", "snapshot", "hygiene", "recovery",
+            "systemd_run", "ca_file", "unit_authority", "rebind", "snapshot", "hygiene", "recovery",
         })
         for forbidden in ("readFile", "/persist", "privileged-actions.json", "secret", "token"):
             self.assertNotIn(forbidden, config)
