@@ -1,4 +1,7 @@
-{ lib, pkgs, ... }:
+{ config, lib, pkgs, ... }:
+let
+  localBackup = config.services.restic.backups."heim-pc";
+in
 {
   imports = [ ./commonthing-recovery-service.nix ];
   # The Seagate host boots without the external backup disk. The mount is
@@ -80,6 +83,42 @@
   systemd.services."restic-backups-heim-pc" = {
     unitConfig.RequiresMountsFor = [ "/var/lib/heim-pc-backup" ];
     serviceConfig.TimeoutStartSec = "0";
+    # Reuse the existing persistent timer, including its catch-up after boot.
+    # Wants (not Requires) keeps the two backup jobs failure-isolated.
+    # No ordering dependency: Restic serializes exclusive repository effects.
+    wants = [ "heim-pc-familiengewebe-backup.service" ];
+  };
+
+  systemd.services."heim-pc-familiengewebe-backup" = {
+    description = "Encrypted off-host Familiengewebe backup";
+    # The persistent timer can catch up immediately after boot. Order only
+    # the remote job after networking and the existing Tailnet daemon.
+    wants = [ "network-online.target" ];
+    after = [ "network-online.target" "tailscaled.service" ];
+    unitConfig.RequiresMountsFor = [ "/var/lib/heim-pc-backup" "/persist" ];
+    path = [ pkgs.restic pkgs.openssh pkgs.util-linux pkgs.coreutils ];
+    environment = {
+      RESTIC_REPOSITORY = localBackup.repository;
+      RESTIC_PASSWORD_FILE = localBackup.passwordFile;
+      RESTIC_CACHE_DIR = "/var/cache/heim-pc-familiengewebe-backup";
+    };
+    serviceConfig = {
+      Type = "oneshot";
+      User = "root";
+      CacheDirectory = "heim-pc-familiengewebe-backup";
+      CacheDirectoryMode = "0700";
+      UMask = "0077";
+      TimeoutStartSec = "2h";
+      NoNewPrivileges = true;
+      PrivateTmp = true;
+      ProtectSystem = "strict";
+      ProtectHome = "read-only";
+      ReadWritePaths = [ "/var/lib/heim-pc-backup" ];
+    };
+    script = ''
+      exec ${pkgs.systemd}/bin/systemd-inhibit --mode=block --what=sleep --why="Familiengewebe backup" \
+        ${pkgs.bash}/bin/bash ${./familiengewebe-restic-backup.sh}
+    '';
   };
 
   # Keep the twice-daily backup fast. The older Pop!_OS snapshots share
