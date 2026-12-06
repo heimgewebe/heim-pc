@@ -727,6 +727,8 @@ def active_command(config: dict, operation: str) -> None:
         "retention": [maintain, "--periodic-apply", "--minimum-job-age-seconds",
                       "86400", "--max-archive-jobs", "128"],
         "ntfy": ["-m", "grabowski_ntfy_dispatch"],
+        "task-reconcile": ["-m", "grabowski_task_reconcile", "--mode", "refresh",
+                           "--batch-size", "50"],
         "hygiene": [config["hygiene"], maintain],
         "repoground": ["-m", "grabowski_repoground_post_merge",
                        "--reconcile-audit-followups", "--reconcile-lookback-seconds", "25200"],

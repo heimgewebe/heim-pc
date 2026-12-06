@@ -489,6 +489,26 @@ class NativeReleaseTests(unittest.TestCase):
         self.assertEqual(execute.call_args.args[0], str(package / "bin/python3"))
         self.assertEqual(execute.call_args.args[1][-2:], ["-m", "grabowski_ntfy_dispatch"])
 
+    def test_task_reconcile_uses_committed_package_and_bounded_refresh(self):
+        package = Path("/nix/store/committed")
+        with patch.object(release.os, "geteuid", return_value=1000), \
+             patch.object(release, "committed_package", return_value=package), \
+             patch.object(release, "compatible", return_value={"release_id": "test"}), \
+             patch.object(release, "trial_dropin_pending", return_value=True), \
+             patch.object(release, "assert_serving") as serving, \
+             patch.object(release.os, "execve") as execute:
+            release.active_command({
+                "base": str(package), "snapshot": "snapshot",
+                "hygiene": "hygiene", "recovery": "recovery",
+            }, "task-reconcile")
+        serving.assert_not_called()
+        executable = str(package / "bin/python3")
+        self.assertEqual(execute.call_args.args[0], executable)
+        self.assertEqual(execute.call_args.args[1], [
+            executable, "-I", "-B", "-m", "grabowski_task_reconcile",
+            "--mode", "refresh", "--batch-size", "50",
+        ])
+
     def test_health_failure_does_not_retain_completed_trial_pin(self):
         package = Path("/nix/store/committed")
         events = []

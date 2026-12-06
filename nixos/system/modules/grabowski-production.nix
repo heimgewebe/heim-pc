@@ -588,6 +588,45 @@ in
       };
     };
 
+    # Take over the existing local user timer by name, never add a parallel
+    # scheduler. Its legacy home-local override must be retired on rollout
+    # after verifying that these packaged units are installed. The native
+    # bounded refresh covers active and historical tasks without resuming
+    # processes; runtime-retention already resets proven terminal failed units.
+    systemd.user.services."grabowski-running-task-reconcile" = lib.mkIf admit {
+      description = "Reconcile Grabowski tasks using the committed native release";
+      unitConfig.ConditionUser = "alex";
+      path = [ pkgs.systemd pkgs.coreutils pkgs.openssh ];
+      serviceConfig = {
+        Type = "oneshot";
+        WorkingDirectory = "/home/alex";
+        ExecStart = "${nativeReleaseRunner} active task-reconcile";
+        Environment = [
+          "HOME=/home/alex"
+          "XDG_RUNTIME_DIR=/run/user/1000"
+          "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus"
+          "PYTHONDONTWRITEBYTECODE=1"
+        ];
+        TimeoutStartSec = "150s";
+        UMask = "0077";
+        NoNewPrivileges = true;
+      };
+    };
+    systemd.user.timers."grabowski-running-task-reconcile" = lib.mkIf admit {
+      description = "Keep Grabowski task states and historical outcomes current";
+      unitConfig.ConditionUser = "alex";
+      wantedBy = [ "timers.target" ];
+      timerConfig = {
+        OnStartupSec = "1min";
+        OnUnitInactiveSec = "3min";
+        # Recover scheduling after user-manager reload/reexec.
+        OnCalendar = "*-*-* *:0/5:00";
+        Persistent = true;
+        AccuracySec = "10s";
+        Unit = "grabowski-running-task-reconcile.service";
+      };
+    };
+
     # The NixOS system operator and user tunnel must keep their existing split.
     # Reuse the authenticated tools/list observer; do not substitute its
     # server-loopback receipt for a ChatGPT platform publication receipt.
