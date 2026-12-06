@@ -59,6 +59,7 @@ class NixOSGrabowskiSnapshotRefreshTests(unittest.TestCase):
             result = module.refresh("release-expected", now_unix=1700000000, force=True)
         self.assertEqual(result["state"], "renewed")
         self.assertEqual(result["reason"], "native-release-health")
+        self.assertEqual(fake._observe_and_bind_snapshot.call_args.kwargs["timeout_seconds"], 60.0)
         self.assertEqual(
             fake._observe_and_bind_snapshot.call_args.kwargs["session_id"],
             "tunnel-session-pinned-observation-1700000000000",
@@ -80,6 +81,7 @@ class NixOSGrabowskiSnapshotRefreshTests(unittest.TestCase):
             result = module.refresh("release-expected", now_unix=1700000000)
         self.assertEqual(result["state"], "renewed")
         self.assertEqual(result["receipt_sha256"], "a" * 64)
+        self.assertEqual(fake._observe_and_bind_snapshot.call_args.kwargs["timeout_seconds"], 25.0)
         self.assertEqual(
             fake._observe_and_bind_snapshot.call_args.kwargs["session_id"],
             "tunnel-session-pinned-observation-1700000000",

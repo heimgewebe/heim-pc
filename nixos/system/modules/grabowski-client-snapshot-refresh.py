@@ -117,7 +117,11 @@ def refresh(expected_release_id: str, *, now_unix: int | None = None, force: boo
         mcp_url=snapshots.AUTO_REFRESH_MCP_URL,
         session_id=new_observation_session_id,
         connector_capability=capability,
-        timeout_seconds=25.0,
+        # A forced release check observes a cold process, including its first
+        # complete signed tools/list and status/bind exchange. Use the existing
+        # observer's supported upper bound within the native 90s service budget.
+        # Routine watchdog renewals retain their shorter deadline.
+        timeout_seconds=60.0 if force else 25.0,
     ))
     if (
         result.get("state") != "renewed"
