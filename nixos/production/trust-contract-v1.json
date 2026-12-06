@@ -37,8 +37,8 @@
     },
     "nixer": {
       "lock_node": "nixer",
-      "required_revision": "b229f81de906cc28b3e9cf8d29bf757232b6ed97",
-      "required_nar_hash": "sha256-DifPUlAmQ7/dgzQVwozPiyy9xjO7VqpSLEuRv3pyBl0=",
+      "required_revision": "6775fa537c3add8a1006d9269429011f685d46da",
+      "required_nar_hash": "sha256-Fo1xPY8u/0N50AqH41Ya0ezOM7kisyqdJJpws5Gw10k=",
       "owns_runtime_nixpkgs": true,
       "runtime_nixpkgs_lock_node": "nixpkgs",
       "runtime_nixpkgs_required_revision": "fa1373130d5a21c040a47c5dbe1913d59ed91808"

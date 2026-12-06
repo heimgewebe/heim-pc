@@ -43,17 +43,17 @@
         "nixpkgs": "nixpkgs"
       },
       "locked": {
-        "lastModified": 1795030502,
-        "narHash": "sha256-DifPUlAmQ7/dgzQVwozPiyy9xjO7VqpSLEuRv3pyBl0=",
+        "lastModified": 1796413341,
+        "narHash": "sha256-Fo1xPY8u/0N50AqH41Ya0ezOM7kisyqdJJpws5Gw10k=",
         "owner": "heimgewebe",
         "repo": "nixer",
-        "rev": "b229f81de906cc28b3e9cf8d29bf757232b6ed97",
+        "rev": "6775fa537c3add8a1006d9269429011f685d46da",
         "type": "github"
       },
       "original": {
         "owner": "heimgewebe",
         "repo": "nixer",
-        "rev": "b229f81de906cc28b3e9cf8d29bf757232b6ed97",
+        "rev": "6775fa537c3add8a1006d9269429011f685d46da",
         "type": "github"
       }
     },
