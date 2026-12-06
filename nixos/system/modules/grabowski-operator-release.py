@@ -169,12 +169,53 @@ def write_dropin(path: Path, content: str) -> None:
             os.unlink(temporary)
 
 
+def log_health_failure(message: str) -> None:
+    # A closed journal stream must not mask a failure or prevent rollback.
+    try:
+        print(message, file=sys.stderr)
+    except (OSError, ValueError):
+        pass
+
+
+def snapshot_failure_kind(output: bytes) -> str:
+    """Map the existing redacted observer failure to a fixed log vocabulary."""
+    if len(output) > 4096:
+        return "unavailable"
+    try:
+        value = json.loads(output)
+    except (ValueError, RecursionError):
+        return "unavailable"
+    if (not isinstance(value, dict) or set(value) != {"state", "error_type"}
+            or value["state"] != "failed" or not isinstance(value["error_type"], str)):
+        return "unavailable"
+    return {
+        "ClientSnapshotError": "snapshot-verification",
+        "RuntimeError": "runtime",
+        "ValueError": "invalid-value",
+        "PermissionError": "permission",
+        "FileNotFoundError": "missing-input",
+        "OSError": "os-error",
+        "TimeoutError": "timeout",
+        "TimeoutExpired": "timeout",
+        "CalledProcessError": "subprocess",
+        "ExceptionGroup": "transport-group",
+        "ImportError": "import",
+        "KeyError": "missing-field",
+        "TypeError": "invalid-type",
+    }.get(value["error_type"], "unclassified")
+
+
 def run(config: dict, argv: list[str], *, timeout: int | None = 60,
-        cwd: Path = Path("/"), env: dict | None = None, lock_fd: int | None = None) -> str:
+        cwd: Path = Path("/"), env: dict | None = None, lock_fd: int | None = None,
+        snapshot_observer: bool = False) -> str:
     result = subprocess.run(argv, cwd=cwd, env=ENV if env is None else env,
                             capture_output=True, timeout=timeout, check=False,
                             pass_fds=() if lock_fd is None else (lock_fd,))
     if result.returncode or len(result.stdout) > 1024 * 1024:
+        if snapshot_observer:
+            # Do not log stdout/stderr, paths or arbitrary exception names.
+            log_health_failure("Grabowski signed health observer failed: "
+                               + snapshot_failure_kind(result.stdout))
         raise RuntimeError(f"native release command failed: {Path(argv[0]).name} ({result.returncode})")
     return result.stdout.decode("utf-8", "strict").strip()
 
@@ -402,25 +443,36 @@ def pin_trial_candidate(config: dict, candidate: Path, gc_root: Path) -> None:
 
 
 def health(config: dict, package: Path) -> None:
-    assert_serving(config, package)
-    meta = compatible(package, Path(config["base"]))
-    # Wait for the same MCP listener as the existing snapshot service.
-    run(config, [config["curl"], "--silent", "--show-error", "--output", "/dev/null",
-                 "--retry", "25", "--retry-delay", "1", "--retry-connrefused",
-                 "--retry-max-time", "40", "--connect-timeout", "2", "--max-time", "4",
-                 "http://127.0.0.1:18181/mcp"], timeout=45)
-    # The existing signed observer runs as the ordinary user, never root.
-    env = {**ENV, "HOME": ALEX, "XDG_RUNTIME_DIR": "/run/user/1000",
-           "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/bus"}
-    output = run(config, [config["runuser"], "-u", "alex", "--",
-                          str(package / "bin/python3"), "-I", "-B", config["snapshot"],
-                          "--expected-release-id", meta["release_id"],
-                          "--runtime-manifest", str(package / MANIFEST), "--health-only"],
-                 timeout=90, env=env)
-    result = json.loads(output)
-    if result.get("state") != "renewed" or result.get("schema_contract_matches") is not True:
-        raise RuntimeError("authenticated candidate health check did not verify")
-    assert_serving(config, package)
+    phase = "serving-before"
+    try:
+        assert_serving(config, package)
+        phase = "package-identity"
+        meta = compatible(package, Path(config["base"]))
+        # Wait for the same MCP listener as the existing snapshot service.
+        phase = "listener"
+        run(config, [config["curl"], "--silent", "--show-error", "--output", "/dev/null",
+                     "--retry", "25", "--retry-delay", "1", "--retry-connrefused",
+                     "--retry-max-time", "40", "--connect-timeout", "2", "--max-time", "4",
+                     "http://127.0.0.1:18181/mcp"], timeout=45)
+        # The existing signed observer runs as the ordinary user, never root.
+        env = {**ENV, "HOME": ALEX, "XDG_RUNTIME_DIR": "/run/user/1000",
+               "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/bus"}
+        phase = "signed-observer"
+        output = run(config, [config["runuser"], "-u", "alex", "--",
+                              str(package / "bin/python3"), "-I", "-B", config["snapshot"],
+                              "--expected-release-id", meta["release_id"],
+                              "--runtime-manifest", str(package / MANIFEST), "--health-only"],
+                     timeout=90, env=env, snapshot_observer=True)
+        phase = "observer-result"
+        result = json.loads(output)
+        if result.get("state") != "renewed" or result.get("schema_contract_matches") is not True:
+            raise RuntimeError("authenticated candidate health check did not verify")
+        phase = "serving-after"
+        assert_serving(config, package)
+    except Exception:
+        # Record the failed phase before rollback can supersede the exception.
+        log_health_failure("Grabowski native application health failed: phase=" + phase)
+        raise
 
 
 def approved_system() -> Path:
@@ -513,14 +565,18 @@ def activate(config: dict, mode: str) -> dict:
         pin_trial_candidate(config, candidate, TRIAL_GC_ROOT)
         write_dropin(TRIAL, dropin(candidate, Path(config["rebind"]), invocation=invocation))
         existing_generations = None
+        phase = "manager-reload"
         try:
             manager(config, "daemon-reload", lock_fd=lock_fd)
             # Re-observe the native state after reload. Never turn an explicit
             # stop into a start simply because the trial was prepared earlier.
+            phase = "manager-restart"
             manager(config, "--job-mode=fail", trial_action(config), UNIT, lock_fd=lock_fd)
+            phase = "candidate-health"
             health(config, candidate)
             if approved_system() != system:
                 raise RuntimeError("system generation changed during application trial")
+            phase = "profile-commit"
             if mode == "update":
                 # After a rollback, forward generations are abandoned history,
                 # not the predecessor of the next accepted update. Let Nix
@@ -540,6 +596,7 @@ def activate(config: dict, mode: str) -> dict:
             committed = profile_state()
             if committed is None or committed[1] != candidate:
                 raise RuntimeError("native application profile commit did not match candidate")
+            phase = "manager-convergence"
             if not remove_trial(invocation):
                 raise RuntimeError("native application trial changed unexpectedly")
             manager(config, "daemon-reload", lock_fd=lock_fd)
@@ -550,6 +607,8 @@ def activate(config: dict, mode: str) -> dict:
                       "previous": str(serving), "generation": committed[0],
                       "system_closure": str(system), "system_generation_changed": False}
         except BaseException:
+            # Preserve the trial failure even if restoring the prior health also fails.
+            log_health_failure("Grabowski native application trial failed: phase=" + phase)
             observed = profile_state()
             if observed is not None and observed[0] != prior_generation:
                 if observed[1] != candidate:
