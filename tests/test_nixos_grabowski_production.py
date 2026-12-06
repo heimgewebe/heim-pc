@@ -3,6 +3,7 @@
 These static tests complement actual isolated Nix builds and MCP protocol checks.
 """
 from pathlib import Path
+import json
 import os
 import re
 import shutil
@@ -61,6 +62,29 @@ class GrabowskiProductionPackagingTests(unittest.TestCase):
         self.assertIn('OnCalendar = "*:0/5";', timer)
         self.assertIn('Persistent = false;', timer)
         self.assertIn('Unit = "grabowski-ntfy-retry.service";', timer)
+
+    def test_task_reconcile_reuses_existing_user_timer_and_native_dispatch(self):
+        production = (MODULES / "grabowski-production.nix").read_text()
+        service = production.split(
+            'systemd.user.services."grabowski-running-task-reconcile" = lib.mkIf admit {', 1
+        )[1].split('systemd.user.timers."grabowski-running-task-reconcile"', 1)[0]
+        timer = production.split(
+            'systemd.user.timers."grabowski-running-task-reconcile" = lib.mkIf admit {', 1
+        )[1].split("\n    };", 1)[0]
+        self.assertIn('unitConfig.ConditionUser = "alex";', service)
+        self.assertIn('ExecStart = "${nativeReleaseRunner} active task-reconcile";', service)
+        self.assertIn('Type = "oneshot";', service)
+        self.assertNotIn("grabowski-running-task-reconcile.py", service)
+        self.assertIn('OnUnitInactiveSec = "3min";', timer)
+        self.assertIn('OnCalendar = "*-*-* *:0/5:00";', timer)
+        self.assertIn('Unit = "grabowski-running-task-reconcile.service";', timer)
+        self.assertNotIn('systemd.user.timers."grabowski-reconcile-tasks"', production)
+        policy = json.loads(
+            (ROOT / "config/maintenance-producers.v1.json").read_text()
+        )
+        producer = next(p for p in policy["producers"] if p["id"] == "grabowski-task-reconcile")
+        self.assertEqual(producer["unit"], "grabowski-running-task-reconcile.service")
+        self.assertEqual(producer["timer_unit"], "grabowski-running-task-reconcile.timer")
 
     def test_operator_stop_budget_exceeds_http_response_drain(self):
         production = (MODULES / "grabowski-production.nix").read_text()
