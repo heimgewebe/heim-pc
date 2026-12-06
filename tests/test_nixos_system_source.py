@@ -14,7 +14,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "nixos" / "system"
-ROOT_LOCK_SHA256 = "ba32265d268ce6afe794d4543a38bd315e973f854797cb1340cbc789605334e2"
+ROOT_LOCK_SHA256 = "9835c85ef667d8b7270a7da8d5ab30cc336e61e587007ea48bab39651c271bdc"
 TEST_SOURCE_REVISION = "a" * 40
 
 
@@ -67,7 +67,7 @@ class T(unittest.TestCase):
         self.assertNotIn("(import ./nixos/system/flake.nix).description", root_flake)
         self.assertNotIn("(import ./nixos/system/flake.nix).inputs", root_flake)
         self.assertIn(
-            'nixer.url = "github:heimgewebe/nixer/b229f81de906cc28b3e9cf8d29bf757232b6ed97";',
+            'nixer.url = "github:heimgewebe/nixer/6775fa537c3add8a1006d9269429011f685d46da";',
             nested,
         )
 
@@ -78,8 +78,8 @@ class T(unittest.TestCase):
         root_lock = json.loads((ROOT / "flake.lock").read_text())
         system_lock = json.loads((SOURCE / "flake.lock").read_text())
         pin = trust["inputs"]["nixer"]
-        nar = "sha256-DifPUlAmQ7/dgzQVwozPiyy9xjO7VqpSLEuRv3pyBl0="
-        rev = "b229f81de906cc28b3e9cf8d29bf757232b6ed97"
+        nar = "sha256-Fo1xPY8u/0N50AqH41Ya0ezOM7kisyqdJJpws5Gw10k="
+        rev = "6775fa537c3add8a1006d9269429011f685d46da"
         self.assertEqual(pin["required_nar_hash"], nar)
         self.assertEqual(pin["required_revision"], rev)
         self.assertRegex(nar, r"^sha256-[A-Za-z0-9+/]{43}=$")
@@ -1168,7 +1168,7 @@ class T(unittest.TestCase):
         self.assertEqual(trust["nix"]["experimental_features"], ["nix-command", "flakes"])
         self.assertEqual(
             trust["inputs"]["nixer"]["required_revision"],
-            "b229f81de906cc28b3e9cf8d29bf757232b6ed97",
+            "6775fa537c3add8a1006d9269429011f685d46da",
         )
         self.assertTrue(trust["inputs"]["nixer"]["owns_runtime_nixpkgs"])
         self.assertIn("nix.settings", trust_module)
