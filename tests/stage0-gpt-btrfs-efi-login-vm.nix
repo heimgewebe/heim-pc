@@ -28,7 +28,7 @@ pkgs.testers.runNixOSTest {
       virtualisation.emptyDiskImages = [ 1024 ];
       virtualisation.rootDevice = "/dev/vdb";
       virtualisation.fileSystems."/".autoFormat = true;
-      boot.initrd.systemd.enable = true;
+      # NixOS 26.11 uses systemd initrd unconditionally.
       environment.systemPackages = [
         pkgs.gptfdisk pkgs.dosfstools pkgs.btrfs-progs pkgs.e2fsprogs
         pkgs.parted pkgs.util-linux pkgs.gnugrep pkgs.coreutils installer

@@ -1467,7 +1467,6 @@ PY
           assert !cfg.boot.loader.limine.secureBoot.autoGenerateKeys;
           assert !cfg.boot.loader.limine.secureBoot.autoEnrollKeys.enable;
           assert !cfg.boot.loader.efi.canTouchEfiVariables;
-          assert cfg.boot.initrd.systemd.enable;
           assert cfg.boot.initrd.luks.devices == {};
           assert (builtins.filter (arg: nixpkgs.lib.hasPrefix "rd.luks." arg)
             cfg.boot.kernelParams) == expectedArgs;

@@ -232,7 +232,7 @@ in
   };
 
   hardware.enableAllHardware = true;
-  boot.initrd.systemd.enable = true;
+  # NixOS 26.11 uses systemd initrd unconditionally.
   boot.kernelParams = [ "copytoram" ];
   boot.loader.efi.canTouchEfiVariables = false;
 
