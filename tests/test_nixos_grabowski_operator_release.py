@@ -52,10 +52,10 @@ class NativeReleaseTests(unittest.TestCase):
             (b'{"state":"failed","error_type":[]}', "unavailable"),
         ):
             with self.subTest(expected=expected), redirect_stderr(StringIO()) as log:
-                result = subprocess.CompletedProcess(["runuser"], 1, output, b"private-stderr")
+                result = subprocess.CompletedProcess(["systemd-run"], 1, output, b"private-stderr")
                 with patch.object(release.subprocess, "run", return_value=result):
                     with self.assertRaises(RuntimeError):
-                        release.run({}, ["runuser"], snapshot_observer=True)
+                        release.run({}, ["systemd-run"], snapshot_observer=True)
                 self.assertEqual(log.getvalue(), "Grabowski signed health observer failed: " + expected + "\n")
 
     def test_generic_command_failure_does_not_log_observer_diagnostic(self):
@@ -67,7 +67,7 @@ class NativeReleaseTests(unittest.TestCase):
 
     def test_health_logs_fixed_phase_without_exception_details(self):
         package = Path("/nix/store/package")
-        config = {"base": str(package), "curl": "/bin/curl", "runuser": "/bin/runuser", "snapshot": "/snapshot"}
+        config = {"base": str(package), "curl": "/bin/curl", "systemd_run": "/bin/systemd-run", "snapshot": "/snapshot"}
         cases = [
             ("serving-before", [RuntimeError("private-value")], [], []),
             ("package-identity", [None], [ValueError("private-value")], []),
@@ -81,10 +81,55 @@ class NativeReleaseTests(unittest.TestCase):
             with self.subTest(phase=phase), redirect_stderr(StringIO()) as log, \
                  patch.object(release, "assert_serving", side_effect=serving), \
                  patch.object(release, "compatible", side_effect=compatible), \
+                 patch.object(release, "manager", return_value="grabowski-operator-release@update.service"), \
                  patch.object(release, "run", side_effect=commands):
                 with self.assertRaises((RuntimeError, ValueError)):
                     release.health(config, package)
                 self.assertEqual(log.getvalue(), "Grabowski native application health failed: phase=" + phase + "\n")
+
+    def test_health_observer_uses_native_unprivileged_service(self):
+        package = Path("/nix/store/candidate")
+        config = {"base": "/nix/store/base", "curl": "/bin/curl",
+                  "systemd_run": "/bin/systemd-run", "snapshot": "/snapshot"}
+        for mode in ("update", "rollback"):
+            owner = f"grabowski-operator-release@{mode}.service"
+            with self.subTest(mode=mode), \
+                 patch.object(release, "assert_serving") as serving, \
+                 patch.object(release, "compatible", return_value={"release_id": "candidate-id"}), \
+                 patch.object(release, "manager", return_value=owner) as manager, \
+                 patch.object(release, "run", side_effect=["", '{"state":"renewed","schema_contract_matches":true}']) as run:
+                release.health(config, package)
+                manager.assert_called_once_with(config, "whoami", str(os.getpid()))
+                self.assertEqual(serving.call_count, 2)
+                args, kwargs = run.call_args
+                argv = args[1]
+                self.assertEqual(argv[0], "/bin/systemd-run")
+                for flag in ("--system", "--wait", "--collect", "--pipe", "--uid=alex",
+                             "--property=PartOf=" + owner, "--property=Type=exec",
+                             "--property=RuntimeMaxSec=90s", "--property=JobTimeoutSec=15s",
+                             "--property=NoNewPrivileges=yes", "--property=CapabilityBoundingSet=",
+                             "--property=ProtectSystem=strict", "--property=PrivateTmp=yes",
+                             "--property=ReadWritePaths=/run /home/alex/.local/state/grabowski",
+                             "--setenv=HOME=/home/alex", "--setenv=XDG_RUNTIME_DIR=/run/user/1000",
+                             "--setenv=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus"):
+                    self.assertIn(flag, argv)
+                self.assertEqual(argv[argv.index("--")+1:],
+                                 [str(package / "bin/python3"), "-I", "-B", "/snapshot",
+                                  "--expected-release-id", "candidate-id", "--runtime-manifest",
+                                  str(package / release.MANIFEST), "--health-only"])
+                self.assertEqual(kwargs, {"timeout": 120, "snapshot_observer": True})
+
+    def test_health_rejects_foreign_observer_owner(self):
+        package = Path("/nix/store/candidate")
+        config = {"base": "/nix/store/base", "curl": "/bin/curl",
+                  "systemd_run": "/bin/systemd-run", "snapshot": "/snapshot"}
+        with redirect_stderr(StringIO()), patch.object(release, "assert_serving"), \
+             patch.object(release, "compatible", return_value={"release_id": "candidate-id"}), \
+             patch.object(release, "manager", return_value="foreign.service"), \
+             patch.object(release, "run", return_value="") as run:
+            with self.assertRaisesRegex(RuntimeError, "owning release unit"):
+                release.health(config, package)
+            self.assertEqual(run.call_count, 1)
 
     def test_application_abi_is_not_release_revision(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -454,15 +454,35 @@ def health(config: dict, package: Path) -> None:
                      "--retry", "25", "--retry-delay", "1", "--retry-connrefused",
                      "--retry-max-time", "40", "--connect-timeout", "2", "--max-time", "4",
                      "http://127.0.0.1:18181/mcp"], timeout=45)
-        # The existing signed observer runs as the ordinary user, never root.
+        # PID 1 already owns process credentials and lifecycle. Do not rely on
+        # runuser/PAM switching UID inside the hardened root release service.
+        phase = "signed-observer"
+        owner = manager(config, "whoami", str(os.getpid()))
+        if owner not in {"grabowski-operator-release@update.service",
+                         "grabowski-operator-release@rollback.service"}:
+            raise RuntimeError("native observer requires the owning release unit")
         env = {**ENV, "HOME": ALEX, "XDG_RUNTIME_DIR": "/run/user/1000",
                "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/bus"}
-        phase = "signed-observer"
-        output = run(config, [config["runuser"], "-u", "alex", "--",
-                              str(package / "bin/python3"), "-I", "-B", config["snapshot"],
-                              "--expected-release-id", meta["release_id"],
-                              "--runtime-manifest", str(package / MANIFEST), "--health-only"],
-                     timeout=90, env=env, snapshot_observer=True)
+        # A collected transient service has no new persistent authority.
+        # Keep the observer unprivileged, bounded and tied to the actual
+        # release unit, including during automatic recovery.
+        observer = [
+            config["systemd_run"], "--system", "--wait", "--collect", "--pipe", "--quiet",
+            "--uid=alex", "--property=Type=exec", "--property=PartOf=" + owner,
+            "--property=JobTimeoutSec=15s", "--property=TimeoutStartSec=15s",
+            "--property=RuntimeMaxSec=90s", "--property=TimeoutStopSec=10s",
+            "--property=NoNewPrivileges=yes", "--property=PrivateTmp=yes",
+            "--property=ProtectSystem=strict",
+            "--property=ReadWritePaths=/run /home/alex/.local/state/grabowski",
+            "--property=ProtectKernelTunables=yes", "--property=ProtectKernelModules=yes",
+            "--property=ProtectKernelLogs=yes", "--property=ProtectControlGroups=yes",
+            "--property=CapabilityBoundingSet=", "--property=UMask=0077",
+            *("--setenv=" + key + "=" + value for key, value in env.items()),
+            "--", str(package / "bin/python3"), "-I", "-B", config["snapshot"],
+            "--expected-release-id", meta["release_id"],
+            "--runtime-manifest", str(package / MANIFEST), "--health-only",
+        ]
+        output = run(config, observer, timeout=120, snapshot_observer=True)
         phase = "observer-result"
         result = json.loads(output)
         if result.get("state") != "renewed" or result.get("schema_contract_matches") is not True:
