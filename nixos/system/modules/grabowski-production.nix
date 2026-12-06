@@ -10,8 +10,8 @@ let
     inherit lib pkgs;
     packageOnly = true;
   };
-  expectedReleaseId = "b09a02c8-nixos-lock264e747ad05a-contract68f334e7af2d";
-  expectedRevision = "b09a02c80fc62ad540d3c18ea06cc2d9c7878566";
+  expectedReleaseId = "3c24b77c-nixos-lock264e747ad05a-contract68f334e7af2d";
+  expectedRevision = "3c24b77cb7f47f2d046624257e1143f02e3128ae";
   expectedLockSha256 = "264e747ad05a536e9ca7639c6cba5a45636b93df0fe3153b4ae040ec14d456e3";
   # systemd After=grabowski-operator.service waits for process start, not
   # the MCP listener. A GET without MCP session legitimately returns HTTP 406
@@ -695,6 +695,8 @@ in
         SuccessExitStatus = "75"; # EX_TEMPFAIL: explicit trial deferral, no work done.
         Environment = [
           "HOME=/home/alex"
+          "XDG_RUNTIME_DIR=/run/user/1000"
+          "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus"
           "XDG_CACHE_HOME=/var/cache/grabowski-bureau-refresh"
           "GH_PROMPT_DISABLED=1"
           "GH_NO_UPDATE_NOTIFIER=1"

@@ -5,7 +5,9 @@ import importlib.util
 import json
 import os
 import stat
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, nullcontext, redirect_stderr
+from io import StringIO
+import subprocess
 from pathlib import Path
 import tempfile
 import unittest
@@ -38,6 +40,51 @@ class NativeReleaseTests(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(content)
         return package
+
+    def test_observer_failure_logs_only_fixed_diagnostics(self):
+        for output, expected in (
+            (b'{"state":"failed","error_type":"ClientSnapshotError"}', "snapshot-verification"),
+            (b'{"state":"failed","error_type":"SensitiveProviderMessage"}', "unclassified"),
+            (b'{"state":"failed","error_type":"RuntimeError","detail":"private-value"}', "unavailable"),
+            (b'private-value', "unavailable"),
+            (b"x" * 4097, "unavailable"),
+            (b"[" * 1500 + b"]" * 1500, "unavailable"),
+            (b'{"state":"failed","error_type":[]}', "unavailable"),
+        ):
+            with self.subTest(expected=expected), redirect_stderr(StringIO()) as log:
+                result = subprocess.CompletedProcess(["runuser"], 1, output, b"private-stderr")
+                with patch.object(release.subprocess, "run", return_value=result):
+                    with self.assertRaises(RuntimeError):
+                        release.run({}, ["runuser"], snapshot_observer=True)
+                self.assertEqual(log.getvalue(), "Grabowski signed health observer failed: " + expected + "\n")
+
+    def test_generic_command_failure_does_not_log_observer_diagnostic(self):
+        result = subprocess.CompletedProcess(["systemctl"], 1, b'private-value', b'private-stderr')
+        with redirect_stderr(StringIO()) as log, patch.object(release.subprocess, "run", return_value=result):
+            with self.assertRaises(RuntimeError):
+                release.run({}, ["systemctl"])
+        self.assertEqual(log.getvalue(), "")
+
+    def test_health_logs_fixed_phase_without_exception_details(self):
+        package = Path("/nix/store/package")
+        config = {"base": str(package), "curl": "/bin/curl", "runuser": "/bin/runuser", "snapshot": "/snapshot"}
+        cases = [
+            ("serving-before", [RuntimeError("private-value")], [], []),
+            ("package-identity", [None], [ValueError("private-value")], []),
+            ("listener", [None], [{"release_id": "test"}], [RuntimeError("private-value")]),
+            ("signed-observer", [None], [{"release_id": "test"}], ["", RuntimeError("private-value")]),
+            ("observer-result", [None], [{"release_id": "test"}], ["", '{"state":"failed"}']),
+            ("serving-after", [None, RuntimeError("private-value")], [{"release_id": "test"}],
+             ["", '{"state":"renewed","schema_contract_matches":true}']),
+        ]
+        for phase, serving, compatible, commands in cases:
+            with self.subTest(phase=phase), redirect_stderr(StringIO()) as log, \
+                 patch.object(release, "assert_serving", side_effect=serving), \
+                 patch.object(release, "compatible", side_effect=compatible), \
+                 patch.object(release, "run", side_effect=commands):
+                with self.assertRaises((RuntimeError, ValueError)):
+                    release.health(config, package)
+                self.assertEqual(log.getvalue(), "Grabowski native application health failed: phase=" + phase + "\n")
 
     def test_application_abi_is_not_release_revision(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -199,9 +246,21 @@ class NativeReleaseTests(unittest.TestCase):
         self.assertLess(events.index(("health", candidate)), events.index(("profile", ("--set", str(candidate)))))
 
     def test_failed_trial_does_not_change_profile_and_recovers_old_release(self):
-        events, state, serving, candidate = self.transaction(reject=True)
+        with redirect_stderr(StringIO()) as log:
+            events, state, serving, candidate = self.transaction(reject=True)
+        self.assertIn("Grabowski native application trial failed: phase=candidate-health", log.getvalue())
         self.assertEqual(state, (2, serving))
         self.assertNotIn("profile", [event[0] for event in events])
+        self.assertEqual(events[-2:], [("unpin",), ("health", serving)])
+
+    def test_logging_failure_does_not_prevent_trial_rollback(self):
+        class ClosedJournal:
+            def write(self, text):
+                raise BrokenPipeError("journal unavailable")
+
+        with redirect_stderr(ClosedJournal()):
+            events, state, serving, _ = self.transaction(reject=True)
+        self.assertEqual(state, (2, serving))
         self.assertEqual(events[-2:], [("unpin",), ("health", serving)])
 
     def test_failed_commit_removes_new_generation_after_forward_pruning(self):
