@@ -49,7 +49,7 @@ let
     nix_store = "${config.nix.package}/bin/nix-store";
     git = "${pkgs.git}/bin/git";
     curl = "${pkgs.curl}/bin/curl";
-    runuser = "${lib.getBin pkgs.util-linux}/bin/runuser";
+    systemd_run = "${pkgs.systemd}/bin/systemd-run";
     ca_file = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
     unit_authority = "${./grabowski-nixos-unit-authority.py}";
     rebind = "${./grabowski-ingress-rebind.py}";
