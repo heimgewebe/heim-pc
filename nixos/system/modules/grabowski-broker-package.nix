@@ -55,6 +55,11 @@ let
       --replace-fail '"/usr/bin/systemd-run"' \
         '"${pkgs.systemd}/bin/systemd-run"'
 
+    # The terminal-result observer now builds its argv in the shared helper.
+    substituteInPlace "$out/lib/grabowski/grabowski_command_identity.py" \
+      --replace-fail '"/usr/bin/journalctl"' \
+        '"${pkgs.systemd}/bin/journalctl"'
+
     # NixOS renders the canonical root-owned service fragment through /etc
     # symlinks to immutable Store units, and executes the pinned Python wrapper.
     # Keep original SO_PEERCRED, systemd MainPID, cgroup and cmdline proofs.
@@ -134,6 +139,11 @@ runpy.run_path(
     "'$out'/libexec/grabowski-privileged-broker.py",
     run_name="nixos_package_import_smoke",
 )
+from grabowski_command_identity import task_terminal_journal_argv
+from pathlib import Path
+journal = task_terminal_journal_argv("grabowski-task-smoke.service", root=True)
+assert journal[0] == "${pkgs.systemd}/bin/journalctl"
+assert Path(journal[0]).is_file()
 '
     chmod 0444 "$out/libexec/grabowski-privileged-broker.py" \
       "$out/libexec/grabowski-privileged-request.py" "$out/lib/grabowski/"*.py
