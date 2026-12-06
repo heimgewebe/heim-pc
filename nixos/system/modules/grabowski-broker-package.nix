@@ -2,16 +2,16 @@
 let
   # Same protected, verified NixOS-compatible Grabowski Git source as the operator.
   # This publicly verifiable source archive contains no live host credentials.
-  sourceRevision = "b09a02c80fc62ad540d3c18ea06cc2d9c7878566";
-  releaseId = "b09a02c8-nixos-lock264e747ad05a-contract68f334e7af2d";
+  sourceRevision = "3c24b77cb7f47f2d046624257e1143f02e3128ae";
+  releaseId = "3c24b77c-nixos-lock264e747ad05a-contract68f334e7af2d";
   lockSha256 = "264e747ad05a536e9ca7639c6cba5a45636b93df0fe3153b4ae040ec14d456e3";
   sourceArchive = pkgs.fetchurl {
     url = "https://codeload.github.com/heimgewebe/grabowski/tar.gz/${sourceRevision}";
-    hash = "sha256-wHZUBLA84B+rclw1RZe4ld8S6eYt3lWbpXYKWBBHMIE=";
+    hash = "sha256-DXLam3W9WOQlhfH1B/LQTIhZCVIL27AmhJoB/6ljzeY=";
   };
 
   # Build the EXISTING root-owned production broker, not a second API.
-  brokerPackage = pkgs.runCommand "grabowski-rootbroker-source-b09a02c8" {
+  brokerPackage = pkgs.runCommand "grabowski-rootbroker-source-3c24b77c" {
     nativeBuildInputs = [ pkgs.makeWrapper pkgs.gnutar pkgs.gzip ];
     passthru = {
       inherit sourceRevision releaseId lockSha256;
@@ -54,6 +54,11 @@ let
         '"${pkgs.systemd}/bin/journalctl"' \
       --replace-fail '"/usr/bin/systemd-run"' \
         '"${pkgs.systemd}/bin/systemd-run"'
+
+    # The terminal-result observer now builds its argv in the shared helper.
+    substituteInPlace "$out/lib/grabowski/grabowski_command_identity.py" \
+      --replace-fail '"/usr/bin/journalctl"' \
+        '"${pkgs.systemd}/bin/journalctl"'
 
     # NixOS renders the canonical root-owned service fragment through /etc
     # symlinks to immutable Store units, and executes the pinned Python wrapper.
@@ -134,6 +139,11 @@ runpy.run_path(
     "'$out'/libexec/grabowski-privileged-broker.py",
     run_name="nixos_package_import_smoke",
 )
+from grabowski_command_identity import task_terminal_journal_argv
+from pathlib import Path
+journal = task_terminal_journal_argv("grabowski-task-smoke.service", root=True)
+assert journal[0] == "${pkgs.systemd}/bin/journalctl"
+assert Path(journal[0]).is_file()
 '
     chmod 0444 "$out/libexec/grabowski-privileged-broker.py" \
       "$out/libexec/grabowski-privileged-request.py" "$out/lib/grabowski/"*.py
