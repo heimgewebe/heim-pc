@@ -75,8 +75,10 @@ class GrabowskiProductionPackagingTests(unittest.TestCase):
         self.assertIn('ExecStart = "${nativeReleaseRunner} active task-reconcile";', service)
         self.assertIn('Type = "oneshot";', service)
         self.assertNotIn("grabowski-running-task-reconcile.py", service)
-        self.assertIn('OnUnitInactiveSec = "3min";', timer)
+        self.assertNotIn("OnStartupSec", timer)
+        self.assertNotIn("OnUnitInactiveSec", timer)
         self.assertIn('OnCalendar = "*-*-* *:0/5:00";', timer)
+        self.assertIn("Persistent = true;", timer)
         self.assertIn('Unit = "grabowski-running-task-reconcile.service";', timer)
         self.assertNotIn('systemd.user.timers."grabowski-reconcile-tasks"', production)
         policy = json.loads(
