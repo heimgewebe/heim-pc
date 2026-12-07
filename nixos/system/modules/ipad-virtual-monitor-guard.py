@@ -28,14 +28,16 @@ def probe(kscreen, timeout):
     return outputs
 
 
-def wait_for_outputs(read, clock=time.monotonic, sleep=time.sleep, wait=12):
-    deadline = clock() + wait
+def wait_for_outputs(read, clock=time.monotonic, sleep=time.sleep, wait=12,
+                     readiness_wait=30):
+    started = clock()
+    physical_deadline = started + wait
+    readiness_deadline = started + max(wait, readiness_wait)
     stable = 0
-    valid = False
-    while clock() < deadline:
+    last_error = "no observation"
+    while clock() < readiness_deadline:
         try:
-            outputs = read(min(3, deadline - clock()))
-            valid = True
+            outputs = read(min(3, readiness_deadline - clock()))
             if any(o["name"] == "Virtual-iPadRemote" for o in outputs):
                 print("KWin virtual iPad output already exists; skip creation")
                 return 1
@@ -47,16 +49,18 @@ def wait_for_outputs(read, clock=time.monotonic, sleep=time.sleep, wait=12):
             stable = stable + 1 if len(physical) == 2 else 0
             if stable >= 2:
                 return 0
-        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+            # A missing physical monitor must not prevent remote access.
+            # Only a current, successful observation may permit creation.
+            if clock() >= physical_deadline:
+                print("Physical output wait elapsed; allowing one virtual output")
+                return 0
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
             stable = 0
-            valid = False
-        sleep(min(0.4, max(0, deadline - clock())))
-    # A missing physical monitor must not prevent remote access. An unreadable
-    # compositor must not allow creation of a duplicate virtual monitor.
-    if valid:
-        print("Physical output wait elapsed; allowing one virtual output")
-        return 0
-    print("KScreen unavailable; refusing virtual output creation", file=sys.stderr)
+            last_error = type(exc).__name__
+        sleep(min(0.4, max(0, readiness_deadline - clock())))
+    # An unreadable compositor must not allow creation of a duplicate.
+    print(f"KScreen unavailable ({last_error}); refusing virtual output creation",
+          file=sys.stderr)
     return 255
 
 
