@@ -51,6 +51,23 @@ class VirtualMonitorGuardTests(unittest.TestCase):
     def test_last_invalid_observation_fails_closed(self):
         self.assertEqual(self.run_guard([[], subprocess.TimeoutExpired("kscreen", 3)])[0], 255)
 
+    def test_late_compositor_readiness_allows_one_output(self):
+        errors = [ValueError("not ready")] * 40
+        result, calls = self.run_guard(errors + [[]])
+        self.assertEqual((result, calls), (0, 41))
+
+    def test_late_existing_output_still_blocks_creation(self):
+        errors = [ValueError("not ready")] * 40
+        result, calls = self.run_guard(
+            errors + [[{"name": "Virtual-iPadRemote"}]]
+        )
+        self.assertEqual((result, calls), (1, 41))
+
+    def test_missing_physical_output_does_not_use_full_readiness_window(self):
+        result, calls = self.run_guard([[]])
+        self.assertEqual(result, 0)
+        self.assertLess(calls, 40)
+
     def test_virtual_appearing_during_wait_skips_creation(self):
         self.assertEqual(self.run_guard([[], [{"name": "Virtual-iPadRemote"}]]), (1, 2))
 
@@ -60,6 +77,8 @@ class VirtualMonitorGuardTests(unittest.TestCase):
         self.assertIn("pkgs.kdePackages.krfb", module)
         self.assertIn("--resolution 2360x1640 --name iPadRemote --scale 1 --port -1", module)
         self.assertIn('Restart = "no";', module)
+        self.assertIn('"plasma-workspace.target"', module)
+        self.assertIn('TimeoutStartSec = "45s";', module)
         self.assertIn('ConditionUser = "alex";', module)
         self.assertNotIn("--password", module)
         self.assertNotIn("WAYLAND_DISPLAY=", module)
