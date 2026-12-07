@@ -41,6 +41,10 @@ ENV = {"PATH": "/run/current-system/sw/bin", "LANG": "C", "LC_ALL": "C",
        "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "HOME": "/root"}
 
 
+class ReleaseRealizationError(ValueError):
+    """Candidate realization has not been verified by the local Nix store."""
+
+
 def trusted_regular(path: Path, *, uid: int = 0, maximum: int = 1024 * 1024) -> bytes:
     info = path.lstat()
     if (not stat.S_ISREG(info.st_mode) or info.st_uid != uid
@@ -293,9 +297,12 @@ def expected_package(config: dict) -> Path:
         drv = run(config, [*argv, "drvPath"], timeout=180, env=env)
         info = json.loads(run(config, [config["nix"], "--store", "daemon",
                                         "path-info", "--json", str(package)], env=env))
-        row = info.get(str(package), {})
-        if row.get("deriver") != drv or row.get("ultimate") is not True:
-            raise ValueError("expected local Nix derivation is not realized")
+        row = info.get(str(package)) if isinstance(info, dict) else None
+        # Nix 2.35 can return a successful path-info response with a null
+        # entry for an unrealized output. Never treat that as a trusted path.
+        if (not isinstance(row, dict) or row.get("deriver") != drv
+                or row.get("ultimate") is not True):
+            raise ReleaseRealizationError("expected local Nix derivation is not realized")
         if compatible(package, Path(config["base"]))["revision"] != revision:
             raise ValueError("realized package does not match protected main")
         if observe_main(config, env) != revision:

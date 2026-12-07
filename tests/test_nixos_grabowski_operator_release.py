@@ -8,9 +8,11 @@ import stat
 from contextlib import ExitStack, nullcontext, redirect_stderr
 from io import StringIO
 import subprocess
+import sys
 from pathlib import Path
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 SOURCE = Path(__file__).resolve().parents[1] / "nixos/system/modules/grabowski-operator-release.py"
@@ -40,6 +42,49 @@ class NativeReleaseTests(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(content)
         return package
+
+    def test_expected_package_validates_nix_path_info_before_compatibility(self):
+        revision = "a" * 40
+        package = Path("/nix/store/candidate")
+        drv = "/nix/store/candidate.drv"
+        config = {"base": "/nix/store/base", "recipe": "/recipe",
+                  "nix": "/bin/nix", "ca_file": "/ca"}
+        pin = SimpleNamespace(
+            OPERATOR_SITES={"operator.nix": None}, OPERATOR="operator.nix",
+            read_pin=lambda files: SimpleNamespace(revision=revision),
+            download_archive=lambda rev: b"archive",
+            prepare_operator=lambda files, *args: files,
+        )
+        verified = {"deriver": drv, "ultimate": True}
+        cases = (
+            ({str(package): None}, False),  # Nix 2.35.6 unrealized output
+            ({}, False),
+            (None, False),
+            ([], False),
+            ({str(package): []}, False),
+            ({str(package): {}}, False),
+            ({str(package): {"deriver": "/other.drv", "ultimate": True}}, False),
+            ({str(package): {"deriver": drv, "ultimate": False}}, False),
+            ({str(package): {"deriver": drv, "ultimate": 1}}, False),
+            ({str(package): verified}, True),
+        )
+        for info, valid in cases:
+            with self.subTest(info=info), \
+                 patch.dict(sys.modules, {"grabowski_source_pin": pin}), \
+                 patch.object(release, "trusted_regular", return_value=b"recipe"), \
+                 patch.object(release, "observe_main", return_value=revision), \
+                 patch.object(release, "run",
+                              side_effect=[str(package), drv, json.dumps(info)]), \
+                 patch.object(release, "compatible",
+                              return_value={"revision": revision}) as compatible:
+                if valid:
+                    self.assertEqual(release.expected_package(config), package)
+                    compatible.assert_called_once_with(package, Path(config["base"]))
+                else:
+                    with self.assertRaisesRegex(release.ReleaseRealizationError,
+                                                "expected local Nix derivation is not realized"):
+                        release.expected_package(config)
+                    compatible.assert_not_called()
 
     def test_observer_failure_logs_only_fixed_diagnostics(self):
         for output, expected in (
