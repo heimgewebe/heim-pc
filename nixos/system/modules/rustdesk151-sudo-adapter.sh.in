@@ -1,5 +1,5 @@
 #!@bash@/bin/bash
-# RustDesk 1.5.1 --service uses sudo to spawn an unprivileged --server.
+# RustDesk --service uses sudo to spawn an unprivileged --server.
 # The appimage-run FHS has no PAM sudo or other profile. Never elevate here:
 # accept only RustDesk's own root -> alex UID 1000 launch, and refuse all else.
 set -Eeuo pipefail

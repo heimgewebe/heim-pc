@@ -1,10 +1,10 @@
 { pkgs }:
 let
   lib = pkgs.lib;
-  version = "1.5.1";
+  version = "1.5.4";
   src = pkgs.fetchurl {
     url = "https://github.com/rustdesk/rustdesk/releases/download/${version}/rustdesk-${version}-x86_64.AppImage";
-    hash = "sha256-u4t8yz9QogHczcibRjhc/5DzPmC0cw+u2p+lUErE3OY=";
+    hash = "sha256-RH0/Ms1ioK8cBswiHepXjkRHWuGJFcsaGJnqPMlW6YQ=";
   };
 
   # All capture plugins and GStreamer libraries must share the host ABI.
@@ -28,7 +28,7 @@ let
   # AppRun's execvp hook is unsafe on NixOS's long PATH. Keep that hook
   # disabled, but retain an opt-in, GstPipeWireSrc-only fd interceptor so
   # independent GStreamer capture pipelines do not share the same portal socket.
-  safeAppRunHooks = pkgs.runCommandCC "rustdesk-151-safe-apprun-hooks" { } ''
+  safeAppRunHooks = pkgs.runCommandCC "rustdesk-safe-apprun-hooks" { } ''
     mkdir -p "$out/lib"
     cp ${./rustdesk151-pipewire-fd-hook.c} pipewire-hook.c
     chmod u+w pipewire-hook.c
@@ -44,23 +44,24 @@ let
     inherit (pkgs) bash;
   };
 in
-pkgs.appimageTools.extractType2 {
+pkgs.appimageTools.extract {
   pname = "rustdesk-heimpc";
   inherit version src;
   postExtract = ''
     install -m755 ${safeAppRunHooks}/lib/libapprun_hooks.so \
       "$out/lib/x86_64/libapprun_hooks.so"
 
-    # The bundled systemd loginctl cannot read the current NixOS seat0.
-    rm -f "$out/bin/loginctl"
-    ln -s ${pkgs.systemd}/bin/loginctl "$out/bin/loginctl"
-    install -m755 ${userLaunch} "$out/bin/sudo"
+    # RustDesk 1.5.4 places helper executables under usr/bin, which is on AppRun's PATH.
+    # Use the host loginctl to read the current NixOS seat0.
+    rm -f "$out/usr/bin/loginctl"
+    ln -s ${pkgs.systemd}/bin/loginctl "$out/usr/bin/loginctl"
+    install -m755 ${userLaunch} "$out/usr/bin/sudo"
 
     # RustDesk chooses ScreenCast rather than RemoteDesktop only if its
     # startup process probe can see the running --server executable.
     # The AppImage FHS PATH lacks the ps command and reports a false negative.
-    test ! -e "$out/bin/ps"
-    ln -s ${pkgs.procps}/bin/ps "$out/bin/ps"
+    test ! -e "$out/usr/bin/ps"
+    ln -s ${pkgs.procps}/bin/ps "$out/usr/bin/ps"
 
     substituteInPlace "$out/AppRun.env" \
       --replace-fail 'APPDIR_LIBRARY_PATH=' 'APPDIR_LIBRARY_PATH=${gstLibraries}:'
@@ -74,9 +75,9 @@ pkgs.appimageTools.extractType2 {
 
     # The RustDesk AppRun server runs without HOME and expands $HOME to empty.
     # Use the fixed UID1000 KDE user's writable registry path, not /.cache.
-    printf '\nGST_REGISTRY=/home/alex/.cache/gstreamer-1.0/registry-rustdesk-native151.bin\nSPA_PLUGIN_DIR=${pkgs.pipewire}/lib/spa-0.2\n' >> "$out/AppRun.env"
-    test -x "$out/bin/sudo"
-    test -x "$out/bin/loginctl"
-    test -x "$out/bin/ps"
+    printf '\nGST_REGISTRY=/home/alex/.cache/gstreamer-1.0/registry-rustdesk-native154.bin\nSPA_PLUGIN_DIR=${pkgs.pipewire}/lib/spa-0.2\n' >> "$out/AppRun.env"
+    test -x "$out/usr/bin/sudo"
+    test -x "$out/usr/bin/loginctl"
+    test -x "$out/usr/bin/ps"
   '';
 }

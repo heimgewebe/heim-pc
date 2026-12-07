@@ -99,12 +99,12 @@ in {
     networking.firewall.interfaces."tailscale0".allowedTCPPorts =
       lib.optionals config.services.tailscale.enable [ 3389 ];
 
-    # Root RustDesk 1.5.1 owns its one Wayland UID1000 --server child.
+    # Root RustDesk owns its one Wayland UID1000 --server child.
     # The AppImage is hash-verified, with the native PipeWire/GStreamer
     # plugin set, safe AppRun hook, NixOS loginctl and a limited UID drop.
     # The old per-user rustdesk-session.service must not be enabled.
     systemd.services.rustdesk-host = {
-      description = "RustDesk 1.5.1 host helper for KDE Wayland";
+      description = "RustDesk 1.5.4 host helper for KDE Wayland";
       wantedBy = [ "multi-user.target" ];
       conflicts = [ "rustdesk-host-test.service" ];
       after = [ "network.target" ];

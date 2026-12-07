@@ -732,7 +732,7 @@ class T(unittest.TestCase):
         self.assertIn('ProtectHome = "read-only";', module)
         self.assertIn('ReadWritePaths = [ "/home/alex/.local/state/grosser-adler" ];', module)
 
-    def test_rustdesk_host_uses_matching_nixos_151_and_native_gst(self):
+    def test_rustdesk_host_uses_matching_nixos_154_and_native_gst(self):
         desktop = (SOURCE / "modules/desktop.nix").read_text()
         pkg = (SOURCE / "modules/rustdesk151-appdir.nix").read_text()
         sudo = (SOURCE / "modules/rustdesk151-sudo-adapter.sh.in").read_text()
@@ -740,8 +740,8 @@ class T(unittest.TestCase):
         self.assertIn("ExecStart = " + chr(34) + '${pkgs.appimage-run}/bin/appimage-run -w ${rustdesk151AppDir} -- --service' + chr(34) + ";", desktop)
         self.assertNotIn("rustdesk150Source", desktop)
         self.assertNotIn("pkgs.rustdesk-flutter", desktop)
-        self.assertIn('version = "1.5.1";', pkg)
-        self.assertIn('sha256-u4t8yz9QogHczcibRjhc/5DzPmC0cw+u2p+lUErE3OY=', pkg)
+        self.assertIn('version = "1.5.4";', pkg)
+        self.assertIn('sha256-RH0/Ms1ioK8cBswiHepXjkRHWuGJFcsaGJnqPMlW6YQ=', pkg)
         self.assertIn('pkgs.pipewire', pkg)
         # Native libva (out, not dev) supplies vaMapBuffer2 required by the
         # PipeWire SPA adapter; the bundled AppImage libva lacks it.
@@ -757,10 +757,14 @@ class T(unittest.TestCase):
         self.assertIn("APPDIR_LIBRARY_PATH=", pkg)
         self.assertIn("rustdesk151-sudo-adapter.sh.in", pkg)
         # Upstream determines whether to use ScreenCast via ps and grep.
-        self.assertIn('ln -s ${pkgs.procps}/bin/ps "$out/bin/ps"', pkg)
-        self.assertIn('test -x "$out/bin/ps"', pkg)
+        self.assertIn('ln -s ${pkgs.procps}/bin/ps "$out/usr/bin/ps"', pkg)
+        self.assertIn('test -x "$out/usr/bin/ps"', pkg)
+        self.assertIn('ln -s ${pkgs.systemd}/bin/loginctl "$out/usr/bin/loginctl"', pkg)
+        self.assertIn('"$out/usr/bin/sudo"', pkg)
+        self.assertIn("pkgs.appimageTools.extract {", pkg)
+        self.assertNotIn("appimageTools.extractType2", pkg)
         # AppRun evaluates the registry variable with HOME unset in --server.
-        self.assertIn("GST_REGISTRY=/home/alex/.cache/gstreamer-1.0/registry-rustdesk-native151.bin", pkg)
+        self.assertIn("GST_REGISTRY=/home/alex/.cache/gstreamer-1.0/registry-rustdesk-native154.bin", pkg)
         self.assertNotIn("GST_REGISTRY=$HOME", pkg)
         self.assertIn("--reuid=1000 --regid=100 --init-groups", sudo)
         self.assertIn('"$2" != "alex"', sudo)
