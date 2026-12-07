@@ -2981,6 +2981,75 @@ def execute_persistent_promotion(
             profile_mutated=True,
         )
 
+def observe_application_release_system() -> dict[str, Any]:
+    """Observe the approved running system and any exact native staged successor.
+
+    This grants no system or application effect authority. The application
+    executor holds the existing activation lock for the actual transaction;
+    before acquiring it this readback is only a preparation snapshot.
+    """
+    _require_root()
+    boot_id = _read_boot_id()
+    baseline = _observe_boot_links_and_defaults()
+    if not baseline["current"] == baseline["booted"] == baseline["approved"]:
+        raise RuntimeExecutorError("application release requires an approved running boot")
+    # Use only the running approved closure's immutable profile resolver,
+    # never execute the staged successor to establish app compatibility.
+    state = _observe_boot_state(baseline["current"])
+    if any(state[key] != value for key, value in baseline.items()):
+        raise RuntimeExecutorError("application release boot state changed during observation")
+    _require_approved_defaults(state)
+    staging_digest = None
+    if state["oneshot"] is None:
+        if state["profile"] != state["approved"]:
+            raise RuntimeExecutorError("unreconciled system profile without OneShot")
+    else:
+        if _resolve_boot_entry(state["current"], "system", state["profile"]) != state["oneshot"]:
+            raise RuntimeExecutorError("OneShot does not select the staged system profile")
+        # The existing root-owned staging receipt is evidence, not a new
+        # admission token. Search only this boot's private request directory.
+        _require_secure_dir(REQUEST_ROOT, label="request root")
+        with os.scandir(REQUEST_ROOT) as entries:
+            request_ids = []
+            for entry in entries:
+                if len(request_ids) >= 1024:
+                    raise RuntimeExecutorError("native request inventory exceeds observation bound")
+                if REQUEST_ID_RE.fullmatch(entry.name) and entry.is_dir(follow_symlinks=False):
+                    request_ids.append(entry.name)
+        for request_id in sorted(request_ids):
+            receipt_path = _request_dir(request_id) / "staging-receipt.json"
+            try:
+                receipt_path.lstat()
+            except FileNotFoundError:
+                continue
+            receipt = _read_bound_json(receipt_path)
+            if (receipt.get("boot_state_after") != state
+                    or receipt.get("staging_boot_id") != boot_id
+                    or receipt.get("system_closure") != state["profile"]
+                    or receipt.get("candidate_entry") != state["oneshot"]):
+                continue
+            material = dict(receipt)
+            digest = material.pop("receipt_sha256", None)
+            if (digest != _sha256_json(material)
+                    or receipt.get("request_id") != request_id
+                    or receipt.get("kind") != "heim_pc.nixos_activation_runtime_execution_v1"
+                    or receipt.get("result") != "executed"
+                    or receipt.get("operation") != "activation"
+                    or receipt.get("mode") != "next-boot"
+                    or receipt.get("next_boot_staged") is not True
+                    or receipt.get("boot_proven") is not False
+                    or receipt.get("transaction_gc_roots_released") is not True):
+                raise RuntimeExecutorError("matching native staging receipt is invalid")
+            staging_digest = digest
+            break
+        if staging_digest is None:
+            raise RuntimeExecutorError("OneShot lacks a matching native staging receipt")
+    if _read_boot_id() != boot_id or _observe_boot_links_and_defaults() != baseline:
+        raise RuntimeExecutorError("application release boot state changed during observation")
+    return {"boot_id": boot_id, "boot_state": state,
+            "staging_receipt_sha256": staging_digest}
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
@@ -2997,6 +3066,8 @@ def build_parser() -> argparse.ArgumentParser:
         command.add_argument("--expected-authority-sha256", required=True)
         command.add_argument("--expected-plan-sha256", required=True)
         command.add_argument("--expected-target", required=True)
+
+    sub.add_parser("observe-application-release")
 
     activation = sub.add_parser("execute-activation")
     common(activation)
@@ -3039,7 +3110,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         with _controlled_termination(preserve_ignored=True) as termination:
-            if args.command == "execute-activation":
+            if args.command == "observe-application-release":
+                result = observe_application_release_system()
+            elif args.command == "execute-activation":
                 result = execute_activation(
                     request_id=args.request_id,
                     expected_build_receipt_sha256=args.expected_build_receipt_sha256,

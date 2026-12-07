@@ -502,13 +502,34 @@ def health(config: dict, package: Path) -> None:
         raise
 
 
-def approved_system() -> Path:
+def approved_system() -> dict:
+    # Execute only the immutable observer in the running approved closure,
+    # not a staged candidate's code. Day2 owns the actual state semantics.
     paths = [Path(p).resolve(strict=True) for p in (
-        "/run/current-system", "/run/booted-system", "/nix/var/nix/profiles/system",
+        "/run/current-system", "/run/booted-system",
         "/nix/var/nix/profiles/system-profiles/heim-pc-approved")]
-    if len(set(paths)) != 1:
+    if len(set(paths)) != 1 or paths[0].parent != STORE:
         raise ValueError("application release requires a persistently approved booted system")
-    return paths[0]
+    observer = paths[0] / "sw/bin/heim-pc-nixos-activation-executor"
+    return json.loads(run({}, [str(observer), "observe-application-release"], timeout=120))
+
+
+def require_next_boot_compatibility(candidate: Path, system: dict) -> None:
+    state = system["boot_state"]
+    if state["profile"] == state["approved"]:
+        return
+    # Read the staged closure's canonical immutable systemd unit; do not
+    # execute its code or trust a user-writable declaration of its ABI.
+    unit = (Path(state["profile"]) / "etc/systemd/system/grabowski-operator.service").resolve(strict=True)
+    if not unit.is_relative_to(STORE):
+        raise ValueError("staged operator unit is not immutable")
+    lines = trusted_regular(unit).decode("utf-8").splitlines()
+    starts = [line for line in lines if line.startswith("ExecStart=")]
+    match = re.fullmatch(r"ExecStart=(/nix/store/[0-9a-z]{32}-grabowski-operator-[0-9a-f]{8})/bin/grabowski-operator",
+                         starts[0]) if len(starts) == 1 else None
+    if match is None:
+        raise ValueError("staged system lacks a canonical operator fallback")
+    compatible(candidate, Path(match.group(1)))
 
 
 def system_state(config: dict) -> str:
@@ -556,6 +577,8 @@ def activate(config: dict, mode: str) -> dict:
         if mode == "update" and profile_state() != prepared_profile:
             raise RuntimeError("application profile changed during candidate preparation")
         base = Path(config["base"])
+        if mode == "update":
+            require_next_boot_compatibility(candidate, system)
         reconcile_trial(config, lock_fd)
         serving = selected_package(config)
         if trial_action(config) == "try-restart":
@@ -565,6 +588,8 @@ def activate(config: dict, mode: str) -> dict:
         if candidate == serving:
             # Equal package identity is not evidence that the operator is serving.
             health(config, serving)
+            if approved_system() != system:
+                raise RuntimeError("system generation changed during application trial")
             return {"status": "already_current", "package": str(serving)}
         current = profile_state()
         if mode == "rollback" and (current is None or current[1] != serving):
@@ -583,9 +608,12 @@ def activate(config: dict, mode: str) -> dict:
         else:
             generation, candidate = previous_generation(PROFILE, prior_generation)
             compatible(candidate, base)
+            require_next_boot_compatibility(candidate, system)
         if candidate == serving:
             # Equal package identity is not evidence that the operator is serving.
             health(config, serving)
+            if approved_system() != system:
+                raise RuntimeError("system generation changed during application trial")
             return {"status": "already_current", "package": str(serving)}
         # Pin the already-realized candidate through the trial, even if its
         # unprivileged build root is concurrently cleaned. No builds/substitutes.
@@ -632,7 +660,7 @@ def activate(config: dict, mode: str) -> dict:
                 raise RuntimeError("system generation changed during application commit")
             result = {"status": "activated", "package": str(candidate),
                       "previous": str(serving), "generation": committed[0],
-                      "system_closure": str(system), "system_generation_changed": False}
+                      "system_closure": system["boot_state"]["current"], "system_generation_changed": False}
         except BaseException:
             # Preserve the trial failure even if restoring the prior health also fails.
             log_health_failure("Grabowski native application trial failed: phase=" + phase)
