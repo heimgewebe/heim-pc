@@ -872,6 +872,48 @@ def test_staging_readback_rejects_digest_target_boot_and_state_drift(boot_runtim
     assert calls == before_calls
 
 
+def test_application_release_observes_only_approved_or_exact_staged_boot(boot_runtime, monkeypatch):
+    state, boot, calls, runner, candidate, args = boot_runtime
+    def links():
+        return {key: value for key, value in dict(boot, **state).items()
+                if key not in {"approved_entry", "recovery_entry"}}
+    monkeypatch.setattr(executor, "_observe_boot_links_and_defaults", links)
+    plain = executor.observe_application_release_system()
+    assert plain["staging_receipt_sha256"] is None
+    assert plain["boot_state"]["profile"] == PRIOR
+    receipt = executor.execute_activation(runner=runner, **args)
+    before = list(calls)
+    staged = executor.observe_application_release_system()
+    assert staged["staging_receipt_sha256"] == receipt["receipt_sha256"]
+    assert staged["boot_state"] == receipt["boot_state_after"]
+    assert calls == before
+
+    for key, wrong in (("oneshot", None), ("oneshot", "nixos-wrong.conf"),
+                       ("default", "nixos-wrong.conf"), ("recovery", CLOSURE),
+                       ("booted", CLOSURE)):
+        with monkeypatch.context() as m:
+            m.setitem(boot, key, wrong)
+            with pytest.raises(executor.RuntimeExecutorError):
+                executor.observe_application_release_system()
+    with monkeypatch.context() as m:
+        m.setitem(state, "current", CLOSURE)
+        with pytest.raises(executor.RuntimeExecutorError, match="approved running boot"):
+            executor.observe_application_release_system()
+    with monkeypatch.context() as m:
+        m.setattr(executor, "_read_boot_id", lambda: "22222222-2222-2222-2222-222222222222")
+        with pytest.raises(executor.RuntimeExecutorError, match="matching native staging receipt"):
+            executor.observe_application_release_system()
+    result_path = executor.REQUEST_ROOT / args["request_id"] / "staging-receipt.json"
+    changed = dict(receipt, receipt_sha256="0" * 64)
+    result_path.write_text(json.dumps(changed))
+    with pytest.raises(executor.RuntimeExecutorError, match="matching native staging receipt is invalid"):
+        executor.observe_application_release_system()
+    result_path.unlink()
+    with pytest.raises(executor.RuntimeExecutorError, match="matching native staging receipt"):
+        executor.observe_application_release_system()
+    assert calls == before
+
+
 def test_staging_publication_failure_is_not_an_effect_retry(boot_runtime, monkeypatch):
     state, boot, calls, runner, candidate, args = boot_runtime
     def fail(*_args):
