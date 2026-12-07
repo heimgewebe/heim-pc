@@ -11,7 +11,7 @@ let
     ];
   });
 in {
-  imports = [ ./google-drive.nix ];
+  imports = [ ./google-drive.nix ./ipad-virtual-monitor.nix ];
   options.heimPc.desktop.enable = lib.mkEnableOption "KDE Plasma/Wayland workstation profile";
   config = lib.mkIf cfg.enable {
     services.xserver.enable = true;
