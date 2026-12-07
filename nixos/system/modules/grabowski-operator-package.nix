@@ -2,12 +2,12 @@
 let
   # Identical Git source as the already built canonical Rootbroker package.
   # Every dependency must also match the hashed upstream runtime.lock.txt.
-  sourceRevision = "1bb01a844139bb3b5443083b6f28c8011a90fcf6";
-  releaseId = "1bb01a84-nixos-lock264e747ad05a-contract68f334e7af2d";
+  sourceRevision = "758833802a61982218ae27e511948264ac644a95";
+  releaseId = "75883380-nixos-lock264e747ad05a-contract68f334e7af2d";
   lockSha256 = "264e747ad05a536e9ca7639c6cba5a45636b93df0fe3153b4ae040ec14d456e3";
   sourceArchive = pkgs.fetchurl {
     url = "https://codeload.github.com/heimgewebe/grabowski/tar.gz/${sourceRevision}";
-    hash = "sha256-iiO+pc1NAfk7xwNyBV7zY5s/HjO/RrHJnbhjvOyFXX4=";
+    hash = "sha256-x8iNaYMvosCbSLcXWRS/gbfBlQrsmC8q3BF0zdtUWyE=";
   };
   python = pkgs.python312;
   pip = pkgs.python312Packages.pip;
@@ -41,7 +41,7 @@ let
 in
 pkgs.stdenvNoCC.mkDerivation {
   pname = "grabowski-operator";
-  version = "1bb01a84";
+  version = "75883380";
   dontUnpack = true;
   nativeBuildInputs = [
     pkgs.gnutar pkgs.gzip pkgs.makeWrapper pip pkgs.coreutils
