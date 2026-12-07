@@ -83,10 +83,6 @@ in
   systemd.services."restic-backups-heim-pc" = {
     unitConfig.RequiresMountsFor = [ "/var/lib/heim-pc-backup" ];
     serviceConfig.TimeoutStartSec = "0";
-    # Reuse the existing persistent timer, including its catch-up after boot.
-    # Wants (not Requires) keeps the two backup jobs failure-isolated.
-    # No ordering dependency: Restic serializes exclusive repository effects.
-    wants = [ "heim-pc-familiengewebe-backup.service" ];
   };
 
   systemd.services."heim-pc-familiengewebe-backup" = {
@@ -119,6 +115,14 @@ in
       exec ${pkgs.systemd}/bin/systemd-inhibit --mode=block --what=sleep --why="Familiengewebe backup" \
         ${pkgs.bash}/bin/bash ${./familiengewebe-restic-backup.sh}
     '';
+  };
+
+  # A timer does not restart an already-active unit. A long-running local
+  # backup must therefore not suppress the next off-host backup opportunity.
+  # Reuse the native schedule, not the other service's activation lifecycle.
+  systemd.timers."heim-pc-familiengewebe-backup" = {
+    wantedBy = [ "timers.target" ];
+    timerConfig = localBackup.timerConfig;
   };
 
   # Keep the twice-daily backup fast. The older Pop!_OS snapshots share

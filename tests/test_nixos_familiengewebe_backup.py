@@ -173,15 +173,21 @@ with (root / "log.jsonl").open("a") as log:
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(len(json.loads(restic("snapshots", "--json"))), 2)
 
-    def test_nix_binding_reuses_single_timer_and_isolates_failure(self):
+    def test_nix_binding_reuses_schedule_and_isolates_activation(self):
         module = MODULE.read_text()
-        self.assertIn('wants = [ "heim-pc-familiengewebe-backup.service" ];', module)
-        family = module.split('systemd.services."heim-pc-familiengewebe-backup" = {', 1)[1].split('systemd.services."heim-pc-restic-retention" = {', 1)[0]
-        self.assertNotIn('after = [ "restic-backups-heim-pc.service" ];', family)
+        local = module.split('systemd.services."restic-backups-heim-pc" = {', 1)[1].split(
+            'systemd.services."heim-pc-familiengewebe-backup" = {', 1)[0]
+        self.assertNotIn("heim-pc-familiengewebe-backup", local)
+        family = module.split('systemd.services."heim-pc-familiengewebe-backup" = {', 1)[1].split(
+            'systemd.timers."heim-pc-familiengewebe-backup" = {', 1)[0]
+        self.assertNotIn("restic-backups-heim-pc.service", family)
         self.assertIn('wants = [ "network-online.target" ];', family)
         self.assertIn('after = [ "network-online.target" "tailscaled.service" ];', family)
-        self.assertNotIn('systemd.timers."heim-pc-familiengewebe-backup"', module)
-        self.assertIn("RESTIC_REPOSITORY = localBackup.repository;", module)
-        self.assertIn("RESTIC_PASSWORD_FILE = localBackup.passwordFile;", module)
-        self.assertIn('RequiresMountsFor = [ "/var/lib/heim-pc-backup" "/persist" ];', module)
+        timer = module.split('systemd.timers."heim-pc-familiengewebe-backup" = {', 1)[1].split(
+            'systemd.services."heim-pc-restic-retention" = {', 1)[0]
+        self.assertIn('wantedBy = [ "timers.target" ];', timer)
+        self.assertIn("timerConfig = localBackup.timerConfig;", timer)
+        self.assertIn("RESTIC_REPOSITORY = localBackup.repository;", family)
+        self.assertIn("RESTIC_PASSWORD_FILE = localBackup.passwordFile;", family)
+        self.assertIn('RequiresMountsFor = [ "/var/lib/heim-pc-backup" "/persist" ];', family)
         self.assertNotIn("restic unlock", SCRIPT.read_text())
