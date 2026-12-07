@@ -12,7 +12,7 @@
       serviceConfig = {
         Type = "simple";
         Environment = [ "QT_QPA_PLATFORM=wayland" ];
-        ExecCondition = "${pkgs.python3}/bin/python3 ${./ipad-virtual-monitor-guard.py} ${pkgs.kdePackages.kscreen}/bin/kscreen-doctor";
+        ExecCondition = "${pkgs.python3}/bin/python3 ${./ipad-virtual-monitor-guard.py} ${pkgs.kdePackages.libkscreen}/bin/kscreen-doctor";
         ExecStart = "${pkgs.kdePackages.krfb}/bin/krfb-virtualmonitor --resolution 2360x1640 --name iPadRemote --scale 1 --port -1";
         # KWin can retain an output after the helper exits. Do not duplicate it
         # through a restart loop, which has previously caused black frames.

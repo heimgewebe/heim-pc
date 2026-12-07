@@ -732,6 +732,11 @@ class T(unittest.TestCase):
         self.assertIn('ProtectHome = "read-only";', module)
         self.assertIn('ReadWritePaths = [ "/home/alex/.local/state/grosser-adler" ];', module)
 
+    def test_native_monitor_guard_uses_libkscreen_executable(self):
+        monitor = (SOURCE / "modules/ipad-virtual-monitor.nix").read_text()
+        self.assertIn("${pkgs.kdePackages.libkscreen}/bin/kscreen-doctor", monitor)
+        self.assertNotIn("${pkgs.kdePackages.kscreen}/bin/kscreen-doctor", monitor)
+
     def test_rustdesk_host_uses_matching_nixos_154_and_native_gst(self):
         desktop = (SOURCE / "modules/desktop.nix").read_text()
         pkg = (SOURCE / "modules/rustdesk151-appdir.nix").read_text()
@@ -786,7 +791,7 @@ class T(unittest.TestCase):
         self.assertIn('RestartSec = "10s";', grant_unit)
         # QProcess::execute("kscreen-doctor") needs the binary on user-unit PATH;
         # systemd user managers do not inherit Plasma's interactive shell PATH.
-        self.assertIn("path = [ pkgs.kdePackages.kscreen ];", grant_unit)
+        self.assertIn("path = [ pkgs.kdePackages.libkscreen ];", grant_unit)
         self.assertIn('QProcess::execute(QStringLiteral("kscreen-doctor"),args)', watcher)
         self.assertIn("rustdeskGrantSync = import ./rustdesk-screen-grant-package.nix", desktop)
         package = (SOURCE / "modules/rustdesk-screen-grant-package.nix").read_text()
