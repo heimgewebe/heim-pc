@@ -254,12 +254,15 @@ class NativeReleaseTests(unittest.TestCase):
                 release.write_dropin(link / "trial.conf", "[Service]\n")
             self.assertFalse((writable / "trial.conf").exists())
 
-    def transaction(self, *, reject=False, rollback=False, post_commit_reject=False, existing_candidate=False, failed_operator=False, same_candidate=False):
+    def transaction(self, *, reject=False, rollback=False, post_commit_reject=False, existing_candidate=False, failed_operator=False, same_candidate=False, staged=False, reject_staged=False, drift_after_health=False):
         serving = Path("/nix/store/" + "0" * 32 + "-grabowski-operator-01234567")
         candidate = Path("/nix/store/" + "1" * 32 + "-grabowski-operator-89abcdef")
         if same_candidate:
             candidate = serving
-        system = Path("/nix/store/system")
+        system = {"boot_state": {"current": "/nix/store/system",
+                                 "profile": "/nix/store/system", "approved": "/nix/store/system"}}
+        if staged:
+            system["boot_state"]["profile"] = "/nix/store/staged-system"
         config = {"base": str(serving), "rebind": "/nix/store/rebind.py"}
         events = []
         profile = [(2, serving)]
@@ -285,12 +288,23 @@ class NativeReleaseTests(unittest.TestCase):
                 assert_serving(config, package)
             if reject and package == candidate:
                 raise RuntimeError("trial rejected")
+        def observe_system():
+            if drift_after_health and ("health", candidate) in events:
+                return dict(system, boot_state=dict(system["boot_state"], profile="/nix/store/drift"))
+            return system
+        def check_staged(package, snapshot):
+            self.assertEqual(snapshot, system)
+            if staged:
+                events.append(("staged-abi", package))
+                if reject_staged:
+                    raise ValueError("incompatible next boot ABI")
         with tempfile.TemporaryDirectory() as temp:
             with ExitStack() as stack:
                 mocks = {
                     "invocation_id": lambda: "a" * 32,
                     "activation_lock": lambda: events.append(("lock",)) or nullcontext(123),
-                    "approved_system": lambda: system,
+                    "approved_system": observe_system,
+                    "require_next_boot_compatibility": check_staged,
                     "system_state": lambda c: "running",
                     "trial_action": lambda c: "restart" if failed_operator else "try-restart",
                     "selected_package": lambda c: serving,
@@ -316,8 +330,12 @@ class NativeReleaseTests(unittest.TestCase):
                 if same_candidate and failed_operator:
                     with self.assertRaisesRegex(RuntimeError, "previous operator is failed"):
                         release.activate(config, "rollback" if rollback else "update")
-                elif reject or post_commit_reject:
-                    message = "trial rejected" if reject else "post-commit verification rejected"
+                elif reject_staged:
+                    with self.assertRaisesRegex(ValueError, "incompatible next boot ABI"):
+                        release.activate(config, "update")
+                elif reject or post_commit_reject or drift_after_health:
+                    message = ("trial rejected" if reject else "post-commit verification rejected"
+                               if post_commit_reject else "system generation changed during application trial")
                     with self.assertRaisesRegex(RuntimeError, message):
                         release.activate(config, "update")
                 else:
@@ -326,6 +344,47 @@ class NativeReleaseTests(unittest.TestCase):
                     if not same_candidate:
                         self.assertFalse(result["system_generation_changed"])
         return events, profile[0], serving, candidate
+
+    def test_staged_system_uses_immutable_fallback_for_abi_check(self):
+        candidate = Path("/nix/store/" + "1" * 32 + "-grabowski-operator-89abcdef")
+        fallback = Path("/nix/store/" + "2" * 32 + "-grabowski-operator-01234567")
+        with tempfile.TemporaryDirectory() as temp:
+            store = Path(temp)
+            staged = store / "staged-system"
+            unit = staged / "etc/systemd/system/grabowski-operator.service"
+            unit.parent.mkdir(parents=True)
+            system = {"boot_state": {"profile": str(staged), "approved": "/nix/store/current"}}
+            valid = f"[Service]\nExecStart={fallback}/bin/grabowski-operator\n"
+            with patch.object(release, "STORE", store), \
+                 patch.object(release, "trusted_regular", side_effect=lambda path: path.read_bytes()), \
+                 patch.object(release, "compatible") as compatible:
+                unit.write_text(valid)
+                release.require_next_boot_compatibility(candidate, system)
+                compatible.assert_called_once_with(candidate, fallback)
+                compatible.side_effect = ValueError("incompatible next boot ABI")
+                with self.assertRaisesRegex(ValueError, "incompatible next boot ABI"):
+                    release.require_next_boot_compatibility(candidate, system)
+                compatible.reset_mock()
+                unit.write_text(valid + "ExecStart=/untrusted\n")
+                with self.assertRaisesRegex(ValueError, "canonical operator fallback"):
+                    release.require_next_boot_compatibility(candidate, system)
+                compatible.assert_not_called()
+                unit.unlink()
+                with self.assertRaises(FileNotFoundError):
+                    release.require_next_boot_compatibility(candidate, system)
+
+    def test_staged_application_trial_requires_compatible_abi_and_stable_boot_state(self):
+        events, state, serving, candidate = self.transaction(staged=True)
+        self.assertEqual(state, (3, candidate))
+        self.assertLess(events.index(("staged-abi", candidate)), events.index(("pin", candidate)))
+        rejected, state, serving, _ = self.transaction(staged=True, reject_staged=True)
+        self.assertEqual(state, (2, serving))
+        self.assertNotIn("profile", [event[0] for event in rejected])
+        self.assertNotIn("trial", [event[0] for event in rejected])
+        drifted, state, serving, _ = self.transaction(staged=True, drift_after_health=True)
+        self.assertEqual(state, (2, serving))
+        self.assertNotIn("profile", [event[0] for event in drifted])
+        self.assertEqual(drifted[-2:], [("unpin",), ("health", serving)])
 
     def test_commit_only_after_authenticated_candidate_health(self):
         events, state, serving, candidate = self.transaction()
