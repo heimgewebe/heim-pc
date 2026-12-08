@@ -55,6 +55,37 @@ in
   networking.interfaces.${wiredInterface}.wakeOnLan.enable =
     lib.mkIf physicalHost true;
 
+  # A local, bounded recovery probe must remain independent of the desktop,
+  # remote operators and Netdata. Never infer an RX stall from carrier alone.
+  systemd.services.heim-pc-ethernet-recovery = lib.mkIf physicalHost {
+    description = "Recover a confirmed wired Ethernet RX stall once per episode";
+    after = [ "NetworkManager.service" ];
+    path = [ pkgs.networkmanager pkgs.iproute2 pkgs.iputils ];
+    serviceConfig = {
+      Type = "oneshot";
+      ExecStart = "${pkgs.python3}/bin/python3 -I -B ${../../../scripts/ethernet_rx_recovery.py} --interface ${wiredInterface} --recover";
+      TimeoutStartSec = "90s";
+      RuntimeDirectory = "heim-pc-ethernet-recovery";
+      RuntimeDirectoryMode = "0700";
+      RuntimeDirectoryPreserve = "yes";
+      NoNewPrivileges = true;
+      ProtectSystem = "strict";
+      ProtectHome = true;
+      PrivateTmp = true;
+      RestrictAddressFamilies = [ "AF_UNIX" "AF_INET" "AF_INET6" "AF_NETLINK" ];
+      UMask = "0077";
+    };
+  };
+  systemd.timers.heim-pc-ethernet-recovery = lib.mkIf physicalHost {
+    description = "Probe the physical wired gateway every minute";
+    wantedBy = [ "timers.target" ];
+    timerConfig = {
+      OnBootSec = "2min";
+      OnUnitInactiveSec = "1min";
+      AccuracySec = "10s";
+    };
+  };
+
   # Keep the NixOS hardware watchdog under systemd PID 1.
   systemd.settings.Manager.RuntimeWatchdogSec =
     lib.mkIf physicalHost "2min";

@@ -58,6 +58,52 @@ Ist Autonegotiation aktiv, der Adapter bietet mindestens 1 Gbit/s an und der Lin
 
 Die Diagnose belegt nicht, welches konkrete Kabelpaar oder welcher Gegenport defekt ist. Dafür wäre ein kontrollierter Kabeltest oder physischer Gegentest nötig, der die aktive Netzwerkverbindung unterbrechen kann.
 
+## Begrenzte lokale Ethernet-Recovery (NixOS)
+
+Der Vorfall vom 8. Dezember 2026 zeigte einen aktiven 1-Gbit/s-Carrier,
+aber nach zwölf Link-Abbrüchen über Stunden keine empfangenen Pakete bei
+weiter steigenden TX-Zählern. Ein Neustart stellte den Empfang wieder her;
+die physische oder treiberseitige Ursache bleibt offen.
+
+`heim-pc-ethernet-recovery.timer` prüft auf dem physischen Host unabhängig
+vom Desktop jede Minute den bereits aktiven kabelgebundenen
+NetworkManager-Zugang. Das Skript `scripts/ethernet_rx_recovery.py`:
+
+- verlangt eine eindeutige Default-Route über die vorgesehene Schnittstelle,
+  ein aktives Ethernet-Profil mit Autoconnect und einen früheren erfolgreichen
+  lokalen Gateway-Ping derselben Schnittstellen-/Gateway-/Profilidentität;
+- erkennt einen möglichen Empfangsausfall nur bei stabilem Carrier,
+  fehlenden Ping-Antworten, unverändertem RX- und steigendem TX-Paketzähler;
+  zwei bestätigende Beobachtungen müssen 45–180 Sekunden auseinanderliegen;
+- prüft die Identität und den Empfangszähler unmittelbar vor dem Eingriff erneut;
+- aktiviert ausschließlich das bereits aktive Profil erneut mit
+  `nmcli --wait 30 connection up uuid … ifname enp7s0`. Kein Disconnect,
+  kein erzwungener Link- oder Treiberreset, kein Reboot, keine neue Konfiguration;
+- speichert den einmaligen Versuch vor dem Aufruf im privaten,
+  über Dienstläufe erhaltenen systemd-Runtime-Verzeichnis; ohne bestätigte
+  Wiederkehr der Gateway-Erreichbarkeit keine erneute Aktion. Zusätzlich
+  liegen mindestens 15 Minuten zwischen Versuchen;
+- protokolliert Entscheidung, Empfangs-/Sende-Zählerdeltas und
+  Nachprüfung im vorhandenen systemd-Journal.
+
+Ein fehlender oder mehrdeutiger Befund ist kein Recovery-Auftrag.
+Die Gateway-Nachprüfung belegt lokale Erreichbarkeit, nicht Internet,
+Tailscale, Grabowski oder die Behebung eines Hardwarefehlers.
+Die bestehende Netdata-Historie bleibt die Messdatenquelle; es gibt
+keinen zweiten Messdatenspeicher und keinen zusätzlichen Daemon.
+
+Lesender Einzeltest (ohne `--recover`):
+
+```bash
+python3 scripts/ethernet_rx_recovery.py --interface enp7s0
+journalctl -u heim-pc-ethernet-recovery.service
+```
+
+Der reale Ausfallpfad muss nach der Systemintegration mit unabhängigem
+Recovery-Zugang gezielt überprüft werden. Einen gesunden Link hierfür
+nicht ungezielt remote unterbrechen. Die erfolgreiche Reaktivierung des
+Profils ist insbesondere kein Nachweis eines PHY-Resets.
+
 ## Grenzen
 
 * Die Loopback-Zuordnung gilt nur auf dem Heim-PC. Andere Geräte lösen `heim-pc` weiterhin über Heimberry/Fritzbox auf.
