@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+"""One native systemd tick of the existing Grabowski application convergence.
+
+The serving operator owns build/task identity and the existing root unit owns
+activation/rollback. This client has no candidate, privilege or retry state.
+"""
+from __future__ import annotations
+
+import asyncio
+from datetime import timedelta
+import json
+import re
+import sys
+
+MCP_URL = "http://127.0.0.1:18181/mcp"
+OPERATION = "native-nix-app-release"
+TOOL = "grabowski_operation_run"
+TIMEOUT = timedelta(seconds=180)
+DEFERRED = frozenset({
+    "build_pending", "release_pending", "release_observation_required",
+    "release_target_changed", "resources_busy", "approved_system_required",
+    "staged_system_executor_required", "build_budget_blocked",
+})
+CONTEXT = {
+    "reason": "Converge native Grabowski application release",
+    "user_intent": "Keep the application profile current independently of NixOS",
+}
+
+
+def mapping(result):
+    value = getattr(result, "structuredContent", None)
+    if getattr(result, "isError", True) or not isinstance(value, dict):
+        raise RuntimeError("native operation response unavailable")
+    return value
+
+
+async def converge(session):
+    # A compatible system fallback can predate the native application operation.
+    available = mapping(await session.call_tool(
+        "grabowski_operation_list", dict(CONTEXT), read_timeout_seconds=TIMEOUT
+    )).get("operations")
+    if not isinstance(available, dict):
+        raise RuntimeError("native operation inventory unavailable")
+    if OPERATION not in available:
+        return {"status": "unsupported"}, 75
+
+    # Fixed local loopback clients use the existing exact transport challenge;
+    # neither a new connector credential nor a privileged local command.
+    arguments = {"operation": OPERATION, "parameters": None, **CONTEXT}
+    binding = {"target_tool_name": TOOL, "target_arguments": arguments}
+    envelope = {"name": "transport-roundtrip", "profile": "operator",
+                "allow_mutation": True, **CONTEXT}
+    begun = mapping(await session.call_tool(
+        "grip_run", {**envelope, "parameters": {"action": "begin", **binding}},
+        read_timeout_seconds=TIMEOUT,
+    ))
+    output = begun.get("output")
+    challenge = output.get("challenge_receipt_sha256") if isinstance(output, dict) else None
+    if (begun.get("status") != "passed" or not isinstance(challenge, str)
+            or re.fullmatch(r"[0-9a-f]{64}", challenge) is None):
+        raise RuntimeError("native release transport not admitted")
+    executed = mapping(await session.call_tool(
+        "grip_run", {**envelope, "parameters": {
+            "action": "execute", "challenge_receipt_sha256": challenge, **binding,
+        }}, read_timeout_seconds=TIMEOUT,
+    ))
+    output = executed.get("output")
+    if (executed.get("status") != "passed" or not isinstance(output, dict)
+            or output.get("state") != "executed"
+            or output.get("application_result_observed") is not True):
+        raise RuntimeError("native release outcome not observed")
+    target = output.get("target_result")
+    if not isinstance(target, dict) or target.get("isError") or target.get("is_error"):
+        raise RuntimeError("native release target failed")
+    result = target.get("structured_content", target.get("structuredContent", target))
+    if not isinstance(result, dict):
+        raise RuntimeError("native release result unavailable")
+    return classify(result)
+
+
+def classify(result):
+    revision = result.get("operator_revision")
+    if (result.get("operation") != OPERATION
+            or not isinstance(revision, str)
+            or re.fullmatch(r"[0-9a-f]{40}", revision) is None
+            or result.get("reboot_requested") is not False
+            or result.get("system_activation_requested") is not False):
+        raise RuntimeError("native release result identity invalid")
+    status = result.get("status")
+    if status == "already_current" and result.get("success") is True and result.get("effect_started") is False:
+        return {"status": status, "operator_revision": revision}, 0
+    if status in DEFERRED and result.get("success") is False:
+        return {"status": status, "operator_revision": revision}, 75
+    # Failed/reconciliation-required tasks are not retried by this client.
+    # A later tick only invokes the same convergence operation without any
+    # retry_reason; its existing task owner observes the prior effect.
+    if isinstance(status, str) and re.fullmatch(r"[a-z_]{1,80}", status):
+        return {"status": status, "operator_revision": revision}, 1
+    raise RuntimeError("native release status invalid")
+
+
+async def refresh():
+    from mcp import ClientSession
+    from mcp.client.streamable_http import streamablehttp_client
+
+    async with streamablehttp_client(
+        MCP_URL, timeout=12, sse_read_timeout=TIMEOUT.total_seconds()
+    ) as (reader, writer, _):
+        async with ClientSession(reader, writer, read_timeout_seconds=TIMEOUT) as session:
+            await asyncio.wait_for(session.initialize(), timeout=30)
+            return await converge(session)
+
+
+def main():
+    if len(sys.argv) != 1:
+        raise RuntimeError("fixed native app release client accepts no arguments")
+    result, exit_code = asyncio.run(refresh())
+    print(json.dumps(result, sort_keys=True), flush=True)
+    return exit_code
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception as exc:
+        # Never replay a transport execute inside this invocation. The next
+        # systemd tick starts with operation discovery and domain reconciliation.
+        while isinstance(exc, BaseExceptionGroup) and exc.exceptions:
+            exc = exc.exceptions[0]
+        print("native-app-release-refresh-failed: " + type(exc).__name__,
+              file=sys.stderr, flush=True)
+        sys.exit(1)
