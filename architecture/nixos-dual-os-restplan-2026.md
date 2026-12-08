@@ -2,10 +2,9 @@
 id: nixos-dual-os-restplan-2026
 role: action
 status: canonical
-last_reviewed: 2026-10-07
+last_reviewed: 2026-12-08
 depends_on:
   - nixos-executor-2026
-  - nixos-day1-workload-parity-2026
 verifies_with:
   - scripts/ci/check_repo_index_consistency.py
 ---
@@ -14,13 +13,13 @@ verifies_with:
 
 ## Ziel
 
-NixOS wird als zweites Betriebssystem ausschließlich auf der separaten 4-TB-Seagate installiert. Pop!_OS auf der 2-TB-WD bleibt vollständig erhalten und bleibt der unabhängige Fallback. Es gibt keinen destruktiven Source-Cutover.
+Dieser Plan beschreibt den ursprünglich vorgesehenen isolierten physischen Installationspfad auf der separaten 4-TB-Seagate. NixOS ist inzwischen das genutzte Primärsystem; Pop!_OS auf der 2-TB-WD bleibt der unabhängige Fallback. Die Installationsfolge ist keine aktuelle Aufforderung zur erneuten Installation oder Formatierung. Es gibt keinen destruktiven Source-Cutover.
 
 ## Betriebsparität und Testboot-Grenze
 
-Die isolierte Seagate-Installation und ein Firmware-ausgewählter NixOS-Testboot sind von der produktiven Rollenübernahme getrennt. `nixos-day1-workload-parity-2026` und `nixos/production/day1-workload-parity-contract-v1.json` regeln ausschließlich, wann NixOS als produktiv paritätischer Ersatz für die heutige Heim-PC-Arbeit gelten darf.
+Die isolierte Seagate-Installation und ein Firmware-ausgewählter NixOS-Testboot sind von der tatsächlichen Betriebsabnahme getrennt. Die einmalige [Day-1-Migrationsplanung](nixos-day1-workload-parity-2026.md) ist historisch; die produktive Abnahme richtet sich nach der [Primärsystem-Entscheidung](../nixos/architecture/seagate-primary-20261023.md) und konkreten Funktions-, Backup- und Recovery-Nachweisen.
 
-Ein fehlender oder blockierter Day-1-Paritätsnachweis erweitert die Storage-Autorität nicht und macht aus der separaten Seagate-Installation keinen Source-Cutover. Umgekehrt darf ein erfolgreicher Installations-/Testboot-Pfad ohne erfüllte Day-1-Parität nicht als produktiver Umzug, Workload-Parität oder Abschaltung des Pop!_OS-Fallbacks ausgelegt werden.
+Ein erfolgreicher Testboot allein belegt weder vollständige Workload-Parität noch die Entbehrlichkeit des Pop!_OS-Fallbacks. Keine Betriebsabnahme erweitert die Storage-Autorität oder macht aus einer isolierten Installation einen autorisierten destruktiven Source-Cutover.
 
 ## Festgezurrte Hardware-Rollen
 

@@ -1,6 +1,6 @@
 # ADR-2026-10-23: NixOS is the permanent primary Heim-PC system
 
-**Decision:** Accepted on 2026-10-23 (Europe/Berlin). **Implementation:** In progress; this ADR does not constitute production acceptance, a deployment approval, or authorization to modify disks or firmware.
+**Decision:** Accepted on 2026-10-23 (Europe/Berlin). **Implementation:** NixOS is now the working primary OS; remaining capability and recovery acceptance is assessed per actual workload. This ADR does not constitute blanket production acceptance, deployment approval, or authorization to modify disks or firmware.
 
 **Scope:** `heimgewebe/heim-pc`, NixOS on the existing Seagate NVMe, existing Pop!_OS on the protected WD_BLACK NVMe. Supersedes the earlier architecture assumption that NixOS is merely an optional secondary OS. The two OS installations remain independently bootable.
 
@@ -28,7 +28,7 @@ When requirements conflict, choose the option that maximizes *demonstrated* day-
 
 This is a **target-state decision**, not a claim that the target already runs.
 
-## Fresh evidence versus open gates
+## Historical installation evidence (23 October 2026)
 
 Evidence documented in [hardware issue #237](https://github.com/heimgewebe/heim-pc/issues/237#issuecomment-6358847583), 2026-10-23:
 
@@ -36,7 +36,7 @@ Evidence documented in [hardware issue #237](https://github.com/heimgewebe/heim-
 - Stage0 mounts: `@root`, `@nix`, `@home`, `@persist`, with separate Seagate EFI and recovery partitions. Stage0 root is **unencrypted**.
 - The 18-minute **root/system** one-shot return timer worked; the additional user timer failed due to incorrect sudo execution and was disabled. Neither one-shot marker remains armed.
 - After return, Pop!_OS remained default; `BootOrder=0000,0001,0002`, no `BootNext`. A Seagate firmware entry exists but is not in the permanent order. Verify its **actual device and EFI path** again before changing anything.
-- Pop!_OS is still the currently operating system. Neither production NixOS Grabowski/rootbroker, NixOS Tailscale, KDE/NVIDIA/GUI/audio nor critical application parity is established by the first boot.
+- At that historical observation Pop!_OS was still the operating system. The first boot alone did not establish production NixOS Grabowski/rootbroker, NixOS Tailscale, KDE/NVIDIA/GUI/audio or critical application parity. Subsequent native operation is documented in [PR #298](https://github.com/heimgewebe/heim-pc/pull/298) and the [NixOS capability map](../../README.md#nixos-funktionskarte-für-agenten).
 
 The previous `nixos/production/contract-v1.json` designates `nixos-primary` with `popos-fallback`, but its LUKS2/TPM2-encrypted storage profile is **not** the physical Stage0 layout. Do not silently apply `storage-layout.nix` to that Stage0 filesystem, weaken its production contract, or format the disk to make the old contract appear satisfied. A future encryption migration requires its own explicit non-destructive plan, tested restore and required authorization.
 
@@ -64,7 +64,7 @@ flowchart TB
 
 The host can fail independently of the external recovery hops; conversely a successful SSH login does not prove the operator and data are healthy. Compromise of an untrusted workspace must not grant host filesystem, sockets, rootbroker request authority, raw GPU, SSH credentials, or secrets without an explicit capability. Do not make Bureau's authority dependent on duplicated local queues or uncontrolled user timers.
 
-## Service placement and migration classification
+## Historical service placement and migration classification
 
 | Component | Intended runtime | Persistent state | Class and acceptance gate |
 | --- | --- | --- | --- |
@@ -83,7 +83,7 @@ The host can fail independently of the external recovery hops; conversely a succ
 | Monitoring/dashboard/Leitstand, Chronik, Flowlines | reuse existing independent services where fit; no duplicate stack | receipts, observability retention | Prioritize minimum viable Day-1 monitoring; remainder post-migration |
 | Distributionspecific Pop!_OS services | no direct translation | none | Replaced/retired, verified per inventory |
 
-The observed Pop!_OS enabled-unit totals are **not** a list of services to copy. Reconcile **every current candidate** against the existing `day1-workload-parity-contract-v1.json`. Its `current_binding` and productive-role consumer must not be presented as ready until actual sourced inventory and acceptance are implemented.
+The observed Pop!_OS enabled-unit totals are **not** a list of services to copy. The table above is the historical migration baseline, not a live global admission gate. The unused [Day-1 parity contract](../../architecture/nixos-day1-workload-parity-2026.md) is retired. Preserve or deliberately replace required capabilities and critical state; verify affected real workloads using the existing capability map and native operational/recovery evidence. Do not equate historical inventory presence with a current need, or a successful boot with complete parity.
 
 ## Filesystems, state and secrets
 
@@ -102,18 +102,18 @@ Do not copy full Pop!_OS root, old Docker layers, cached repositories or stale a
 ## Security and controlled activation
 
 1. Preserve WD_BLACK; no formatting, GPT edits, ESP writes or destructive operations under this ADR.
-2. Retain Seagate Stage0 as an explicitly isolated fallback while introducing a **separate** unactivated primary candidate. Never auto-enable its legacy auto-login or passwordless wheel sudo.
+2. The historical Stage0-to-primary transition is no longer an activation instruction. Use the existing native activation and recovery paths for the deployed primary profile; never restore obsolete Stage0 privileges or substitute an unactivated headless candidate for the actual desktop.
 3. Key-only SSH, independent recovery hop, separate Tailscale identity, expected PAM account checks; validate NixOS sudo via its provided setuid wrapper where needed, but keep rootbroker as actual privileged execution path.
 4. Run real Grabowski from pinned runtime release as a restricted **system service**, with a root-owned broker socket and recovery/audit resources; protect secrets from environment, Git and Nix derivations.
 5. Evaluate, build and test exact Nix candidate commit; independently review privilege, networking, storage and activation changes. Do not conflate all-green CI with physical runtime evidence.
-6. Carry forward migration and backup after source-scoped inventories; verify each Day-1 workload and a negative privilege test.
+6. Preserve critical data and backups, and verify affected required workloads and relevant negative privilege cases. Historical inventory remains diagnostic context.
 7. Before any controlled new boot, re-read physical disk identities, EFI path, BootCurrent/Order/Next, timers, mounts and active leases; validate a bounded one-shot return or other tested recovery mechanism. Reboot once, verify OS/SSH/operator and independent recovery, **then only** consider NixOS permanent BootOrder.
 8. Keep a GC-protected last-known-good generation, an independently tested Pop!_OS recovery selection and Nicole's local fallback procedure. A lost network link or pre-kernel freeze may require physical intervention.
 
 ## Acceptance definition and change boundaries
 
-Primary-system migration is accepted **only** after real proofs: default NixOS boot and second observed reboot; no-login SSH/Tailscale; full Grabowski + broker + Bureau/agent role gates; data restore/backup; selected workload parity; desktop/NVIDIA/audio tests; protected Nix generation; actual WD recovery; revision-bound reproducibility and independent security review.
+The historical first-role-assumption gate is retired; it never had a productive consumer. NixOS is already the actual primary system. Maintain evidence of native boot and rollback, SSH/Tailscale, operator and broker, required workloads, data backup and restore, and the independent WD recovery path. Verify the affected functions after changes; keep missing user-facing or recovery acceptance visible and resolve it in the owning work, rather than recreating the historical inventory binder. A source-only PR, green CI, or a Stage0 boot does not prove productive function.
 
-Until then, project status remains **not cut over**. Stage0 first-boot proof cannot be promoted into production readiness. Do not merge a source-only Stage0 PR as implicit production approval. This ADR grants no new authority for storage encryption transitions, Secure Boot key enrollment, TPM2 changes, firmware mutation or destructive cutover.
+This ADR grants no new authority for storage encryption transitions, Secure Boot key enrollment, TPM2 changes, firmware mutation or destructive cutover. The separate install and pre-cutover recovery contracts remain unchanged.
 
-**Implementation reference:** `nixos/system/flake.nix` profile `heim-pc-seagate-primary-candidate` and `nixos/system/modules/seagate-primary-candidate.nix` are evaluation/build-only first increments, not the finished operator, desktop or encrypted system.
+**Implementation reference:** use the deployed native NixOS profile and existing activation contracts. Historical Stage0 and early evaluation-only candidates are not current production targets.
