@@ -35,6 +35,8 @@ NIX_EXACT_PATHS = frozenset(
         "scripts/incident_recorder.py",
         "scripts/generate_nixos_program_inventory.py",
         "scripts/network_link_diagnostics.py",
+        "scripts/ethernet_rx_recovery.py",
+        "tests/test_ethernet_rx_recovery.py",
         "scripts/systemkatalog_drift_watch.py",
         "scripts/managed_build.py",
         "scripts/memory_pressure_snapshot.py",
