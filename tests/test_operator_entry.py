@@ -648,6 +648,40 @@ class OperatorEntryTests(unittest.TestCase):
             ],
         )
 
+    def test_diagnostic_toolkit_discovery_uses_existing_sources_and_native_probe(self) -> None:
+        contract = json.loads(
+            (ROOT / "manifest/operator-entry.v1.json").read_text(encoding="utf-8")
+        )
+        locator = contract["capabilityLocators"]["netdataDiagnostics"]
+        toolkit = locator["diagnosticToolkit"]
+        self.assertIn("host.diagnostics", locator["intents"])
+        self.assertEqual(locator["entryArgvPrefix"], [
+            "/run/current-system/sw/bin/heim-pc-netdata", "--minutes=10",
+        ])
+        self.assertEqual(toolkit["observedInventory"],
+                         contract["truthSources"]["hostApplications"]["observedInventory"])
+        for field in ("runbook", "profilingRunbook"):
+            relative = toolkit[field].removeprefix("${HOME}/repos/heim-pc/")
+            self.assertTrue((ROOT / relative).is_file())
+        self.assertEqual(toolkit["profilingArgvPrefix"], [
+            "nix", "develop", "--offline", "--no-write-lock-file",
+            "${HOME}/repos/heim-pc#diagnostics", "--command",
+        ])
+        self.assertEqual(toolkit["evidencePaths"], {
+            "memoryLatest": "/var/lib/heim-pc/memory-pressure/latest.json",
+            "memoryHistory": "/var/lib/heim-pc/memory-pressure/history.jsonl",
+            "incidents": "/var/lib/heim-pc/incidents/incidents.json",
+            "smartdDirectory": "/var/log/heim-pc-smartd",
+        })
+        probe = toolkit["availabilityProbeArgvPrefix"]
+        missing = "heim-pc-diagnostic-test-no-such-command-7a913"
+        result = subprocess.run(
+            [*probe, "python3", missing], capture_output=True, text=True, check=True,
+        )
+        observed = json.loads(result.stdout)
+        self.assertTrue(Path(observed["python3"]).is_absolute())
+        self.assertIsNone(observed[missing])
+
     def test_checker_accepts_additional_generic_locator_shape(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             tmp_path = Path(directory)

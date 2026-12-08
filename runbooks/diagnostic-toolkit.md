@@ -1,5 +1,20 @@
 # Heim-PC diagnostic toolkit
 
+## Agent discovery
+
+Resolve `host.diagnostics` through the installed Operator-Entry. The existing
+Netdata entry remains the default; `resolved_locator.diagnosticToolkit` points to
+this runbook, the profiling runbook, the existing observed program inventory,
+and native recorder evidence. Use `availabilityProbeArgvPrefix` with the relevant
+command names appended as separate arguments to obtain one JSON map of executable
+paths in the actual execution context. A null result means not found on that
+context's PATH, not that a package or a pinned development shell is absent.
+The map does not prove execution rights, usability, or sensor availability.
+For targeted profiling, append the needed command and its arguments to
+`profilingArgvPrefix` only via the existing authorized Nix execution path;
+offline development shell realization can still require local builds. Check the
+recorders' actual freshness and access separately. Discovery grants no privilege.
+
 This baseline is additive and uses the existing persistent Btrfs production profile in
 `nixos/system/modules/observability.nix`. The prototype/VM keeps its original
 package set; existing Netdata, journald and scrub configuration is unchanged.
