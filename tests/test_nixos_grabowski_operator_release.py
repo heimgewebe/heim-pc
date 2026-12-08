@@ -575,9 +575,11 @@ class NativeReleaseTests(unittest.TestCase):
              patch.object(release, "committed_package", return_value=Path("/nix/store/committed")), \
              patch.object(release, "trial_dropin_pending", return_value=True), \
              patch.object(release.os, "execve") as execute:
-            with self.assertRaises(SystemExit) as result:
-                release.active_command({}, "snapshot")
-            self.assertEqual(result.exception.code, 75)
+            for operation in ("snapshot", "app-release"):
+                with self.subTest(operation=operation):
+                    with self.assertRaises(SystemExit) as result:
+                        release.active_command({}, operation)
+                    self.assertEqual(result.exception.code, 75)
             execute.assert_not_called()
 
     def test_offline_ntfy_uses_committed_package_during_outage_or_trial(self):
@@ -588,7 +590,7 @@ class NativeReleaseTests(unittest.TestCase):
              patch.object(release, "trial_dropin_pending", return_value=True), \
              patch.object(release, "assert_serving", side_effect=RuntimeError("operator unavailable")) as serving, \
              patch.object(release.os, "execve") as execute:
-            release.active_command({"base": str(package), "snapshot": "snapshot", "hygiene": "hygiene", "recovery": "recovery"}, "ntfy")
+            release.active_command({"base": str(package), "snapshot": "snapshot", "hygiene": "hygiene", "recovery": "recovery", "appReleaseRefresh": "app-refresh"}, "ntfy")
         serving.assert_not_called()
         self.assertEqual(execute.call_args.args[0], str(package / "bin/python3"))
         self.assertEqual(execute.call_args.args[1][-2:], ["-m", "grabowski_ntfy_dispatch"])
@@ -603,7 +605,7 @@ class NativeReleaseTests(unittest.TestCase):
              patch.object(release.os, "execve") as execute:
             release.active_command({
                 "base": str(package), "snapshot": "snapshot",
-                "hygiene": "hygiene", "recovery": "recovery",
+                "hygiene": "hygiene", "recovery": "recovery", "appReleaseRefresh": "app-refresh",
             }, "task-reconcile")
         serving.assert_not_called()
         executable = str(package / "bin/python3")
@@ -612,6 +614,21 @@ class NativeReleaseTests(unittest.TestCase):
             executable, "-I", "-B", "-m", "grabowski_task_reconcile",
             "--mode", "refresh", "--batch-size", "50",
         ])
+
+    def test_native_app_refresh_uses_only_committed_serving_package(self):
+        package = Path("/nix/store/committed")
+        config = {"base": str(package), "snapshot": "snapshot", "hygiene": "hygiene",
+                  "recovery": "recovery", "appReleaseRefresh": "app-refresh"}
+        with patch.object(release.os, "geteuid", return_value=1000), \
+             patch.object(release, "committed_package", return_value=package), \
+             patch.object(release, "compatible", return_value={"release_id": "test"}), \
+             patch.object(release, "trial_dropin_pending", return_value=False), \
+             patch.object(release, "assert_serving") as serving, \
+             patch.object(release.os, "execve") as execute:
+            release.active_command(config, "app-release")
+        serving.assert_called_once_with(config, package)
+        executable = str(package / "bin/python3")
+        self.assertEqual(execute.call_args.args[1], [executable, "-I", "-B", "app-refresh"])
 
     def test_health_failure_does_not_retain_completed_trial_pin(self):
         package = Path("/nix/store/committed")

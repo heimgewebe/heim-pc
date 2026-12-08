@@ -56,6 +56,7 @@ let
     snapshot = "${./grabowski-client-snapshot-refresh.py}";
     hygiene = "${./grabowski-worktree-hygiene.py}";
     recovery = "${./grabowski-recovery-mcp-refresh.py}";
+    appReleaseRefresh = "${./grabowski-native-app-release-refresh.py}";
   });
   nativeReleaseRunner = pkgs.writeShellScript "grabowski-native-release" ''
     exec ${pkgs.python3}/bin/python3 -I -B ${./grabowski-operator-release.py} ${nativeReleaseConfig} "$@"
@@ -763,6 +764,47 @@ in
         OnUnitInactiveSec = "2min";
         AccuracySec = "15s";
         Unit = "grabowski-bureau-runtime-refresh.service";
+      };
+    };
+
+    # One native timer, using the existing convergence operation and its
+    # durable task identity. No release queue or privileged command here.
+    systemd.services."grabowski-native-app-release-refresh" = lib.mkIf admit {
+      description = "Converge the native Grabowski application profile to protected main";
+      after = [ "grabowski-operator.service" ];
+      unitConfig = {
+        Requisite = "grabowski-operator.service";
+        RequiresMountsFor = "/home/alex";
+        ConditionPathExists = [
+          "!/var/lib/grabowski/operator-blockade/operator-kill-switch"
+          "!/home/alex/.local/state/grabowski/operator-kill-switch"
+        ];
+      };
+      serviceConfig = {
+        Type = "oneshot";
+        User = "alex";
+        Group = "users";
+        WorkingDirectory = "/home/alex";
+        ExecStartPre = mcpListenerReady;
+        ExecStart = "${nativeReleaseRunner} active app-release";
+        SuccessExitStatus = "75"; # EX_TEMPFAIL: explicit pending/deferred, not release success.
+        TimeoutStartSec = "12min";
+        NoNewPrivileges = true;
+        PrivateTmp = true;
+        ProtectHome = "read-only";
+        ProtectSystem = "strict";
+        RestrictAddressFamilies = [ "AF_UNIX" "AF_INET" "AF_INET6" ];
+        UMask = "0077";
+      };
+    };
+    systemd.timers."grabowski-native-app-release-refresh" = lib.mkIf admit {
+      description = "Periodically converge the native Grabowski application release";
+      wantedBy = [ "timers.target" ];
+      timerConfig = {
+        OnActiveSec = "2min";
+        OnUnitInactiveSec = "5min";
+        AccuracySec = "15s";
+        Unit = "grabowski-native-app-release-refresh.service";
       };
     };
 

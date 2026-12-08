@@ -31,6 +31,32 @@ TARBALL_HASH = _pinned_value(_operator_source, "hash")
 
 
 class GrabowskiProductionPackagingTests(unittest.TestCase):
+    def test_app_release_timer_uses_existing_unprivileged_operator(self):
+        production = (MODULES / "grabowski-production.nix").read_text()
+        service_marker = 'systemd.services."grabowski-native-app-release-refresh" = lib.mkIf admit {'
+        timer_marker = 'systemd.timers."grabowski-native-app-release-refresh" = lib.mkIf admit {'
+        self.assertEqual(production.count(service_marker), 1)
+        self.assertEqual(production.count(timer_marker), 1)
+        service = production.split(service_marker, 1)[1].split(timer_marker, 1)[0]
+        timer = production.split(timer_marker, 1)[1].split("\n    };", 1)[0]
+        for contract in (
+            'User = "alex";', 'Group = "users";', 'Type = "oneshot";',
+            'Requisite = "grabowski-operator.service";',
+            'ExecStart = "${nativeReleaseRunner} active app-release";',
+            'NoNewPrivileges = true;', 'ProtectSystem = "strict";',
+            'ProtectHome = "read-only";', 'SuccessExitStatus = "75";',
+            '!/var/lib/grabowski/operator-blockade/operator-kill-switch',
+            '!/home/alex/.local/state/grabowski/operator-kill-switch',
+        ):
+            self.assertIn(contract, service)
+        self.assertNotIn("sudo", service)
+        self.assertNotIn("ReadWritePaths", service)
+        self.assertNotIn("Restart =", service)
+        self.assertIn('wantedBy = [ "timers.target" ];', timer)
+        self.assertIn('OnUnitInactiveSec = "5min";', timer)
+        self.assertIn('Unit = "grabowski-native-app-release-refresh.service";', timer)
+        self.assertIn('appReleaseRefresh = "${./grabowski-native-app-release-refresh.py}";', production)
+
     def test_ntfy_retry_is_pinned_unprivileged_and_does_not_create_alerts(self):
         production = (MODULES / "grabowski-production.nix").read_text()
         service = production.split(
@@ -357,7 +383,7 @@ class GrabowskiProductionPackagingTests(unittest.TestCase):
         config = production.split('nativeReleaseConfig = pkgs.writeText "grabowski-native-release-config.json" (builtins.toJSON {', 1)[1].split("});", 1)[0]
         self.assertEqual(set(re.findall(r"(?m)^\s*(\w+) = ", config)), {
             "base", "recipe", "systemctl", "nix", "nix_env", "nix_store", "git", "curl",
-            "systemd_run", "ca_file", "unit_authority", "rebind", "snapshot", "hygiene", "recovery",
+            "systemd_run", "ca_file", "unit_authority", "rebind", "snapshot", "hygiene", "recovery", "appReleaseRefresh",
         })
         for forbidden in ("readFile", "/persist", "privileged-actions.json", "secret", "token"):
             self.assertNotIn(forbidden, config)
