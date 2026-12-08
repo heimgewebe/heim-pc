@@ -74,7 +74,9 @@ NetworkManager-Zugang. Das Skript `scripts/ethernet_rx_recovery.py`:
   lokalen Gateway-Ping derselben Schnittstellen-/Gateway-/Profilidentität;
 - erkennt einen möglichen Empfangsausfall nur bei stabilem Carrier,
   fehlenden Ping-Antworten, unverändertem RX- und steigendem TX-Paketzähler;
-  zwei bestätigende Beobachtungen müssen 45–180 Sekunden auseinanderliegen;
+  zwei bestätigende Beobachtungen müssen 45–180 Sekunden auseinanderliegen.
+  RX- und Carrier-Wechselzähler müssen auch zwischen diesen Messungen
+  unverändert bleiben; ein Zählerreset startet die Bestätigung neu;
 - prüft die Identität und den Empfangszähler unmittelbar vor dem Eingriff erneut;
 - aktiviert ausschließlich das bereits aktive Profil erneut mit
   `nmcli --wait 30 connection up uuid … ifname enp7s0`. Kein Disconnect,

@@ -3,7 +3,8 @@
 
 Carrier alone is not reachability. A successful local gateway probe first
 establishes a baseline; two separated failed probes with TX progress and no
-RX progress may trigger one activation of the same profile. No down, reset,
+RX progress throughout the confirmation interval may trigger one activation
+of the same profile. No down, reset,
 reboot, settings change, alternative profile or unbounded retry.
 """
 from __future__ import annotations
@@ -99,6 +100,13 @@ def initial_state():
             "last_attempt": None}
 
 
+def valid_stall_sample(sample, now):
+    return (isinstance(sample, dict) and set(sample) == {"at", "rx", "tx", "changes"}
+            and type(sample["at"]) in (int, float) and 0 <= sample["at"] <= now
+            and all(type(sample[key]) is int and sample[key] >= 0
+                    for key in ("rx", "tx", "changes")))
+
+
 def load_state(path):
     try:
         state = json.loads(path.read_text())
@@ -110,9 +118,11 @@ def load_state(path):
                 and (not isinstance(state["healthy_identity"], dict)
                      or set(state["healthy_identity"]) != {"interface", "gateway", "uuid"}
                      or any(not isinstance(v, str) for v in state["healthy_identity"].values())))
-            or any(state[key] is not None and (type(state[key]) not in (int, float)
-                       or not 0 <= state[key] <= time.monotonic())
-                   for key in ("first_stall", "last_attempt"))
+            or (state["first_stall"] is not None
+                and not valid_stall_sample(state["first_stall"], time.monotonic()))
+            or (state["last_attempt"] is not None
+                and (type(state["last_attempt"]) not in (int, float)
+                     or not 0 <= state["last_attempt"] <= time.monotonic()))
             or (state["attempted"] and state["last_attempt"] is None)):
         raise ValueError("invalid recovery state; no action")
     return state
@@ -134,11 +144,25 @@ def decide(state, observation, now):
     if state["last_attempt"] is not None and now - state["last_attempt"] < MIN_ATTEMPT_INTERVAL:
         state["first_stall"] = None
         return state, "cooldown"
+    # Carry the first sample across timer invocations. A successful receive
+    # or a carrier transition between two individually failed probes breaks
+    # continuity; a counter reset must not masquerade as an RX stall.
+    after = observation.get("after", {})
+    sample = {"at": now, **{key: after.get(key) for key in ("rx", "tx", "changes")}}
+    tx_delta = observation.get("tx_delta")
+    if (not valid_stall_sample(sample, now) or after.get("carrier") != 1
+            or observation.get("rx_delta") != 0
+            or type(tx_delta) is not int or not 0 < tx_delta <= sample["tx"]):
+        state["first_stall"] = None
+        return state, "no_confirmed_stall"
     first = state["first_stall"]
-    if first is None or not 0 <= now - first <= MAX_GAP:
-        state["first_stall"] = now
+    if (first is None or not valid_stall_sample(first, now)
+            or now - first["at"] > MAX_GAP
+            or sample["rx"] != first["rx"] or sample["changes"] != first["changes"]
+            or sample["tx"] - tx_delta < first["tx"]):
+        state["first_stall"] = sample
         return state, "first_stall"
-    if now - first < MIN_GAP:
+    if now - first["at"] < MIN_GAP:
         return state, "wait_for_confirmation"
     return state, "reactivate"
 
@@ -167,10 +191,12 @@ def cycle(interface, path=STATE):
     # switched or newly flapping link based on an older sample.
     link = observation["identity"]
     try:
+        current_identity = identity(interface)
         latest = counters(interface)
-        stable = (identity(interface) == link and latest["carrier"] == 1
+        stable = (current_identity == link and latest["carrier"] == 1
                   and latest["changes"] == observation["after"]["changes"]
-                  and latest["rx"] == observation["after"]["rx"])
+                  and latest["rx"] == observation["after"]["rx"]
+                  and latest["tx"] >= observation["after"]["tx"])
     except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError):
         stable = False
     if not stable:
