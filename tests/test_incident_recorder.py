@@ -50,6 +50,37 @@ class IncidentRecorderTests(unittest.TestCase):
         self.assertEqual(e["scope"], "system")
         self.assertEqual(e["unit_invocation_id"], "c" * 32)
 
+    def test_failed_unit_invocation_uses_matching_manager_scope(self):
+        user_id, system_id = "d" * 32, "e" * 32
+        event = rec.event_from_row(row(
+            USER_INVOCATION_ID=user_id, INVOCATION_ID=system_id
+        ), 1000)
+        self.assertEqual(event["scope"], "user")
+        self.assertEqual(event["unit_invocation_id"], user_id)
+
+        event = rec.event_from_row(row(
+            _PID="1", UNIT="system.service",
+            INVOCATION_ID=system_id, USER_INVOCATION_ID=user_id,
+        ), 1000)
+        self.assertEqual(event["scope"], "system")
+        self.assertEqual(event["unit_invocation_id"], system_id)
+
+        for invalid in (None, "", "not-an-id", [user_id]):
+            with self.subTest(scope="user", invalid=invalid):
+                event = rec.event_from_row(row(
+                    USER_INVOCATION_ID=invalid, INVOCATION_ID=system_id
+                ), 1000)
+                self.assertIsNone(event["unit_invocation_id"])
+            with self.subTest(scope="system", invalid=invalid):
+                event = rec.event_from_row(row(
+                    _PID="1", UNIT="system.service",
+                    INVOCATION_ID=invalid, USER_INVOCATION_ID=user_id,
+                ), 1000)
+                self.assertIsNone(event["unit_invocation_id"])
+        self.assertIsNone(rec.event_from_row(
+            row(_UID="1001", USER_INVOCATION_ID=user_id), 1000
+        ))
+
     def test_scan_bounds_and_invalid_metadata(self):
         text = "\n".join(json.dumps(row(i)) for i in range(rec.MAX_SCAN + 1))
         events, gaps, invalid = rec.parse_scan(text, 1000, NOW - 60, NOW)
@@ -371,6 +402,9 @@ class IncidentRecorderTests(unittest.TestCase):
         self.assertIn("+", args)
         self.assertIn("_UID=1000", args)
         self.assertIn("-n", args)
+        self.assertIn("INVOCATION_ID", rec.FIELDS.split(","))
+        self.assertIn("USER_INVOCATION_ID", rec.FIELDS.split(","))
+        self.assertNotIn("_SYSTEMD_INVOCATION_ID", rec.FIELDS.split(","))
         self.assertNotIn("MESSAGE", rec.FIELDS.split(","))
         self.assertNotIn("_CMDLINE", rec.FIELDS.split(","))
 
