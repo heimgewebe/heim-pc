@@ -28,7 +28,7 @@ def operation_result(status, *, success=False, **fields):
 
 class RefreshTests(unittest.IsolatedAsyncioTestCase):
     def session(self, result=None, *, supported=True):
-        calls = [response({"operations": {refresh.OPERATION: {}} if supported else {}})]
+        calls = [response({"operations": {refresh.OPERATION: {"parameters": ["automatic (optional)"]}} if supported else {}})]
         if supported:
             calls.append(response({"status": "passed", "output": {
                 "challenge_receipt_sha256": "b" * 64}}))
@@ -48,7 +48,7 @@ class RefreshTests(unittest.IsolatedAsyncioTestCase):
         execute = calls[2].args[1]["parameters"]
         self.assertEqual(begin["target_tool_name"], refresh.TOOL)
         self.assertEqual(begin["target_arguments"], {"operation": refresh.OPERATION,
-            "parameters": None, **refresh.CONTEXT})
+            "parameters": {"automatic": "true"}, **refresh.CONTEXT})
         self.assertEqual(execute["target_arguments"], begin["target_arguments"])
         self.assertEqual(execute["challenge_receipt_sha256"], "b" * 64)
         self.assertEqual(execute["action"], "execute")
@@ -74,9 +74,17 @@ class RefreshTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await refresh.converge(session), ({"status": "unsupported"}, 75))
         self.assertEqual(session.call_tool.await_count, 1)
 
+    async def test_older_manual_only_operation_does_not_dispatch(self):
+        session = SimpleNamespace(call_tool=AsyncMock(side_effect=[
+            response({"operations": {refresh.OPERATION: {"parameters": ["retry_reason (optional)"]}}}),
+        ]))
+        self.assertEqual(await refresh.converge(session),
+                         ({"status": "automatic_mode_unsupported"}, 75))
+        self.assertEqual(session.call_tool.await_count, 1)
+
     async def test_failed_challenge_never_dispatches(self):
         session = SimpleNamespace(call_tool=AsyncMock(side_effect=[
-            response({"operations": {refresh.OPERATION: {}}}),
+            response({"operations": {refresh.OPERATION: {"parameters": ["automatic (optional)"]}}}),
             response({"status": "blocked"}),
         ]))
         with self.assertRaises(RuntimeError):
@@ -85,7 +93,7 @@ class RefreshTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_lost_execute_response_never_retries(self):
         session = SimpleNamespace(call_tool=AsyncMock(side_effect=[
-            response({"operations": {refresh.OPERATION: {}}}),
+            response({"operations": {refresh.OPERATION: {"parameters": ["automatic (optional)"]}}}),
             response({"status": "passed", "output": {"challenge_receipt_sha256": "b" * 64}}),
             ConnectionError("operator restarted"),
         ]))

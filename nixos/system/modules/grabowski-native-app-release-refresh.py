@@ -19,7 +19,7 @@ TIMEOUT = timedelta(seconds=180)
 DEFERRED = frozenset({
     "build_pending", "release_pending", "release_observation_required",
     "release_target_changed", "resources_busy", "approved_system_required",
-    "staged_system_executor_required", "build_budget_blocked",
+    "staged_system_executor_required", "build_budget_blocked", "rollback_held",
 })
 CONTEXT = {
     "reason": "Converge native Grabowski application release",
@@ -41,12 +41,22 @@ async def converge(session):
     )).get("operations")
     if not isinstance(available, dict):
         raise RuntimeError("native operation inventory unavailable")
-    if OPERATION not in available:
+    operation = available.get(OPERATION)
+    if not isinstance(operation, dict):
         return {"status": "unsupported"}, 75
+    # A previous compatible application may know the ordinary release
+    # operation but not its rollback-safe automatic mode. Never fall back
+    # to the manual update request in that case.
+    parameters = operation.get("parameters")
+    if not isinstance(parameters, list) or not any(
+        isinstance(value, str) and value.split(" ", 1)[0] == "automatic"
+        for value in parameters
+    ):
+        return {"status": "automatic_mode_unsupported"}, 75
 
     # Fixed local loopback clients use the existing exact transport challenge;
     # neither a new connector credential nor a privileged local command.
-    arguments = {"operation": OPERATION, "parameters": None, **CONTEXT}
+    arguments = {"operation": OPERATION, "parameters": {"automatic": "true"}, **CONTEXT}
     binding = {"target_tool_name": TOOL, "target_arguments": arguments}
     envelope = {"name": "transport-roundtrip", "profile": "operator",
                 "allow_mutation": True, **CONTEXT}
