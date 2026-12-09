@@ -1,0 +1,9 @@
+[Unit]
+Description=Export Heimgewebe application databases before the existing Restic runs
+[Timer]
+OnCalendar=*-*-* 06,18:45:00
+Persistent=true
+RandomizedDelaySec=2min
+Unit=heimgewebe-app-db-export.service
+[Install]
+WantedBy=timers.target
