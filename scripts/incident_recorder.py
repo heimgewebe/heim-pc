@@ -28,7 +28,7 @@ CATCHUP_SECONDS = 86400
 OVERLAP_SECONDS = 60
 MAX_SAMPLE_AGE_US = 120_000_000
 FIELDS = (
-    "MESSAGE_ID,UNIT,USER_UNIT,UNIT_RESULT,INVOCATION_ID,"
+    "MESSAGE_ID,UNIT,USER_UNIT,UNIT_RESULT,INVOCATION_ID,USER_INVOCATION_ID,"
     "_BOOT_ID,_UID,_PID,_COMM,_SYSTEMD_USER_UNIT"
 )
 HEX32 = re.compile(r"[0-9a-f]{32}")
@@ -113,8 +113,11 @@ def event_from_row(row, uid):
         "boot_id": boot, "realtime_us": int(raw_ts),
         "scope": "system" if system else "user",
         "uid": 0 if system else uid, "unit": name, "result": result,
-        # Manager invocation is NOT the failed unit's invocation.
-        "unit_invocation_id": boot_id(row.get("INVOCATION_ID")),
+        # The manager reports the failed unit ID under a scope-specific field.
+        # Never substitute the emitting manager's trusted invocation metadata.
+        "unit_invocation_id": boot_id(row.get(
+            "INVOCATION_ID" if system else "USER_INVOCATION_ID"
+        )),
     }
 
 
