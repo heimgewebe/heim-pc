@@ -510,33 +510,35 @@ def health(config: dict, package: Path) -> None:
         raise
 
 
-def approved_system() -> dict:
-    # Execute only the immutable observer in the running approved closure,
-    # not a staged candidate's code. Day2 owns the actual state semantics.
+def application_system() -> dict:
+    # Execute only the immutable observer in the running booted closure.
+    # Day2 owns boot-state semantics, including exact native testboot proof.
     paths = [Path(p).resolve(strict=True) for p in (
-        "/run/current-system", "/run/booted-system",
-        "/nix/var/nix/profiles/system-profiles/heim-pc-approved")]
-    if len(set(paths)) != 1 or paths[0].parent != STORE:
-        raise ValueError("application release requires a persistently approved booted system")
+        "/run/current-system", "/run/booted-system")]
+    if paths[0] != paths[1] or paths[0].parent != STORE:
+        raise ValueError("application release requires a reconciled booted system")
     observer = paths[0] / "sw/bin/heim-pc-nixos-activation-executor"
     return json.loads(run({}, [str(observer), "observe-application-release"], timeout=120))
 
 
 def require_next_boot_compatibility(candidate: Path, system: dict) -> None:
     state = system["boot_state"]
-    if state["profile"] == state["approved"]:
+    # A pending OneShot selects the staged profile; after a native testboot
+    # the next default is still Approved. Keep the shared application profile
+    # compatible with that other boot as well as the running system.
+    next_system = state["profile"] if state["profile"] != state["current"] else state["approved"]
+    if next_system == state["current"]:
         return
-    # Read the staged closure's canonical immutable systemd unit; do not
-    # execute its code or trust a user-writable declaration of its ABI.
-    unit = (Path(state["profile"]) / "etc/systemd/system/grabowski-operator.service").resolve(strict=True)
+    # Read only the other closure's canonical immutable systemd unit.
+    unit = (Path(next_system) / "etc/systemd/system/grabowski-operator.service").resolve(strict=True)
     if not unit.is_relative_to(STORE):
-        raise ValueError("staged operator unit is not immutable")
+        raise ValueError("other boot operator unit is not immutable")
     lines = trusted_regular(unit).decode("utf-8").splitlines()
     starts = [line for line in lines if line.startswith("ExecStart=")]
     match = re.fullmatch(r"ExecStart=(/nix/store/[0-9a-z]{32}-grabowski-operator-[0-9a-f]{8})/bin/grabowski-operator",
                          starts[0]) if len(starts) == 1 else None
     if match is None:
-        raise ValueError("staged system lacks a canonical operator fallback")
+        raise ValueError("other boot lacks a canonical operator fallback")
     compatible(candidate, Path(match.group(1)))
 
 
@@ -574,7 +576,7 @@ def activate(config: dict, mode: str) -> dict:
     invocation = invocation_id()
     if system_state(config) not in {"running", "degraded"}:
         raise RuntimeError("application trial requires a running system manager")
-    system = approved_system()
+    system = application_system()
     # Read-only candidate preparation may involve network and Nix evaluation.
     # It must never hold Day2's mutation lock. A concurrent system or profile
     # change invalidates this prepared update, not the concurrent operation.
@@ -585,7 +587,7 @@ def activate(config: dict, mode: str) -> dict:
     with activation_lock() as lock_fd:
         if system_state(config) not in {"running", "degraded"}:
             raise RuntimeError("application trial requires a running system manager")
-        if approved_system() != system:
+        if application_system() != system:
             raise RuntimeError("system generation changed during application preparation")
         if mode == "update":
             current_profile = profile_state()
@@ -608,7 +610,7 @@ def activate(config: dict, mode: str) -> dict:
         if candidate == serving:
             # Equal package identity is not evidence that the operator is serving.
             health(config, serving)
-            if approved_system() != system:
+            if application_system() != system:
                 raise RuntimeError("system generation changed during application trial")
             return {"status": "already_current", "package": str(serving)}
         current = profile_state()
@@ -632,7 +634,7 @@ def activate(config: dict, mode: str) -> dict:
         if candidate == serving:
             # Equal package identity is not evidence that the operator is serving.
             health(config, serving)
-            if approved_system() != system:
+            if application_system() != system:
                 raise RuntimeError("system generation changed during application trial")
             return {"status": "already_current", "package": str(serving)}
         # Pin the already-realized candidate through the trial, even if its
@@ -649,7 +651,7 @@ def activate(config: dict, mode: str) -> dict:
             manager(config, "--job-mode=fail", trial_action(config), UNIT, lock_fd=lock_fd)
             phase = "candidate-health"
             health(config, candidate)
-            if approved_system() != system:
+            if application_system() != system:
                 raise RuntimeError("system generation changed during application trial")
             phase = "profile-commit"
             if mode == "update":
@@ -676,7 +678,7 @@ def activate(config: dict, mode: str) -> dict:
                 raise RuntimeError("native application trial changed unexpectedly")
             manager(config, "daemon-reload", lock_fd=lock_fd)
             assert_serving(config, candidate)
-            if approved_system() != system:
+            if application_system() != system:
                 raise RuntimeError("system generation changed during application commit")
             result = {"status": "activated", "package": str(candidate),
                       "previous": str(serving), "generation": committed[0],

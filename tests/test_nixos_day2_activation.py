@@ -897,7 +897,7 @@ def test_application_release_observes_only_approved_or_exact_staged_boot(boot_ru
                 executor.observe_application_release_system()
     with monkeypatch.context() as m:
         m.setitem(state, "current", CLOSURE)
-        with pytest.raises(executor.RuntimeExecutorError, match="approved running boot"):
+        with pytest.raises(executor.RuntimeExecutorError, match="reconciled running boot"):
             executor.observe_application_release_system()
     with monkeypatch.context() as m:
         m.setattr(executor, "_read_boot_id", lambda: "22222222-2222-2222-2222-222222222222")
@@ -946,6 +946,56 @@ def _postboot_fixture(boot_runtime, monkeypatch):
         expected_target=TARGET,
     )
     return state, boot, calls, candidate, receipt, observe
+
+
+def test_application_release_observes_consumed_native_testboot_without_promoting(boot_runtime, monkeypatch):
+    state, boot, calls, candidate, staged, observe = _postboot_fixture(
+        boot_runtime, monkeypatch,
+    )
+    def links():
+        return {key: value for key, value in dict(boot, **state).items()
+                if key not in {"approved_entry", "recovery_entry"}}
+    monkeypatch.setattr(executor, "_observe_boot_links_and_defaults", links)
+    before = list(calls)
+    expected = dict(staged["boot_state_after"], current=CLOSURE, booted=CLOSURE, oneshot=None)
+    assert "native-testboot" in executor.build_parser().format_help()
+    observed = executor.observe_application_release_system()
+    assert observed["boot_state"] == expected
+    assert observed["boot_id"] == "22222222-2222-2222-2222-222222222222"
+    assert observed["staging_receipt_sha256"] == staged["receipt_sha256"]
+    assert observed["boot_state"]["approved"] == PRIOR
+    assert observed["boot_state"]["default"] == staged["boot_state_after"]["default"]
+    assert observed["boot_state"]["recovery"] == staged["boot_state_after"]["recovery"]
+    assert calls == before
+
+    for key, wrong in (("oneshot", candidate), ("booted", PRIOR),
+                       ("default", "nixos-wrong.conf"), ("sysfail", "nixos-wrong.conf"),
+                       ("recovery", CLOSURE), ("approved", "/nix/store/" + "9" * 32 + "-nixos-system-heim-pc-other")):
+        with monkeypatch.context() as m:
+            m.setitem(boot, key, wrong)
+            with pytest.raises(executor.RuntimeExecutorError):
+                executor.observe_application_release_system()
+    with monkeypatch.context() as m:
+        m.setitem(state, "profile", PRIOR)
+        with pytest.raises(executor.RuntimeExecutorError, match="unreconciled native testboot"):
+            executor.observe_application_release_system()
+    with monkeypatch.context() as m:
+        m.setattr(executor, "_read_efi_entry", lambda *_, **__: "nixos-wrong.conf")
+        with pytest.raises(executor.RuntimeExecutorError, match="selected boot entry"):
+            executor.observe_application_release_system()
+    with monkeypatch.context() as m:
+        m.setattr(executor, "_read_boot_id", lambda: staged["staging_boot_id"])
+        with pytest.raises(executor.RuntimeExecutorError, match="matching native staging receipt"):
+            executor.observe_application_release_system()
+    path = executor.REQUEST_ROOT / observe["request_id"] / "staging-receipt.json"
+    changed = dict(staged, receipt_sha256="0" * 64)
+    path.write_text(json.dumps(changed))
+    with pytest.raises(executor.RuntimeExecutorError, match="matching native staging receipt is invalid"):
+        executor.observe_application_release_system()
+    path.unlink()
+    with pytest.raises(executor.RuntimeExecutorError, match="matching native staging receipt"):
+        executor.observe_application_release_system()
+    assert calls == before
 
 
 @pytest.fixture
