@@ -2982,7 +2982,7 @@ def execute_persistent_promotion(
         )
 
 def observe_application_release_system() -> dict[str, Any]:
-    """Observe the approved running system and any exact native staged successor.
+    """Observe a native running boot and the preserved system fallback.
 
     This grants no system or application effect authority. The application
     executor holds the existing activation lock for the actual transaction;
@@ -2991,23 +2991,29 @@ def observe_application_release_system() -> dict[str, Any]:
     _require_root()
     boot_id = _read_boot_id()
     baseline = _observe_boot_links_and_defaults()
-    if not baseline["current"] == baseline["booted"] == baseline["approved"]:
-        raise RuntimeExecutorError("application release requires an approved running boot")
-    # Use only the running approved closure's immutable profile resolver,
-    # never execute the staged successor to establish app compatibility.
+    testboot = baseline["booted"] != baseline["approved"]
+    if (baseline["current"] != baseline["booted"]
+            or (testboot and baseline["booted"] == baseline["recovery"])):
+        raise RuntimeExecutorError("application release requires a reconciled running boot")
+    # Use only the immutable running closure's profile resolver, never
+    # execute an unbooted staged successor to establish app compatibility.
     state = _observe_boot_state(baseline["current"])
     if any(state[key] != value for key, value in baseline.items()):
         raise RuntimeExecutorError("application release boot state changed during observation")
     _require_approved_defaults(state)
     staging_digest = None
-    if state["oneshot"] is None:
+    if testboot:
+        if state["profile"] != state["current"] or state["oneshot"] is not None:
+            raise RuntimeExecutorError("unreconciled native testboot")
+    elif state["oneshot"] is None:
         if state["profile"] != state["approved"]:
             raise RuntimeExecutorError("unreconciled system profile without OneShot")
-    else:
-        if _resolve_boot_entry(state["current"], "system", state["profile"]) != state["oneshot"]:
-            raise RuntimeExecutorError("OneShot does not select the staged system profile")
+    elif _resolve_boot_entry(state["current"], "system", state["profile"]) != state["oneshot"]:
+        raise RuntimeExecutorError("OneShot does not select the staged system profile")
+    if testboot or state["oneshot"] is not None:
         # The existing root-owned staging receipt is evidence, not a new
-        # admission token. Search only this boot's private request directory.
+        # admission token. A consumed OneShot uses the same native postboot
+        # proof as Day2 observation, without granting persistent promotion.
         _require_secure_dir(REQUEST_ROOT, label="request root")
         with os.scandir(REQUEST_ROOT) as entries:
             request_ids = []
@@ -3023,7 +3029,14 @@ def observe_application_release_system() -> dict[str, Any]:
             except FileNotFoundError:
                 continue
             receipt = _read_bound_json(receipt_path)
-            if (receipt.get("boot_state_after") != state
+            if testboot:
+                staged = receipt.get("boot_state_after")
+                if (not isinstance(staged, dict)
+                        or dict(staged, current=state["current"], booted=state["booted"], oneshot=None) != state
+                        or receipt.get("staging_boot_id") == boot_id
+                        or receipt.get("system_closure") != state["current"]):
+                    continue
+            elif (receipt.get("boot_state_after") != state
                     or receipt.get("staging_boot_id") != boot_id
                     or receipt.get("system_closure") != state["profile"]
                     or receipt.get("candidate_entry") != state["oneshot"]):
@@ -3032,6 +3045,9 @@ def observe_application_release_system() -> dict[str, Any]:
             digest = material.pop("receipt_sha256", None)
             if (digest != _sha256_json(material)
                     or receipt.get("request_id") != request_id
+                    or not isinstance(receipt.get("target"), str)
+                    or not receipt["target"]
+                    or receipt.get("schema_version") != 1
                     or receipt.get("kind") != "heim_pc.nixos_activation_runtime_execution_v1"
                     or receipt.get("result") != "executed"
                     or receipt.get("operation") != "activation"
@@ -3040,10 +3056,19 @@ def observe_application_release_system() -> dict[str, Any]:
                     or receipt.get("boot_proven") is not False
                     or receipt.get("transaction_gc_roots_released") is not True):
                 raise RuntimeExecutorError("matching native staging receipt is invalid")
+            if testboot:
+                observed = _observe_bound_next_boot(
+                    request_id=request_id, receipt=receipt,
+                    expected_staging_receipt_sha256=_sha256_json(receipt),
+                    expected_target=receipt["target"],
+                )
+                if observed["boot_state"] != state or observed["observed_boot_id"] != boot_id:
+                    raise RuntimeExecutorError("application release testboot changed during observation")
+            if staging_digest is not None:
+                raise RuntimeExecutorError("ambiguous native staging receipts")
             staging_digest = digest
-            break
         if staging_digest is None:
-            raise RuntimeExecutorError("OneShot lacks a matching native staging receipt")
+            raise RuntimeExecutorError("boot state lacks a matching native staging receipt")
     if _read_boot_id() != boot_id or _observe_boot_links_and_defaults() != baseline:
         raise RuntimeExecutorError("application release boot state changed during observation")
     return {"boot_id": boot_id, "boot_state": state,
@@ -3067,7 +3092,8 @@ def build_parser() -> argparse.ArgumentParser:
         command.add_argument("--expected-plan-sha256", required=True)
         command.add_argument("--expected-target", required=True)
 
-    sub.add_parser("observe-application-release")
+    sub.add_parser("observe-application-release",
+                   help="observe approved or native-testboot application release boot state")
 
     activation = sub.add_parser("execute-activation")
     common(activation)

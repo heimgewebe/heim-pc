@@ -131,8 +131,18 @@ Die [Release-Implementierung](../nixos/system/modules/grabowski-operator-release
 bindet das tatsächlich laufende Release an das ausgewählte Profil; abhängige
 Jobs benutzen das bestätigte Paket und nicht einen unbestätigten Trial.
 Ein reguläres Anwendungsrelease benötigt weder einen Systemwechsel noch
-einen Neustart des Rechners. Automatische Auslösung darf nur dieselbe
-Konvergenzfunktion verwenden; sie erzeugt keine zweite Release-Autorität.
+einen Neustart des Rechners. Das gilt auch auf einem nachweislich nativ
+gestagten und tatsächlich gestarteten Testboot vor dessen persistenter
+Promotion: Die vorhandene root-eigene Boot-Beobachtung bestätigt das
+verzehrte OneShot, den aktuellen Boot und die unveränderten Approved-/
+Recovery-Rückfallpfade. Das App-Profil muss zum laufenden System und zur
+nächsten Boot-Generation kompatibel sein (beim Testboot weiterhin
+Approved). App-Trial, Health, Nix-Profil-Rollback und gemeinsame
+Aktivierungssperre bleiben maßgeblich; die App-Operation verändert
+keinen Bootdefault und erteilt keine Promotionsautorität. Nicht
+reconciliierte Boot-/Profilzustände bleiben blockiert. Automatische
+Auslösung darf nur dieselbe Konvergenzfunktion verwenden; sie erzeugt
+keine zweite Release-Autorität.
 
 Der Rootbroker bleibt Bestandteil der System-Generation, nicht des
 Anwendungsprofils. Sein [unveränderlich gepinntes Paket](../nixos/system/modules/grabowski-broker-package.nix),

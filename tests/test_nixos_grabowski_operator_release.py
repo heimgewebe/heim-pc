@@ -254,7 +254,7 @@ class NativeReleaseTests(unittest.TestCase):
                 release.write_dropin(link / "trial.conf", "[Service]\n")
             self.assertFalse((writable / "trial.conf").exists())
 
-    def transaction(self, *, reject=False, rollback=False, automatic=False, post_commit_reject=False, existing_candidate=False, failed_operator=False, same_candidate=False, staged=False, reject_staged=False, drift_after_health=False):
+    def transaction(self, *, reject=False, rollback=False, automatic=False, post_commit_reject=False, existing_candidate=False, failed_operator=False, same_candidate=False, staged=False, testboot=False, reject_staged=False, drift_after_health=False):
         serving = Path("/nix/store/" + "0" * 32 + "-grabowski-operator-01234567")
         candidate = Path("/nix/store/" + "1" * 32 + "-grabowski-operator-89abcdef")
         if same_candidate:
@@ -263,6 +263,8 @@ class NativeReleaseTests(unittest.TestCase):
                                  "profile": "/nix/store/system", "approved": "/nix/store/system"}}
         if staged:
             system["boot_state"]["profile"] = "/nix/store/staged-system"
+        if testboot:
+            system["boot_state"]["current"] = system["boot_state"]["profile"] = "/nix/store/testboot-system"
         config = {"base": str(serving), "rebind": "/nix/store/rebind.py"}
         events = []
         profile = [(2, serving)]
@@ -294,7 +296,7 @@ class NativeReleaseTests(unittest.TestCase):
             return system
         def check_staged(package, snapshot):
             self.assertEqual(snapshot, system)
-            if staged:
+            if staged or testboot:
                 events.append(("staged-abi", package))
                 if reject_staged:
                     raise ValueError("incompatible next boot ABI")
@@ -303,7 +305,7 @@ class NativeReleaseTests(unittest.TestCase):
                 mocks = {
                     "invocation_id": lambda: "a" * 32,
                     "activation_lock": lambda: events.append(("lock",)) or nullcontext(123),
-                    "approved_system": observe_system,
+                    "application_system": observe_system,
                     "require_next_boot_compatibility": check_staged,
                     "system_state": lambda c: "running",
                     "trial_action": lambda c: "restart" if failed_operator else "try-restart",
@@ -351,7 +353,7 @@ class NativeReleaseTests(unittest.TestCase):
         with ExitStack() as stack:
             for name, value in {
                 "invocation_id": "a" * 32, "system_state": "running",
-                "approved_system": {}, "profile_state": (2, old),
+                "application_system": {}, "profile_state": (2, old),
                 "native_generations": {2: old, 3: new},
             }.items():
                 stack.enter_context(patch.object(release, name, return_value=value))
@@ -369,7 +371,7 @@ class NativeReleaseTests(unittest.TestCase):
         with ExitStack() as stack:
             for name, value in {
                 "invocation_id": "a" * 32, "system_state": "running",
-                "approved_system": {}, "native_generations": {2: old, 3: new},
+                "application_system": {}, "native_generations": {2: old, 3: new},
                 "expected_package": candidate, "activation_lock": nullcontext(123),
             }.items():
                 stack.enter_context(patch.object(release, name, return_value=value))
@@ -389,6 +391,22 @@ class NativeReleaseTests(unittest.TestCase):
         self.assertIn(("health", new), events)
         self.assertEqual(current, (3, new))
 
+    def test_application_system_uses_running_closure_not_approved_or_staged_code(self):
+        booted = Path("/nix/store/" + "a" * 32 + "-nixos-system-heim-pc-26.11")
+        snapshot = {"boot_id": "boot", "boot_state": {"current": str(booted)}}
+        with patch.object(Path, "resolve", autospec=True, return_value=booted) as resolve, \
+             patch.object(release, "run", return_value=json.dumps(snapshot)) as run:
+            self.assertEqual(release.application_system(), snapshot)
+            self.assertEqual([str(call.args[0]) for call in resolve.call_args_list],
+                             ["/run/current-system", "/run/booted-system"])
+            run.assert_called_once_with({}, [str(booted / "sw/bin/heim-pc-nixos-activation-executor"),
+                                             "observe-application-release"], timeout=120)
+            run.reset_mock()
+            resolve.side_effect = [booted, Path("/nix/store/foreign")]
+            with self.assertRaisesRegex(ValueError, "reconciled booted system"):
+                release.application_system()
+            run.assert_not_called()
+
     def test_staged_system_uses_immutable_fallback_for_abi_check(self):
         candidate = Path("/nix/store/" + "1" * 32 + "-grabowski-operator-89abcdef")
         fallback = Path("/nix/store/" + "2" * 32 + "-grabowski-operator-01234567")
@@ -397,12 +415,19 @@ class NativeReleaseTests(unittest.TestCase):
             staged = store / "staged-system"
             unit = staged / "etc/systemd/system/grabowski-operator.service"
             unit.parent.mkdir(parents=True)
-            system = {"boot_state": {"profile": str(staged), "approved": "/nix/store/current"}}
+            system = {"boot_state": {"profile": str(staged), "current": "/nix/store/current",
+                                     "approved": "/nix/store/current"}}
             valid = f"[Service]\nExecStart={fallback}/bin/grabowski-operator\n"
             with patch.object(release, "STORE", store), \
                  patch.object(release, "trusted_regular", side_effect=lambda path: path.read_bytes()), \
                  patch.object(release, "compatible") as compatible:
                 unit.write_text(valid)
+                release.require_next_boot_compatibility(candidate, system)
+                compatible.assert_called_once_with(candidate, fallback)
+                # After the OneShot is consumed, the other ABI belongs to the
+                # still-pinned Approved fallback, not the running testboot.
+                compatible.reset_mock()
+                system["boot_state"].update(profile="/nix/store/current", approved=str(staged))
                 release.require_next_boot_compatibility(candidate, system)
                 compatible.assert_called_once_with(candidate, fallback)
                 compatible.side_effect = ValueError("incompatible next boot ABI")
@@ -426,6 +451,20 @@ class NativeReleaseTests(unittest.TestCase):
         self.assertNotIn("profile", [event[0] for event in rejected])
         self.assertNotIn("trial", [event[0] for event in rejected])
         drifted, state, serving, _ = self.transaction(staged=True, drift_after_health=True)
+        self.assertEqual(state, (2, serving))
+        self.assertNotIn("profile", [event[0] for event in drifted])
+        self.assertEqual(drifted[-2:], [("unpin",), ("health", serving)])
+
+    def test_testboot_application_update_and_rollback_preserve_boot_fallback(self):
+        for rollback, expected_generation in ((False, 3), (True, 1)):
+            events, state, _, candidate = self.transaction(testboot=True, rollback=rollback)
+            self.assertEqual(state, (expected_generation, candidate))
+            self.assertLess(events.index(("staged-abi", candidate)), events.index(("pin", candidate)))
+        rejected, state, serving, _ = self.transaction(testboot=True, reject_staged=True)
+        self.assertEqual(state, (2, serving))
+        self.assertNotIn("profile", [event[0] for event in rejected])
+        self.assertNotIn("trial", [event[0] for event in rejected])
+        drifted, state, serving, _ = self.transaction(testboot=True, drift_after_health=True)
         self.assertEqual(state, (2, serving))
         self.assertNotIn("profile", [event[0] for event in drifted])
         self.assertEqual(drifted[-2:], [("unpin",), ("health", serving)])
@@ -518,7 +557,7 @@ class NativeReleaseTests(unittest.TestCase):
         with patch.object(release, "invocation_id", return_value="a" * 32), \
              patch.object(release, "activation_lock", return_value=nullcontext(123)), \
              patch.object(release, "system_state", return_value="starting"), \
-             patch.object(release, "approved_system") as approved:
+             patch.object(release, "application_system") as approved:
             with self.assertRaisesRegex(RuntimeError, "running system manager"):
                 release.activate({}, "update")
         approved.assert_not_called()
@@ -537,7 +576,7 @@ class NativeReleaseTests(unittest.TestCase):
                 stack.enter_context(patch.object(release, "invocation_id", return_value="a" * 32))
                 stack.enter_context(patch.object(release, "activation_lock", return_value=nullcontext(123)))
                 stack.enter_context(patch.object(release, "system_state", return_value="running"))
-                stack.enter_context(patch.object(release, "approved_system", side_effect=systems))
+                stack.enter_context(patch.object(release, "application_system", side_effect=systems))
                 stack.enter_context(patch.object(release, "profile_state", side_effect=profiles))
                 stack.enter_context(patch.object(release, "expected_package", return_value=candidate))
                 reconcile = stack.enter_context(patch.object(release, "reconcile_trial"))
