@@ -1,0 +1,10 @@
+[Unit]
+Description=Consistent local database exports for Heimgewebe self-hosted applications
+After=network-online.target
+[Service]
+Type=oneshot
+Environment=PATH=/home/alex/.nix-profile/bin:/run/current-system/sw/bin:/usr/bin:/bin
+ExecStart=/home/alex/.local/bin/heimgewebe-app-db-export
+TimeoutStartSec=30min
+UMask=0077
+Nice=10
