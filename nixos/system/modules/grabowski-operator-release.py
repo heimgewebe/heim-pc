@@ -127,6 +127,13 @@ def native_generations(profile: Path) -> dict[int, Path]:
             if (m := GENERATION.fullmatch(p.name))}
 
 
+def rollback_held(current: tuple[int, Path] | None) -> bool:
+    # Nix itself records a rollback by selecting an older retained generation.
+    # No separate hold marker. An intentional manual update resumes the linear
+    # history through the existing forward-generation pruning.
+    return current is not None and any(n > current[0] for n in native_generations(PROFILE))
+
+
 def previous_generation(profile: Path, current: int, *, uid: int = 0) -> tuple[int, Path]:
     generations = [(number, path) for number, path in native_generations(profile).items()
                    if number < current]
@@ -466,6 +473,7 @@ def health(config: dict, package: Path) -> None:
         phase = "signed-observer"
         owner = manager(config, "whoami", str(os.getpid()))
         if owner not in {"grabowski-operator-release@update.service",
+                         "grabowski-operator-release@update-auto.service",
                          "grabowski-operator-release@rollback.service"}:
             raise RuntimeError("native observer requires the owning release unit")
         env = {**ENV, "HOME": ALEX, "XDG_RUNTIME_DIR": "/run/user/1000",
@@ -560,6 +568,9 @@ def trial_action(config: dict) -> str:
 
 
 def activate(config: dict, mode: str) -> dict:
+    automatic = mode == "update-auto"
+    if automatic:
+        mode = "update"
     invocation = invocation_id()
     if system_state(config) not in {"running", "degraded"}:
         raise RuntimeError("application trial requires a running system manager")
@@ -568,14 +579,23 @@ def activate(config: dict, mode: str) -> dict:
     # It must never hold Day2's mutation lock. A concurrent system or profile
     # change invalidates this prepared update, not the concurrent operation.
     prepared_profile = profile_state() if mode == "update" else None
+    if automatic and rollback_held(prepared_profile):
+        return {"status": "rollback_held", "system_generation_changed": False}
     candidate = expected_package(config) if mode == "update" else None
     with activation_lock() as lock_fd:
         if system_state(config) not in {"running", "degraded"}:
             raise RuntimeError("application trial requires a running system manager")
         if approved_system() != system:
             raise RuntimeError("system generation changed during application preparation")
-        if mode == "update" and profile_state() != prepared_profile:
-            raise RuntimeError("application profile changed during candidate preparation")
+        if mode == "update":
+            current_profile = profile_state()
+            # A queued automatic start must never undo a rollback that won the
+            # same lock after preparation. Check native history at the effect
+            # boundary before trial, profile pruning, or restart.
+            if automatic and rollback_held(current_profile):
+                return {"status": "rollback_held", "system_generation_changed": False}
+            if current_profile != prepared_profile:
+                raise RuntimeError("application profile changed during candidate preparation")
         base = Path(config["base"])
         if mode == "update":
             require_next_boot_compatibility(candidate, system)
@@ -753,6 +773,9 @@ def active_command(config: dict, operation: str) -> None:
             print("native release trial pending; MCP work deferred", file=sys.stderr)
             raise SystemExit(75)
         assert_serving(config, package)
+    if operation == "app-release" and rollback_held(profile_state()):
+        print("native application rollback held; automatic release deferred", file=sys.stderr)
+        raise SystemExit(75)
     meta = compatible(package, Path(config["base"]))
     maintain = str(package / "share/grabowski/tools/maintain_runtime_state.py")
     commands = {
@@ -793,7 +816,7 @@ def main() -> int:
         raise PermissionError("native profile selection requires root")
     if mode == "generator" and len(args) == 3:
         generator(config, Path(args[0]))
-    elif mode in {"update", "rollback"} and not args:
+    elif mode in {"update", "update-auto", "rollback"} and not args:
         print(json.dumps(activate(config, mode), sort_keys=True))
     elif mode == "cleanup" and not args:
         cleanup(config)
