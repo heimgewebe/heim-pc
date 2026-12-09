@@ -254,7 +254,7 @@ class NativeReleaseTests(unittest.TestCase):
                 release.write_dropin(link / "trial.conf", "[Service]\n")
             self.assertFalse((writable / "trial.conf").exists())
 
-    def transaction(self, *, reject=False, rollback=False, post_commit_reject=False, existing_candidate=False, failed_operator=False, same_candidate=False, staged=False, reject_staged=False, drift_after_health=False):
+    def transaction(self, *, reject=False, rollback=False, automatic=False, post_commit_reject=False, existing_candidate=False, failed_operator=False, same_candidate=False, staged=False, reject_staged=False, drift_after_health=False):
         serving = Path("/nix/store/" + "0" * 32 + "-grabowski-operator-01234567")
         candidate = Path("/nix/store/" + "1" * 32 + "-grabowski-operator-89abcdef")
         if same_candidate:
@@ -339,11 +339,55 @@ class NativeReleaseTests(unittest.TestCase):
                     with self.assertRaisesRegex(RuntimeError, message):
                         release.activate(config, "update")
                 else:
-                    result = release.activate(config, "rollback" if rollback else "update")
+                    result = release.activate(config, "rollback" if rollback else "update-auto" if automatic else "update")
                     self.assertEqual(result["status"], "already_current" if same_candidate else "activated")
                     if not same_candidate:
                         self.assertFalse(result["system_generation_changed"])
         return events, profile[0], serving, candidate
+
+    def test_automatic_update_holds_rolled_back_profile_before_prepare(self):
+        old = Path("/nix/store/old")
+        new = Path("/nix/store/new")
+        with ExitStack() as stack:
+            for name, value in {
+                "invocation_id": "a" * 32, "system_state": "running",
+                "approved_system": {}, "profile_state": (2, old),
+                "native_generations": {2: old, 3: new},
+            }.items():
+                stack.enter_context(patch.object(release, name, return_value=value))
+            prepare = stack.enter_context(patch.object(release, "expected_package"))
+            lock = stack.enter_context(patch.object(release, "activation_lock"))
+            result = release.activate({}, "update-auto")
+            self.assertEqual(result["status"], "rollback_held")
+            prepare.assert_not_called()
+            lock.assert_not_called()
+
+    def test_queued_automatic_update_cannot_overtake_rollback_under_lock(self):
+        old = Path("/nix/store/old")
+        new = Path("/nix/store/new")
+        candidate = Path("/nix/store/next")
+        with ExitStack() as stack:
+            for name, value in {
+                "invocation_id": "a" * 32, "system_state": "running",
+                "approved_system": {}, "native_generations": {2: old, 3: new},
+                "expected_package": candidate, "activation_lock": nullcontext(123),
+            }.items():
+                stack.enter_context(patch.object(release, name, return_value=value))
+            stack.enter_context(patch.object(release, "profile_state",
+                                             side_effect=[(3, new), (2, old)]))
+            trial = stack.enter_context(patch.object(release, "reconcile_trial"))
+            change = stack.enter_context(patch.object(release, "profile_command"))
+            result = release.activate({}, "update-auto")
+            self.assertEqual(result["status"], "rollback_held")
+            trial.assert_not_called()
+            change.assert_not_called()
+
+    def test_automatic_update_without_forward_history_uses_existing_transaction(self):
+        # The existing transaction fixture exercises the complete healthy
+        # trial and profile commit path, not a second automatic implementation.
+        events, current, old, new = self.transaction(automatic=True)
+        self.assertIn(("health", new), events)
+        self.assertEqual(current, (3, new))
 
     def test_staged_system_uses_immutable_fallback_for_abi_check(self):
         candidate = Path("/nix/store/" + "1" * 32 + "-grabowski-operator-89abcdef")
@@ -624,11 +668,29 @@ class NativeReleaseTests(unittest.TestCase):
              patch.object(release, "compatible", return_value={"release_id": "test"}), \
              patch.object(release, "trial_dropin_pending", return_value=False), \
              patch.object(release, "assert_serving") as serving, \
+             patch.object(release, "profile_state", return_value=(3, package)), \
+             patch.object(release, "native_generations", return_value={3: package}), \
              patch.object(release.os, "execve") as execute:
             release.active_command(config, "app-release")
         serving.assert_called_once_with(config, package)
         executable = str(package / "bin/python3")
         self.assertEqual(execute.call_args.args[1], [executable, "-I", "-B", "app-refresh"])
+
+    def test_periodic_app_release_respects_native_rollback_hold(self):
+        package = Path("/nix/store/committed")
+        with ExitStack() as stack:
+            for name, value in {
+                "committed_package": package, "trial_dropin_pending": False,
+                "assert_serving": None, "profile_state": (2, package),
+                "native_generations": {2: package, 3: Path("/nix/store/forward")},
+            }.items():
+                stack.enter_context(patch.object(release, name, return_value=value))
+            stack.enter_context(patch.object(release.os, "geteuid", return_value=1000))
+            execute = stack.enter_context(patch.object(release.os, "execve"))
+            with self.assertRaises(SystemExit) as result:
+                release.active_command({}, "app-release")
+            self.assertEqual(result.exception.code, 75)
+            execute.assert_not_called()
 
     def test_health_failure_does_not_retain_completed_trial_pin(self):
         package = Path("/nix/store/committed")
