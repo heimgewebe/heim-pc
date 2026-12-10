@@ -10,6 +10,16 @@ let
     inherit lib pkgs;
     packageOnly = true;
   };
+  # Verified byte equality of the three ABI inputs between 8b0da12f and
+  # 79627317 (PR #612 evidence, task 22aec48d4f794362a887963a):
+  # config/runtime-entrypoint.json:
+  #   dadc962e1a1c578d085ed311ec714515a8eceea7bbed41902e018c0634390aac
+  # requirements/runtime.lock.txt:
+  #   264e747ad05a536e9ca7639c6cba5a45636b93df0fe3153b4ae040ec14d456e3
+  # src/grabowski_runtime_contract.py:
+  #   4cb67d1706d4f3e5de693762439c68137cdef0a7b256a1d093598c6deb2a2715
+  # The integrity manifest hashes actual entrypoint bytes, not this label.
+  # The older Approved45 ABI (contract68f334e7) is NOT equivalent.
   expectedReleaseId = "79627317-nixos-lock264e747ad05a-contractdadc962e1a1c";
   expectedRevision = "79627317ab8b97547c531142829af2f422d75758";
   expectedLockSha256 = "264e747ad05a536e9ca7639c6cba5a45636b93df0fe3153b4ae040ec14d456e3";
