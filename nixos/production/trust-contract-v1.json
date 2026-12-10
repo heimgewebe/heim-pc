@@ -32,7 +32,7 @@
     },
     "microvm": {
       "lock_node": "microvm",
-      "required_revision": "174e28de151e069a95d03c86dd174c3b71bdfba7",
+      "required_revision": "b3d2faec8b67921d5ddbd424c52bef040f5d17d7",
       "nixpkgs_follows_root": true
     },
     "nixer": {
