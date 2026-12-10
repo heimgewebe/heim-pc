@@ -24,6 +24,7 @@ class T(unittest.TestCase):
             "scripts/ci/check_pinned_nix_find_contract.py",
             "scripts/ci/nix_changed.py",
             "scripts/grabowski_memory_guard.py",
+            "scripts/grabowski_source_pin.py",
             "scripts/home_hygiene.py",
             "scripts/managed_build.py",
             "scripts/memory_pressure_snapshot.py",

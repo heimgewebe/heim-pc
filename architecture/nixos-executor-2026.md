@@ -114,6 +114,69 @@ OCI ist die bevorzugte Isolationsschicht für Workloads mit eigenem Release-Takt
 
 Nicht jeder Dienst muss containerisiert werden. Die Entscheidung folgt Fehlerdomäne, Wartbarkeit und Schnittstellenklarheit, nicht Container-Purismus.
 
+### Unabhängige Lebenszyklen im installierten NixOS-Betrieb
+
+Die Host-Generation bleibt die Autorität für Kernel, Treiber, Boot, systemweite
+Units und die privilegierte Vertrauensgrenze. Ein bereits installierter Host
+nutzt dafür den nativen Day2-Pfad: geschützter Main und Lock, geprüfte
+System-Closure, OneShot-Staging, Beobachtung und persistente Promotion.
+Approved- und Recovery-Generation bleiben Rückfallpfade. Ein Build oder
+ein Merge ist keine Aktivierung und keine funktionale Abnahme.
+
+Grabowski als Anwendung besitzt davon getrennt ein natives Nix-Profil.
+Der vorhandene `native-nix-app-release`-Pfad baut den gebundenen
+Anwendungsstand und verwendet die feste, bereits autorisierte
+`grabowski-operator-release@.service` für Aktivierung und Rollback.
+Die [Release-Implementierung](../nixos/system/modules/grabowski-operator-release.py)
+bindet das tatsächlich laufende Release an das ausgewählte Profil; abhängige
+Jobs benutzen das bestätigte Paket und nicht einen unbestätigten Trial.
+Ein reguläres Anwendungsrelease benötigt weder einen Systemwechsel noch
+einen Neustart des Rechners. Das gilt auch auf einem nachweislich nativ
+gestagten und tatsächlich gestarteten Testboot vor dessen persistenter
+Promotion: Die vorhandene root-eigene Boot-Beobachtung bestätigt das
+verzehrte OneShot, den aktuellen Boot und die unveränderten Approved-/
+Recovery-Rückfallpfade. Das App-Profil muss zum laufenden System und zur
+nächsten Boot-Generation kompatibel sein (beim Testboot weiterhin
+Approved). App-Trial, Health, Nix-Profil-Rollback und gemeinsame
+Aktivierungssperre bleiben maßgeblich; die App-Operation verändert
+keinen Bootdefault und erteilt keine Promotionsautorität. Nicht
+reconciliierte Boot-/Profilzustände bleiben blockiert. Automatische
+Auslösung darf nur dieselbe Konvergenzfunktion verwenden; sie erzeugt
+keine zweite Release-Autorität.
+
+Der Rootbroker bleibt Bestandteil der System-Generation, nicht des
+Anwendungsprofils. Sein [unveränderlich gepinntes Paket](../nixos/system/modules/grabowski-broker-package.nix),
+die root-eigene Aktionskonfiguration und die feste Socket-/Service-Bindung
+im [Produktionsmodul](../nixos/system/modules/grabowski-production.nix)
+begrenzen die privilegierte Wirkung auch nach einem Anwendungsupdate.
+Kompatibilität und wirkliche Prozessidentität sind zu prüfen; der
+App-Updatepfad darf weder den Broker ersetzen noch dessen Rechte erweitern.
+Bei inkompatiblen Änderungen ist der gemeinsame System-Releasepfad zuständig.
+
+Rootless Podman (Quadlet und Compose) und bestehende systemd-User-Units
+verantworten den Start, die Health-Prüfung und den jeweiligen
+Anwendungslebenszyklus. Image-/Paketaktualisierungen bleiben dienstbezogen;
+sie rechtfertigen keinen pauschalen Host-Rollout oder Neustart aller
+Container. Eine Änderung der Host-Runtime, ihrer Netzwerkbereitschaft oder
+der deklarativen Systemintegration gehört dagegen in die System-Generation.
+Die konkreten Start- und Datenpfade stehen in der bestehenden
+[Anwendungsübersicht](../docs/heim-pc-apps.md). Persistente Volumes,
+Datenbankexporte und Restic-Restore bleiben getrennt von ersetzbaren
+Images und Nix-Closures; Authentifizierungszustand wird nicht zum
+Release-Artefakt. System- und Anwendungsrollback ersetzen keinen Datenrestore.
+
+**Beobachtung vom 8. Dezember 2026:** Approved 45 (NixOS 26.11,
+Quellrevision `72bdfc5f`) überstand reguläre Starts; das native
+Grabowski-Profil wurde separat bis `cd8bd6d8` aktualisiert, der
+Rootbroker blieb auf seinem Systempin `75883380`. Die neue
+automatische App-Release-Auslösung (#601) ist zu diesem Zeitpunkt noch
+nicht produktiv abgenommen. Zwei reguläre Boots belegen die reparierte
+Podman-Startsignalisierung und IPv4-Bereitschaft (#484/#493); sie beweisen
+nicht jede einzelne Anwendungsfunktion. Der ausgelagerte Closure-Import
+ist geprüft, die physisch unabhängige Boot-/Datenwiederherstellung bleibt
+separat offen. Keine zusätzliche Orchestrierungs-, Receipt- oder
+Freigabeschicht ist für diese Trennung erforderlich.
+
 ### Untrusted Build- und Install-Hooks
 
 `build.rs`, `npm`-/`pnpm`-Lifecycle-Skripte, Python-Buildbackends und vergleichbare fremde Projekt-Hooks gelten als ausführbarer Workload-Code. Sie erhalten **keine implizite Secret- oder Host-Administrationsautorität** nur weil sie in einer Devshell laufen.

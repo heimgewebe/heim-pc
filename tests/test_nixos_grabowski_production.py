@@ -3,6 +3,7 @@
 These static tests complement actual isolated Nix builds and MCP protocol checks.
 """
 from pathlib import Path
+import json
 import os
 import re
 import shutil
@@ -30,6 +31,32 @@ TARBALL_HASH = _pinned_value(_operator_source, "hash")
 
 
 class GrabowskiProductionPackagingTests(unittest.TestCase):
+    def test_app_release_timer_uses_existing_unprivileged_operator(self):
+        production = (MODULES / "grabowski-production.nix").read_text()
+        service_marker = 'systemd.services."grabowski-native-app-release-refresh" = lib.mkIf admit {'
+        timer_marker = 'systemd.timers."grabowski-native-app-release-refresh" = lib.mkIf admit {'
+        self.assertEqual(production.count(service_marker), 1)
+        self.assertEqual(production.count(timer_marker), 1)
+        service = production.split(service_marker, 1)[1].split(timer_marker, 1)[0]
+        timer = production.split(timer_marker, 1)[1].split("\n    };", 1)[0]
+        for contract in (
+            'User = "alex";', 'Group = "users";', 'Type = "oneshot";',
+            'Requisite = "grabowski-operator.service";',
+            'ExecStart = "${nativeReleaseRunner} active app-release";',
+            'NoNewPrivileges = true;', 'ProtectSystem = "strict";',
+            'ProtectHome = "read-only";', 'SuccessExitStatus = "75";',
+            '!/var/lib/grabowski/operator-blockade/operator-kill-switch',
+            '!/home/alex/.local/state/grabowski/operator-kill-switch',
+        ):
+            self.assertIn(contract, service)
+        self.assertNotIn("sudo", service)
+        self.assertNotIn("ReadWritePaths", service)
+        self.assertNotIn("Restart =", service)
+        self.assertIn('wantedBy = [ "timers.target" ];', timer)
+        self.assertIn('OnUnitInactiveSec = "5min";', timer)
+        self.assertIn('Unit = "grabowski-native-app-release-refresh.service";', timer)
+        self.assertIn('appReleaseRefresh = "${./grabowski-native-app-release-refresh.py}";', production)
+
     def test_ntfy_retry_is_pinned_unprivileged_and_does_not_create_alerts(self):
         production = (MODULES / "grabowski-production.nix").read_text()
         service = production.split(
@@ -42,7 +69,7 @@ class GrabowskiProductionPackagingTests(unittest.TestCase):
             'User = "alex";',
             'Group = "users";',
             'Type = "oneshot";',
-            'ExecStart = "${cfg.operatorPackage}/bin/python3 -I -B -m grabowski_ntfy_dispatch";',
+            'ExecStart = "${nativeReleaseRunner} active ntfy";',
             'NoNewPrivileges = true;',
             'ProtectHome = "read-only";',
             'ProtectSystem = "strict";',
@@ -51,6 +78,8 @@ class GrabowskiProductionPackagingTests(unittest.TestCase):
             'RequiresMountsFor = "/home/alex";',
         ):
             self.assertIn(contract, service)
+        release = (MODULES / "grabowski-operator-release.py").read_text()
+        self.assertIn('"ntfy": ["-m", "grabowski_ntfy_dispatch"]', release)
         self.assertNotIn("enqueue", service)
         self.assertNotIn("ExecStartPre", service)
         self.assertNotIn("delivery-hold.json", service)
@@ -59,6 +88,31 @@ class GrabowskiProductionPackagingTests(unittest.TestCase):
         self.assertIn('OnCalendar = "*:0/5";', timer)
         self.assertIn('Persistent = false;', timer)
         self.assertIn('Unit = "grabowski-ntfy-retry.service";', timer)
+
+    def test_task_reconcile_reuses_existing_user_timer_and_native_dispatch(self):
+        production = (MODULES / "grabowski-production.nix").read_text()
+        service = production.split(
+            'systemd.user.services."grabowski-running-task-reconcile" = lib.mkIf admit {', 1
+        )[1].split('systemd.user.timers."grabowski-running-task-reconcile"', 1)[0]
+        timer = production.split(
+            'systemd.user.timers."grabowski-running-task-reconcile" = lib.mkIf admit {', 1
+        )[1].split("\n    };", 1)[0]
+        self.assertIn('unitConfig.ConditionUser = "alex";', service)
+        self.assertIn('ExecStart = "${nativeReleaseRunner} active task-reconcile";', service)
+        self.assertIn('Type = "oneshot";', service)
+        self.assertNotIn("grabowski-running-task-reconcile.py", service)
+        self.assertNotIn("OnStartupSec", timer)
+        self.assertNotIn("OnUnitInactiveSec", timer)
+        self.assertIn('OnCalendar = "*-*-* *:0/5:00";', timer)
+        self.assertIn("Persistent = true;", timer)
+        self.assertIn('Unit = "grabowski-running-task-reconcile.service";', timer)
+        self.assertNotIn('systemd.user.timers."grabowski-reconcile-tasks"', production)
+        policy = json.loads(
+            (ROOT / "config/maintenance-producers.v1.json").read_text()
+        )
+        producer = next(p for p in policy["producers"] if p["id"] == "grabowski-task-reconcile")
+        self.assertEqual(producer["unit"], "grabowski-running-task-reconcile.service")
+        self.assertEqual(producer["timer_unit"], "grabowski-running-task-reconcile.timer")
 
     def test_operator_stop_budget_exceeds_http_response_drain(self):
         production = (MODULES / "grabowski-production.nix").read_text()
@@ -323,7 +377,16 @@ class GrabowskiProductionPackagingTests(unittest.TestCase):
         self.assertIn('stat.S_IMODE(before.st_mode) != 0o600', installer)
         self.assertIn('os.replace(temp_path, destination)', installer)
         self.assertNotIn("environment.etc.\"grabowski/privileged-actions.json\"", production)
-        self.assertNotIn("pkgs.writeText", production)
+        # The only public JSON text derivation is the native release adapter's
+        # exact non-secret package/executable/recipe path configuration.
+        self.assertEqual(production.count("pkgs.writeText"), 1)
+        config = production.split('nativeReleaseConfig = pkgs.writeText "grabowski-native-release-config.json" (builtins.toJSON {', 1)[1].split("});", 1)[0]
+        self.assertEqual(set(re.findall(r"(?m)^\s*(\w+) = ", config)), {
+            "base", "recipe", "systemctl", "nix", "nix_env", "nix_store", "git", "curl",
+            "systemd_run", "ca_file", "unit_authority", "rebind", "snapshot", "hygiene", "recovery", "appReleaseRefresh",
+        })
+        for forbidden in ("readFile", "/persist", "privileged-actions.json", "secret", "token"):
+            self.assertNotIn(forbidden, config)
         self.assertIn('policyUnit.unitConfig.AssertPathIsMountPoint == "/persist"', flake)
 
     def test_nixos_broker_port_keeps_original_peer_authority_checks(self):

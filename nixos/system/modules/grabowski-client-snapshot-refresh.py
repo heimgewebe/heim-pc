@@ -76,7 +76,7 @@ def _previous_observation_session(tunnel_session_id: str) -> str:
     return tunnel_session_id
 
 
-def refresh(expected_release_id: str, *, now_unix: int | None = None) -> dict:
+def refresh(expected_release_id: str, *, now_unix: int | None = None, force: bool = False) -> dict:
     pid, ticks = _tunnel_identity()
     tunnel_session_id = snapshots.connector_session_id(pid, ticks)
     now = int(time.time()) if now_unix is None else now_unix
@@ -91,6 +91,8 @@ def refresh(expected_release_id: str, *, now_unix: int | None = None) -> dict:
     )
     if previous is not None and previous != tunnel_session_id:
         reason = "connector-session-changed"
+    if force:
+        reason = "native-release-health"
     if reason is None:
         if previous is None:
             snapshots._write_observer_state(
@@ -103,7 +105,8 @@ def refresh(expected_release_id: str, *, now_unix: int | None = None) -> dict:
     # A new tools/list call is a new real MCP client session, not a replay of
     # the previously signed one-call mutation. The server still rejects any
     # repeated exact packet. Never resend a session identity from a receipt.
-    new_observation_session_id = f"{tunnel_session_id}-observation-{now}"
+    epoch = (time.time_ns() // 1_000_000 if now_unix is None else now * 1000) if force else now
+    new_observation_session_id = f"{tunnel_session_id}-observation-{epoch}"
     if new_observation_session_id == observed_session_id:
         raise RuntimeError("same observation session was already recorded")
 
@@ -114,7 +117,11 @@ def refresh(expected_release_id: str, *, now_unix: int | None = None) -> dict:
         mcp_url=snapshots.AUTO_REFRESH_MCP_URL,
         session_id=new_observation_session_id,
         connector_capability=capability,
-        timeout_seconds=25.0,
+        # A forced release check observes a cold process, including its first
+        # complete signed tools/list and status/bind exchange. Use the existing
+        # observer's supported upper bound within the native 90s service budget.
+        # Routine watchdog renewals retain their shorter deadline.
+        timeout_seconds=60.0 if force else 25.0,
     ))
     if (
         result.get("state") != "renewed"
@@ -270,12 +277,16 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--expected-release-id", required=True)
     parser.add_argument("--runtime-manifest", type=Path, required=True)
+    parser.add_argument("--health-only", action="store_true")
     args = parser.parse_args()
     try:
-        result = refresh(args.expected_release_id)
-        result["publication"] = reconcile_publication(
-            args.runtime_manifest, args.expected_release_id,
-        )
+        if args.health_only:
+            result = refresh(args.expected_release_id, force=True)
+        else:
+            result = refresh(args.expected_release_id)
+            result["publication"] = reconcile_publication(
+                args.runtime_manifest, args.expected_release_id,
+            )
     except Exception as exc:
         # Provider or transport exceptions can carry private details.
         print(json.dumps({"state": "failed", "error_type": type(exc).__name__}))

@@ -52,6 +52,19 @@ async def successful_observer(**kwargs):
 
 
 class NixOSGrabowskiSnapshotRefreshTests(unittest.TestCase):
+    def test_trial_forces_a_fresh_authenticated_snapshot_without_due_renewal(self):
+        module, fake = load_module()
+        fake._observe_and_bind_snapshot.side_effect = successful_observer
+        with patch.object(module, "_tunnel_identity", return_value=(3543, 1270)):
+            result = module.refresh("release-expected", now_unix=1700000000, force=True)
+        self.assertEqual(result["state"], "renewed")
+        self.assertEqual(result["reason"], "native-release-health")
+        self.assertEqual(fake._observe_and_bind_snapshot.call_args.kwargs["timeout_seconds"], 60.0)
+        self.assertEqual(
+            fake._observe_and_bind_snapshot.call_args.kwargs["session_id"],
+            "tunnel-session-pinned-observation-1700000000000",
+        )
+
     def test_not_due_preserves_valid_observation_without_mcp_mutation(self):
         module, fake = load_module()
         with patch.object(module, "_tunnel_identity", return_value=(3543, 1270)):
@@ -68,6 +81,7 @@ class NixOSGrabowskiSnapshotRefreshTests(unittest.TestCase):
             result = module.refresh("release-expected", now_unix=1700000000)
         self.assertEqual(result["state"], "renewed")
         self.assertEqual(result["receipt_sha256"], "a" * 64)
+        self.assertEqual(fake._observe_and_bind_snapshot.call_args.kwargs["timeout_seconds"], 25.0)
         self.assertEqual(
             fake._observe_and_bind_snapshot.call_args.kwargs["session_id"],
             "tunnel-session-pinned-observation-1700000000",

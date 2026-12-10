@@ -59,11 +59,18 @@ class ProvenanceTests(unittest.TestCase):
         self.verified = None
         self.signed_material = None
         self.source = self.revision
+        self.comparison = {
+            "status": "ahead",
+            "base_commit": {"sha": self.revision},
+            "merge_base_commit": {"sha": self.revision},
+        }
 
     def api(self, path):
         self.calls.append(path)
         if path.endswith("branches/main"):
             return copy.deepcopy(self.branch)
+        if "/compare/" in path:
+            return copy.deepcopy(self.comparison)
         if path.endswith("per_page=100") and "/jobs?" in path:
             return copy.deepcopy(self.jobs)
         return copy.deepcopy(self.runs)
@@ -81,10 +88,10 @@ class ProvenanceTests(unittest.TestCase):
             }]
         return self.verified
 
-    def verify(self):
+    def verify(self, **kwargs):
         return provenance.verify(
             self.raw, api=self.api, path_info=lambda _: self.paths,
-            embedded_revision=lambda _: self.source, attest=self.attest,
+            embedded_revision=lambda _: self.source, attest=self.attest, **kwargs,
         )
 
     def activation_authority(self, **overrides):
@@ -202,6 +209,68 @@ class ProvenanceTests(unittest.TestCase):
         self.assertFalse(result["activation_authorized"])
         self.assertFalse(self.report["activation_authorized"])
         self.assertEqual(self.calls[0], self.calls[-1])
+
+    def test_booted_ancestor_reverification_does_not_weaken_staging(self):
+        head = "c" * 40
+        self.branch["commit"]["sha"] = head
+        with self.assertRaisesRegex(provenance.ProvenanceError, "protected main"):
+            self.verify()
+        with self.assertRaisesRegex(provenance.ProvenanceError, "protected main"):
+            self.prepare_activation()
+        self.assertFalse(any("/compare/" in call for call in self.calls))
+        self.calls.clear()
+        verified = self.verify(booted_closure=self.closure)
+        self.assertEqual(self.revision, verified["source_revision"])
+        self.assertFalse(verified["activation_authorized"])
+        endpoint = f"repos/{REPO}/compare/{self.revision}...{head}"
+        self.assertEqual(2, self.calls.count(endpoint))
+
+    def test_booted_ancestor_rejects_nonbooted_unprotected_or_unmerged(self):
+        self.branch["commit"]["sha"] = "c" * 40
+        with self.assertRaisesRegex(provenance.ProvenanceError, "booted closure"):
+            self.verify(booted_closure=PRIOR)
+        self.branch["protected"] = False
+        with self.assertRaisesRegex(provenance.ProvenanceError, "protected main"):
+            self.verify(booted_closure=self.closure)
+        self.branch["protected"] = True
+        for changes in (
+            {"status": "diverged"}, {"status": "behind"},
+            {"base_commit": {"sha": "d" * 40}},
+            {"merge_base_commit": {"sha": "d" * 40}},
+        ):
+            with self.subTest(changes=changes):
+                original = self.comparison
+                self.comparison = {**original, **changes}
+                with self.assertRaisesRegex(provenance.ProvenanceError, "protected main"):
+                    self.verify(booted_closure=self.closure)
+                self.comparison = original
+
+    def test_booted_ancestor_rechecks_protected_ancestry_after_signature(self):
+        self.branch["commit"]["sha"] = "c" * 40
+        original_attest = self.attest
+
+        def attest(material, predicate):
+            result = original_attest(material, predicate)
+            self.comparison["merge_base_commit"]["sha"] = "d" * 40
+            return result
+
+        self.attest = attest
+        with self.assertRaisesRegex(provenance.ProvenanceError, "changed during"):
+            self.verify(booted_closure=self.closure)
+
+    def test_live_booted_ancestor_rejects_boot_identity_drift(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "receipt.json"
+            path.write_bytes(self.raw)
+            with patch.object(provenance, "_boot_identity",
+                              side_effect=[(self.closure, "boot-a"), (self.closure, "boot-b")]), \
+                 patch.object(provenance, "_live_readers", return_value={
+                     "api": self.api, "path_info": lambda _: self.paths,
+                     "embedded_revision": lambda _: self.source, "attest": self.attest,
+                 }):
+                with self.assertRaisesRegex(provenance.ProvenanceError, "boot identity changed"):
+                    provenance.verify_live(path, booted_ancestor=True)
 
     def test_main_dispatch_recovers_after_documentation_only_group(self):
         old = copy.deepcopy(self.run)

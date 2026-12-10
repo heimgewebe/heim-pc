@@ -10,9 +10,9 @@
       url = "github:microvm-nix/microvm.nix";
       inputs.nixpkgs.follows = "nixpkgs";
     };
-    nixer.url = "github:heimgewebe/nixer/b229f81de906cc28b3e9cf8d29bf757232b6ed97";
+    nixer.url = "github:heimgewebe/nixer/6775fa537c3add8a1006d9269429011f685d46da";
     nabu = {
-      url = "github:heimgewebe/nabu/def030b340534519fdb5e923422565cb677ab726";
+      url = "github:heimgewebe/nabu/796a41b5c909a714a6e7d52a34a9d9cc720d803e";
       flake = false;
     };
   };

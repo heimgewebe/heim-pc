@@ -872,6 +872,48 @@ def test_staging_readback_rejects_digest_target_boot_and_state_drift(boot_runtim
     assert calls == before_calls
 
 
+def test_application_release_observes_only_approved_or_exact_staged_boot(boot_runtime, monkeypatch):
+    state, boot, calls, runner, candidate, args = boot_runtime
+    def links():
+        return {key: value for key, value in dict(boot, **state).items()
+                if key not in {"approved_entry", "recovery_entry"}}
+    monkeypatch.setattr(executor, "_observe_boot_links_and_defaults", links)
+    plain = executor.observe_application_release_system()
+    assert plain["staging_receipt_sha256"] is None
+    assert plain["boot_state"]["profile"] == PRIOR
+    receipt = executor.execute_activation(runner=runner, **args)
+    before = list(calls)
+    staged = executor.observe_application_release_system()
+    assert staged["staging_receipt_sha256"] == receipt["receipt_sha256"]
+    assert staged["boot_state"] == receipt["boot_state_after"]
+    assert calls == before
+
+    for key, wrong in (("oneshot", None), ("oneshot", "nixos-wrong.conf"),
+                       ("default", "nixos-wrong.conf"), ("recovery", CLOSURE),
+                       ("booted", CLOSURE)):
+        with monkeypatch.context() as m:
+            m.setitem(boot, key, wrong)
+            with pytest.raises(executor.RuntimeExecutorError):
+                executor.observe_application_release_system()
+    with monkeypatch.context() as m:
+        m.setitem(state, "current", CLOSURE)
+        with pytest.raises(executor.RuntimeExecutorError, match="reconciled running boot"):
+            executor.observe_application_release_system()
+    with monkeypatch.context() as m:
+        m.setattr(executor, "_read_boot_id", lambda: "22222222-2222-2222-2222-222222222222")
+        with pytest.raises(executor.RuntimeExecutorError, match="matching native staging receipt"):
+            executor.observe_application_release_system()
+    result_path = executor.REQUEST_ROOT / args["request_id"] / "staging-receipt.json"
+    changed = dict(receipt, receipt_sha256="0" * 64)
+    result_path.write_text(json.dumps(changed))
+    with pytest.raises(executor.RuntimeExecutorError, match="matching native staging receipt is invalid"):
+        executor.observe_application_release_system()
+    result_path.unlink()
+    with pytest.raises(executor.RuntimeExecutorError, match="matching native staging receipt"):
+        executor.observe_application_release_system()
+    assert calls == before
+
+
 def test_staging_publication_failure_is_not_an_effect_retry(boot_runtime, monkeypatch):
     state, boot, calls, runner, candidate, args = boot_runtime
     def fail(*_args):
@@ -904,6 +946,56 @@ def _postboot_fixture(boot_runtime, monkeypatch):
         expected_target=TARGET,
     )
     return state, boot, calls, candidate, receipt, observe
+
+
+def test_application_release_observes_consumed_native_testboot_without_promoting(boot_runtime, monkeypatch):
+    state, boot, calls, candidate, staged, observe = _postboot_fixture(
+        boot_runtime, monkeypatch,
+    )
+    def links():
+        return {key: value for key, value in dict(boot, **state).items()
+                if key not in {"approved_entry", "recovery_entry"}}
+    monkeypatch.setattr(executor, "_observe_boot_links_and_defaults", links)
+    before = list(calls)
+    expected = dict(staged["boot_state_after"], current=CLOSURE, booted=CLOSURE, oneshot=None)
+    assert "native-testboot" in executor.build_parser().format_help()
+    observed = executor.observe_application_release_system()
+    assert observed["boot_state"] == expected
+    assert observed["boot_id"] == "22222222-2222-2222-2222-222222222222"
+    assert observed["staging_receipt_sha256"] == staged["receipt_sha256"]
+    assert observed["boot_state"]["approved"] == PRIOR
+    assert observed["boot_state"]["default"] == staged["boot_state_after"]["default"]
+    assert observed["boot_state"]["recovery"] == staged["boot_state_after"]["recovery"]
+    assert calls == before
+
+    for key, wrong in (("oneshot", candidate), ("booted", PRIOR),
+                       ("default", "nixos-wrong.conf"), ("sysfail", "nixos-wrong.conf"),
+                       ("recovery", CLOSURE), ("approved", "/nix/store/" + "9" * 32 + "-nixos-system-heim-pc-other")):
+        with monkeypatch.context() as m:
+            m.setitem(boot, key, wrong)
+            with pytest.raises(executor.RuntimeExecutorError):
+                executor.observe_application_release_system()
+    with monkeypatch.context() as m:
+        m.setitem(state, "profile", PRIOR)
+        with pytest.raises(executor.RuntimeExecutorError, match="unreconciled native testboot"):
+            executor.observe_application_release_system()
+    with monkeypatch.context() as m:
+        m.setattr(executor, "_read_efi_entry", lambda *_, **__: "nixos-wrong.conf")
+        with pytest.raises(executor.RuntimeExecutorError, match="selected boot entry"):
+            executor.observe_application_release_system()
+    with monkeypatch.context() as m:
+        m.setattr(executor, "_read_boot_id", lambda: staged["staging_boot_id"])
+        with pytest.raises(executor.RuntimeExecutorError, match="matching native staging receipt"):
+            executor.observe_application_release_system()
+    path = executor.REQUEST_ROOT / observe["request_id"] / "staging-receipt.json"
+    changed = dict(staged, receipt_sha256="0" * 64)
+    path.write_text(json.dumps(changed))
+    with pytest.raises(executor.RuntimeExecutorError, match="matching native staging receipt is invalid"):
+        executor.observe_application_release_system()
+    path.unlink()
+    with pytest.raises(executor.RuntimeExecutorError, match="matching native staging receipt"):
+        executor.observe_application_release_system()
+    assert calls == before
 
 
 @pytest.fixture
@@ -1012,6 +1104,72 @@ def test_boot_critical_promotion_uses_bound_testboot_and_named_approved_only(
     assert result["persistent_state_observation_provenance_established"] is False
     assert state == {"current": CLOSURE, "profile": CLOSURE}
     assert not list(executor.GC_ROOT_DIR.iterdir())
+
+
+def _promotion_readback_args(args):
+    return {key: value for key, value in args.items()
+            if key not in {"runner", "request_bundle"}}
+
+
+def test_promotion_receipt_readback_and_replay_are_effect_free(
+    approved_promotion_runtime, monkeypatch,
+):
+    state, boot, calls, generation, options, before, args = approved_promotion_runtime
+    receipt = executor.execute_persistent_promotion(**args)
+    result_path = executor.REQUEST_ROOT / args["request_id"] / "promotion-receipt.json"
+    assert executor._read_bound_json(result_path) == receipt
+    assert result_path.stat().st_mode & 0o777 == 0o600
+    before_calls = list(calls)
+    readback = _promotion_readback_args(args)
+    assert executor.read_promotion_receipt(**readback) == receipt
+    with pytest.raises(executor.RuntimeExecutorError, match="already promoted"):
+        executor.execute_persistent_promotion(**args)
+    # Expired authorization is historical evidence, not a new effect grant.
+    monkeypatch.setattr(executor, "_utc_now", lambda: "2099-01-01T00:00:00Z")
+    assert executor.read_promotion_receipt(**readback) == receipt
+    assert calls == before_calls
+
+
+def test_promotion_receipt_readback_rejects_mismatched_request_and_boot(
+    approved_promotion_runtime, monkeypatch,
+):
+    state, boot, calls, generation, options, before, args = approved_promotion_runtime
+    executor.execute_persistent_promotion(**args)
+    before_calls = list(calls)
+    readback = _promotion_readback_args(args)
+    for field in ("expected_build_receipt_sha256", "expected_authority_sha256",
+                  "expected_plan_sha256", "expected_target",
+                  "expected_source_artifact_sha256", "expected_staging_receipt_sha256"):
+        with pytest.raises(executor.RuntimeExecutorError):
+            executor.read_promotion_receipt(**dict(readback, **{field: "f"*64}))
+    other_boot = "33333333-3333-3333-3333-333333333333"
+    with pytest.raises(executor.RuntimeExecutorError):
+        executor.read_promotion_receipt(**dict(readback, expected_observed_boot_id=other_boot))
+    monkeypatch.setattr(executor, "_read_boot_id", lambda: other_boot)
+    with pytest.raises(executor.RuntimeExecutorError):
+        executor.read_promotion_receipt(**readback)
+    assert calls == before_calls
+
+
+def test_promotion_receipt_publication_failure_never_repeats_effect(
+    approved_promotion_runtime, monkeypatch,
+):
+    state, boot, calls, generation, options, before, args = approved_promotion_runtime
+
+    def fail(*_args):
+        raise executor.RuntimeExecutorError("injected publication failure")
+
+    monkeypatch.setattr(executor, "_publish_promotion_receipt", fail)
+    with pytest.raises(executor.RuntimeExecutorError, match="promoted; receipt publication uncertain"):
+        executor.execute_persistent_promotion(**args)
+    assert boot["approved"] == CLOSURE
+    assert generation["value"] == 10
+    before_calls = list(calls)
+    with pytest.raises(executor.RuntimeExecutorError):
+        executor.execute_persistent_promotion(**args)
+    assert calls == before_calls
+    with pytest.raises(executor.RuntimeExecutorError, match="cannot securely open"):
+        executor.read_promotion_receipt(**_promotion_readback_args(args))
 
 
 @pytest.mark.parametrize("failure,expected_commands", [("set", 2), ("boot", 4)])
@@ -2367,6 +2525,13 @@ def test_runtime_contract_keeps_capability_and_observer_boundaries_separate() ->
         "external_request_digests_required": True,
         "promotion_authorized": False,
     }
+    assert contract["supported_operations"]["read-promotion-receipt"] == {
+        "promotion_receipt_file": "promotion-receipt.json",
+        "effect": "read-only-same-boot-promotion-receipt-readback",
+        "external_request_digests_required": True,
+        "same_tested_boot_required": True,
+        "promotion_authorized": False,
+    }
     assert contract["supported_operations"]["observe-next-boot"] == {
         "staging_receipt_file": "staging-receipt.json",
         "external_expected_sha256_required": True,
@@ -2387,6 +2552,7 @@ def test_runtime_contract_keeps_capability_and_observer_boundaries_separate() ->
     assert promotion["boot_critical_execution_implemented_here"] is True
     assert promotion["named_approved_promotion_implemented_here"] is True
     assert promotion["boot_critical_staging_receipt_file"] == "staging-receipt.json"
+    assert promotion["boot_critical_promotion_receipt_file"] == "promotion-receipt.json"
     assert promotion["boot_critical_external_expected_boot_id_required"] is True
     assert promotion["boot_critical_switch_argument"] == "boot"
     persistent_state = contract["persistent_state"]
@@ -2982,6 +3148,32 @@ def test_exclusive_lock_rechecks_scope_after_flock(
     ):
         with executor._exclusive_lock("/system.slice/heim-pc-nixos-day2-test.scope"):
             pytest.fail("scope drift must block before mutation")
+
+
+def test_exclusive_lock_refuses_pending_application_recovery(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setattr(executor, "LOCK_PATH", tmp_path / "activation.lock")
+    real_fstat = executor.os.fstat
+    class RootOwnedStat:
+        def __init__(self, fd):
+            self._stat = real_fstat(fd)
+        st_uid = 0
+        def __getattr__(self, name):
+            return getattr(self._stat, name)
+    monkeypatch.setattr(executor.os, "fstat", RootOwnedStat)
+    monkeypatch.setattr(executor.os.path, "lexists", lambda path: path == "/run/grabowski-native-release-candidate")
+    # Mere lifetime protection cannot prevent repairing the system.
+    with executor._exclusive_lock():
+        pass
+    monkeypatch.setattr(
+        executor.os.path, "lexists",
+        lambda path: path.endswith("/99-native-release-trial.conf"),
+    )
+    with pytest.raises(executor.RuntimeExecutorError, match="application trial recovery pending"):
+        with executor._exclusive_lock():
+            pytest.fail("Day2 must not switch while an application trial is pending")
 
 
 def test_exclusive_lock_close_keeps_inherited_detached_holder_locked(

@@ -65,6 +65,29 @@ class SourcePinTests(unittest.TestCase):
         patch = pin.render_patch(self.files, result)
         self.assertEqual(patch.count("\n--- a/") + patch.startswith("--- a/"), 7)
 
+    def test_operator_projection_matches_full_projection_without_system_pins(self):
+        files = {path: self.files[path] for path in pin.OPERATOR_SITES}
+        expected = pin.prepare(self.files, self.old, NEW, self.new)
+        actual = pin.prepare_operator(files, self.old, NEW, self.new)
+        self.assertEqual(set(actual), {
+            pin.OPERATOR, "nixos/system/modules/grabowski-nixos-integrity.py",
+        })
+        self.assertEqual(actual, {path: expected[path] for path in files})
+        self.assertEqual(pin.prepare_operator(files, self.old, OLD, self.old), files)
+        with self.assertRaisesRegex(ValueError, "file set changed"):
+            pin.prepare_operator(self.files, self.old, NEW, self.new)
+
+    def test_operator_projection_preserves_identity_and_topology_checks(self):
+        files = {path: self.files[path] for path in pin.OPERATOR_SITES}
+        for data in (archive(NEW, lock=b"changed"), archive(NEW, contract=b"changed")):
+            with self.assertRaisesRegex(ValueError, "lock or entrypoint changed"):
+                pin.prepare_operator(files, self.old, NEW, data)
+        with self.assertRaisesRegex(ValueError, "does not match pinned hash"):
+            pin.prepare_operator(files, self.old + b"x", NEW, self.new)
+        with self.assertRaisesRegex(ValueError, "topology drift"):
+            pin.prepare_operator({**files, pin.OPERATOR: files[pin.OPERATOR] + OLD},
+                                 self.old, NEW, self.new)
+
     def test_current_pin_noop(self):
         self.assertEqual(pin.prepare(self.files, self.old, OLD, self.old), self.files)
         self.assertEqual(pin.render_patch(self.files, self.files), "")

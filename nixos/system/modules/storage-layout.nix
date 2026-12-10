@@ -205,7 +205,7 @@ in
   ];
 
   environment.systemPackages = [ pkgs.systemd ];
-  boot.initrd.systemd.enable = true;
+  # NixOS 26.11 uses systemd initrd unconditionally.
   boot.initrd.luks.forceLuksSupportInInitrd = true;
   fileSystems = lib.mkForce btrfsFileSystems;
 

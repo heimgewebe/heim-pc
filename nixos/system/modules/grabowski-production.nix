@@ -10,8 +10,8 @@ let
     inherit lib pkgs;
     packageOnly = true;
   };
-  expectedReleaseId = "51ace077-nixos-lock264e747ad05a-contract68f334e7af2d";
-  expectedRevision = "51ace07752e57119020314e64a857509e7bc0235";
+  expectedReleaseId = "8b0da12f-nixos-lock264e747ad05a-contractdadc962e1a1c";
+  expectedRevision = "8b0da12f3431aa9019aebec51adf60e5b9ed2de8";
   expectedLockSha256 = "264e747ad05a536e9ca7639c6cba5a45636b93df0fe3153b4ae040ec14d456e3";
   # systemd After=grabowski-operator.service waits for process start, not
   # the MCP listener. A GET without MCP session legitimately returns HTTP 406
@@ -27,6 +27,43 @@ let
     && cfg.brokerPackage.passthru.sourceRevision == expectedRevision
     && cfg.operatorPackage.passthru.lockSha256 == expectedLockSha256
     && cfg.brokerPackage.passthru.lockSha256 == expectedLockSha256;
+  # The system owns the recipe, broker and fallback; the application owns its
+  # release history through the native root Nix profile.
+  nativeReleaseRecipe = pkgs.runCommand "grabowski-native-operator-recipe" {} ''
+    mkdir -p "$out/nixos/system/modules"
+    cp ${./grabowski-operator-package.nix} "$out/nixos/system/modules/grabowski-operator-package.nix"
+    cp ${./grabowski-nixos-integrity.py} "$out/nixos/system/modules/grabowski-nixos-integrity.py"
+    cp ${../../../scripts/grabowski_source_pin.py} "$out/grabowski_source_pin.py"
+    cat > "$out/default.nix" <<'EOF'
+    { operatorRecipe }: import operatorRecipe {
+      pkgs = import ${pkgs.path} { system = "${pkgs.stdenv.hostPlatform.system}"; config.allowUnfree = true; };
+    }
+    EOF
+  '';
+  nativeReleaseConfig = pkgs.writeText "grabowski-native-release-config.json" (builtins.toJSON {
+    base = "${cfg.operatorPackage}";
+    recipe = "${nativeReleaseRecipe}";
+    systemctl = "${pkgs.systemd}/bin/systemctl";
+    nix = "${config.nix.package}/bin/nix";
+    nix_env = "${config.nix.package}/bin/nix-env";
+    nix_store = "${config.nix.package}/bin/nix-store";
+    git = "${pkgs.git}/bin/git";
+    curl = "${pkgs.curl}/bin/curl";
+    systemd_run = "${pkgs.systemd}/bin/systemd-run";
+    ca_file = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
+    unit_authority = "${./grabowski-nixos-unit-authority.py}";
+    rebind = "${./grabowski-ingress-rebind.py}";
+    snapshot = "${./grabowski-client-snapshot-refresh.py}";
+    hygiene = "${./grabowski-worktree-hygiene.py}";
+    recovery = "${./grabowski-recovery-mcp-refresh.py}";
+    appReleaseRefresh = "${./grabowski-native-app-release-refresh.py}";
+  });
+  nativeReleaseRunner = pkgs.writeShellScript "grabowski-native-release" ''
+    exec ${pkgs.python3}/bin/python3 -I -B ${./grabowski-operator-release.py} ${nativeReleaseConfig} "$@"
+  '';
+  nativeReleaseGenerator = pkgs.writeShellScript "grabowski-native-release-generator" ''
+    exec ${nativeReleaseRunner} generator "$@"
+  '';
   # The root broker remains gated until real NixOS peer authorization and
   # private policy runtime acceptance. Evaluation is NOT activation approval.
   admit = cfg.enable && packagesPresent && releaseBound;
@@ -269,6 +306,42 @@ in
       };
     };
 
+    # No new service authority: PID 1 selects the application profile and the
+    # already-authorized rootbroker starts this fixed on-demand service.
+    systemd.generators."grabowski-native-release" = lib.mkIf admit "${nativeReleaseGenerator}";
+    systemd.services."grabowski-operator-release@" = lib.mkIf admit {
+      description = "Activate or roll back the native Grabowski application profile";
+      environment.SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
+      serviceConfig = {
+        Type = "oneshot";
+        User = "root";
+        Group = "root";
+        ExecStart = "${nativeReleaseRunner} %i";
+        ExecStopPost = "${nativeReleaseRunner} cleanup";
+        TimeoutStartSec = "infinity";
+        TimeoutStopSec = "infinity";
+        KillMode = "mixed";
+        UMask = "0077";
+        # Root owns native profile and manager transitions, not arbitrary
+        # persistent filesystem changes. The observer runs as alex and
+        # writes only its existing Grabowski state.
+        NoNewPrivileges = true;
+        PrivateTmp = true;
+        ProtectSystem = "strict";
+        ReadWritePaths = [
+          "/run"
+          "/nix/var/nix/profiles"
+          "/home/alex/.local/state/grabowski"
+        ];
+        ProtectKernelTunables = true;
+        ProtectKernelModules = true;
+        ProtectKernelLogs = true;
+        ProtectControlGroups = true;
+        CapabilityBoundingSet =
+          "~CAP_SYS_ADMIN CAP_SYS_MODULE CAP_SYS_RAWIO CAP_SYS_BOOT CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_TIME";
+      };
+    };
+
     # User manager is required for delegated user-systemd tasks, but must not
     # be a hard dependency that tears down the independent rootless operator
     # when the manager fails. Reinstate the manager after a bounded delay.
@@ -384,7 +457,7 @@ in
       description = "Bounded Grabowski completed-job archive retention";
       wants = [ "grabowski-operator.service" "user@1000.service" ];
       after = [ "grabowski-operator.service" "user@1000.service" ];
-      path = [ cfg.operatorPackage pkgs.systemd pkgs.coreutils ];
+      path = [ pkgs.systemd pkgs.coreutils ];
       serviceConfig = {
         Type = "oneshot";
         # The retention CLI uses exit 2 for audited partial completion when
@@ -395,8 +468,8 @@ in
         User = "alex";
         Group = "users";
         WorkingDirectory = "/home/alex";
-        ExecStartPre = "${cfg.operatorPackage}/bin/python3 -I -B ${cfg.operatorPackage}/share/grabowski/tools/maintain_runtime_state.py --provision-receipt-root";
-        ExecStart = "${cfg.operatorPackage}/bin/python3 -I -B ${cfg.operatorPackage}/share/grabowski/tools/maintain_runtime_state.py --periodic-apply --minimum-job-age-seconds 86400 --max-archive-jobs 128";
+        ExecStartPre = "${nativeReleaseRunner} active retention-provision";
+        ExecStart = "${nativeReleaseRunner} active retention";
         Environment = [
           "HOME=/home/alex"
           "XDG_RUNTIME_DIR=/run/user/1000"
@@ -438,13 +511,13 @@ in
         RequiresMountsFor = "/home/alex";
         ConditionPathExists = "/home/alex/.config/grabowski/ntfy-topic";
       };
-      path = [ cfg.operatorPackage pkgs.systemd pkgs.coreutils ];
+      path = [ pkgs.systemd pkgs.coreutils ];
       serviceConfig = {
         Type = "oneshot";
         User = "alex";
         Group = "users";
         WorkingDirectory = "/home/alex";
-        ExecStart = "${cfg.operatorPackage}/bin/python3 -I -B -m grabowski_ntfy_dispatch";
+        ExecStart = "${nativeReleaseRunner} active ntfy";
         Environment = [
           "HOME=/home/alex"
           "XDG_RUNTIME_DIR=/run/user/1000"
@@ -475,13 +548,13 @@ in
       description = "Bounded Grabowski worktree archival and cleanup";
       wants = [ "grabowski-operator.service" "network-online.target" ];
       after = [ "grabowski-operator.service" "network-online.target" ];
-      path = [ cfg.operatorPackage pkgs.git pkgs.gh pkgs.coreutils pkgs.findutils pkgs.systemd pkgs.openssh ];
+      path = [ pkgs.git pkgs.gh pkgs.coreutils pkgs.findutils pkgs.systemd pkgs.openssh ];
       serviceConfig = {
         Type = "oneshot";
         User = "alex";
         Group = "users";
         WorkingDirectory = "/home/alex";
-        ExecStart = "${cfg.operatorPackage}/bin/python3 -I -B ${./grabowski-worktree-hygiene.py} ${cfg.operatorPackage}/share/grabowski/tools/maintain_runtime_state.py";
+        ExecStart = "${nativeReleaseRunner} active hygiene";
         Environment = [
           "HOME=/home/alex"
           "XDG_RUNTIME_DIR=/run/user/1000"
@@ -516,6 +589,44 @@ in
       };
     };
 
+    # Take over the existing local user timer by name, never add a parallel
+    # scheduler. Its legacy home-local override must be retired on rollout
+    # after verifying that these packaged units are installed. The native
+    # bounded refresh covers active and historical tasks without resuming
+    # processes; runtime-retention already resets proven terminal failed units.
+    systemd.user.services."grabowski-running-task-reconcile" = lib.mkIf admit {
+      description = "Reconcile Grabowski tasks using the committed native release";
+      unitConfig.ConditionUser = "alex";
+      path = [ pkgs.systemd pkgs.coreutils pkgs.openssh ];
+      serviceConfig = {
+        Type = "oneshot";
+        WorkingDirectory = "/home/alex";
+        ExecStart = "${nativeReleaseRunner} active task-reconcile";
+        Environment = [
+          "HOME=/home/alex"
+          "XDG_RUNTIME_DIR=/run/user/1000"
+          "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus"
+          "PYTHONDONTWRITEBYTECODE=1"
+        ];
+        TimeoutStartSec = "150s";
+        UMask = "0077";
+        NoNewPrivileges = true;
+      };
+    };
+    systemd.user.timers."grabowski-running-task-reconcile" = lib.mkIf admit {
+      description = "Keep Grabowski task states and historical outcomes current";
+      unitConfig.ConditionUser = "alex";
+      wantedBy = [ "timers.target" ];
+      timerConfig = {
+        # One wall-clock cadence; Persistent catches missed calendar runs
+        # after user-manager startup/reexec without a second periodic trigger.
+        OnCalendar = "*-*-* *:0/5:00";
+        Persistent = true;
+        AccuracySec = "10s";
+        Unit = "grabowski-running-task-reconcile.service";
+      };
+    };
+
     # The NixOS system operator and user tunnel must keep their existing split.
     # Reuse the authenticated tools/list observer; do not substitute its
     # server-loopback receipt for a ChatGPT platform publication receipt.
@@ -527,7 +638,8 @@ in
         Type = "oneshot";
         WorkingDirectory = "/home/alex";
         ExecStartPre = mcpListenerReady;
-        ExecStart = "${cfg.operatorPackage}/bin/python3 -I -B ${./grabowski-client-snapshot-refresh.py} --expected-release-id ${cfg.releaseId} --runtime-manifest ${cfg.operatorPackage}/share/grabowski/nixos-integrity-manifest.json";
+        ExecStart = "${nativeReleaseRunner} active snapshot";
+        SuccessExitStatus = "75"; # EX_TEMPFAIL: explicit trial deferral, no work done.
         Environment = [
           "HOME=/home/alex"
           "XDG_RUNTIME_DIR=/run/user/1000"
@@ -559,13 +671,13 @@ in
       # RepoGround's fleet publisher uses #!/usr/bin/env bash; without bash
       # in this system service PATH the inventory probe exits 127 and
       # historical nonmember merge follow-ups are retried indefinitely.
-      path = [ cfg.operatorPackage pkgs.bash pkgs.git pkgs.openssh pkgs.systemd ];
+      path = [ pkgs.bash pkgs.git pkgs.openssh pkgs.systemd ];
       serviceConfig = {
         Type = "oneshot";
         User = "alex";
         Group = "users";
         WorkingDirectory = "/home/alex";
-        ExecStart = "${cfg.operatorPackage}/bin/python3 -I -B -m grabowski_repoground_post_merge --reconcile-audit-followups --reconcile-lookback-seconds 25200";
+        ExecStart = "${nativeReleaseRunner} active repoground";
         Environment = [
           "HOME=/home/alex"
           "XDG_RUNTIME_DIR=/run/user/1000"
@@ -618,9 +730,12 @@ in
         Group = "users";
         WorkingDirectory = "/home/alex";
         ExecStartPre = mcpListenerReady;
-        ExecStart = "${cfg.operatorPackage}/bin/python3 -I -B -m grabowski_bureau_runtime_refresh_reconcile";
+        ExecStart = "${nativeReleaseRunner} active bureau";
+        SuccessExitStatus = "75"; # EX_TEMPFAIL: explicit trial deferral, no work done.
         Environment = [
           "HOME=/home/alex"
+          "XDG_RUNTIME_DIR=/run/user/1000"
+          "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus"
           "XDG_CACHE_HOME=/var/cache/grabowski-bureau-refresh"
           "GH_PROMPT_DISABLED=1"
           "GH_NO_UPDATE_NOTIFIER=1"
@@ -652,6 +767,47 @@ in
       };
     };
 
+    # One native timer, using the existing convergence operation and its
+    # durable task identity. No release queue or privileged command here.
+    systemd.services."grabowski-native-app-release-refresh" = lib.mkIf admit {
+      description = "Converge the native Grabowski application profile to protected main";
+      after = [ "grabowski-operator.service" ];
+      unitConfig = {
+        Requisite = "grabowski-operator.service";
+        RequiresMountsFor = "/home/alex";
+        ConditionPathExists = [
+          "!/var/lib/grabowski/operator-blockade/operator-kill-switch"
+          "!/home/alex/.local/state/grabowski/operator-kill-switch"
+        ];
+      };
+      serviceConfig = {
+        Type = "oneshot";
+        User = "alex";
+        Group = "users";
+        WorkingDirectory = "/home/alex";
+        ExecStartPre = mcpListenerReady;
+        ExecStart = "${nativeReleaseRunner} active app-release";
+        SuccessExitStatus = "75"; # EX_TEMPFAIL: explicit pending/deferred, not release success.
+        TimeoutStartSec = "12min";
+        NoNewPrivileges = true;
+        PrivateTmp = true;
+        ProtectHome = "read-only";
+        ProtectSystem = "strict";
+        RestrictAddressFamilies = [ "AF_UNIX" "AF_INET" "AF_INET6" ];
+        UMask = "0077";
+      };
+    };
+    systemd.timers."grabowski-native-app-release-refresh" = lib.mkIf admit {
+      description = "Periodically converge the native Grabowski application release";
+      wantedBy = [ "timers.target" ];
+      timerConfig = {
+        OnActiveSec = "2min";
+        OnUnitInactiveSec = "5min";
+        AccuracySec = "15s";
+        Unit = "grabowski-native-app-release-refresh.service";
+      };
+    };
+
     # The root-only Restic proof is insufficient without the operator-owned
     # source marker and canonical Rootbroker publication.  Use the established
     # complete MCP workflow inside the running trusted operator MainPID.
@@ -665,7 +821,8 @@ in
         Group = "users";
         WorkingDirectory = "/";
         ExecStartPre = mcpListenerReady;
-        ExecStart = "${cfg.operatorPackage}/bin/python3 -I -B ${./grabowski-recovery-mcp-refresh.py}";
+        ExecStart = "${nativeReleaseRunner} active recovery";
+        SuccessExitStatus = "75"; # EX_TEMPFAIL: explicit trial deferral, no work done.
         Environment = [ "HOME=/home/alex" "PYTHONDONTWRITEBYTECODE=1" ];
         TimeoutStartSec = "100min";
         NoNewPrivileges = true;

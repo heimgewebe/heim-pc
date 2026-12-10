@@ -135,6 +135,30 @@
         "watch",
         "--dry-run"
       ],
+      "diagnosticToolkit": {
+        "runbook": "${HOME}/repos/heim-pc/runbooks/diagnostic-toolkit.md",
+        "profilingRunbook": "${HOME}/repos/heim-pc/runbooks/diagnostic-profiling.md",
+        "observedInventory": "${HOME}/.local/state/heim-pc/inventory/nixos-program-inventory.v1.json",
+        "evidencePaths": {
+          "memoryLatest": "/var/lib/heim-pc/memory-pressure/latest.json",
+          "memoryHistory": "/var/lib/heim-pc/memory-pressure/history.jsonl",
+          "incidents": "/var/lib/heim-pc/incidents/incidents.json",
+          "smartdDirectory": "/var/log/heim-pc-smartd"
+        },
+        "availabilityProbeArgvPrefix": [
+          "python3",
+          "-c",
+          "import json, shutil, sys; print(json.dumps({name: shutil.which(name) for name in sys.argv[1:]}))"
+        ],
+        "profilingArgvPrefix": [
+          "nix",
+          "develop",
+          "--offline",
+          "--no-write-lock-file",
+          "${HOME}/repos/heim-pc#diagnostics",
+          "--command"
+        ]
+      },
       "policyResolution": "read_at_execution_time",
       "cloudOrMeteredUseAuthorizedByLocator": false,
       "doesNotEstablish": [

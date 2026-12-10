@@ -328,8 +328,7 @@ def prepare_approved_promotion_dispatch(
         "build-receipt.json": build, "authority.json": authority,
         "plan.json": plan, "staging-receipt.json": staging,
     }, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    argv = [
-        *prefix, "execute-persistent-promotion",
+    binding = [
         "--request-id", promotion_id,
         "--expected-build-receipt-sha256", build_digest,
         "--expected-authority-sha256", expected_authority_sha256,
@@ -338,13 +337,18 @@ def prepare_approved_promotion_dispatch(
         "--expected-source-artifact-sha256", expected_source_artifact_sha256,
         "--expected-staging-receipt-sha256", expected_staging_receipt_sha256,
         "--expected-observed-boot-id", boot_id,
-        "--request-bundle-json", bundle,
     ]
+    argv = [*prefix, "execute-persistent-promotion", *binding, "--request-bundle-json", bundle]
+    # The same manager name may be reused only after native collection.
+    # This command reads the original root-owned result, never replays it.
+    readback_argv = [*prefix, "read-promotion-receipt", *binding]
     _check_broker_bounds(argv)
+    _check_broker_bounds(readback_argv)
     if executor._read_boot_id() != boot_id:
         raise provenance.ProvenanceError("boot identity changed during preparation")
     return {
         "request_id": promotion_id, "unit": unit, "argv": argv,
+        "readback_argv": readback_argv,
         "cwd": "/", "timeout_seconds": BROKER_TIMEOUT_SECONDS,
         "plan_sha256": plan_digest, "observation_sha256": expected_observation_sha256,
         "preflight_boot_id": boot_id,

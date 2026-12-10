@@ -17,8 +17,12 @@ records and 128 kernel OOM victim records per scan are considered; the newest
 512 distinct events are retained together (2 MiB hard file bound). Journal
 retention, clock changes, burst truncation and unavailable memory history
 limit coverage. An absent event is not proof of no failure.
-The failed unit invocation ID is optional: never substitute the manager's
-invocation ID. Samples are explicitly preceding observations, not causal proof.
+The failed unit invocation ID is optional. Read `INVOCATION_ID` only from
+validated system-manager failure records and `USER_INVOCATION_ID` only from
+validated user-manager failure records. Never substitute the emitting
+manager's invocation ID or the other scope's field. Existing retained records
+are not rewritten solely to populate missing IDs. Samples are explicitly
+preceding observations, not causal proof.
 
 The service is enabled only on the Seagate production profile with Grabowski.
 After coordinated rollout: check timer and service, read the output as the

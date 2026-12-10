@@ -59,6 +59,22 @@ class ManagedBuildTests(unittest.TestCase):
         self.docker_executable_patch.start()
         self.addCleanup(self.docker_executable_patch.stop)
 
+    def test_native_nixos_system_profile_is_a_managed_executable_search_path(self) -> None:
+        native = "/run/current-system/sw/bin"
+
+        def native_only(name, *, path):
+            self.assertEqual(name, "cargo")
+            return f"{native}/cargo" if native in path.split(os.pathsep) else None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(managed_build.shutil, "which", side_effect=native_only):
+                self.assertEqual(
+                    managed_build._normalized_command(
+                        ["cargo", "check"], policy=self.policy, home=Path(tmp),
+                    ),
+                    [f"{native}/cargo", "check"],
+                )
+
     def make_git_repo(self, root: Path) -> Path:
         repo = root / "repo"
         repo.mkdir()

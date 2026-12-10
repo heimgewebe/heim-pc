@@ -11,7 +11,7 @@ let
     ];
   });
 in {
-  imports = [ ./google-drive.nix ];
+  imports = [ ./google-drive.nix ./ipad-virtual-monitor.nix ];
   options.heimPc.desktop.enable = lib.mkEnableOption "KDE Plasma/Wayland workstation profile";
   config = lib.mkIf cfg.enable {
     services.xserver.enable = true;
@@ -99,12 +99,12 @@ in {
     networking.firewall.interfaces."tailscale0".allowedTCPPorts =
       lib.optionals config.services.tailscale.enable [ 3389 ];
 
-    # Root RustDesk 1.5.1 owns its one Wayland UID1000 --server child.
+    # Root RustDesk owns its one Wayland UID1000 --server child.
     # The AppImage is hash-verified, with the native PipeWire/GStreamer
     # plugin set, safe AppRun hook, NixOS loginctl and a limited UID drop.
     # The old per-user rustdesk-session.service must not be enabled.
     systemd.services.rustdesk-host = {
-      description = "RustDesk 1.5.1 host helper for KDE Wayland";
+      description = "RustDesk 1.5.4 host helper for KDE Wayland";
       wantedBy = [ "multi-user.target" ];
       conflicts = [ "rustdesk-host-test.service" ];
       after = [ "network.target" ];
@@ -123,7 +123,7 @@ in {
     systemd.user.services.rustdesk-screen-grant-sync = {
       description = "Keep RustDesk ScreenCast grant aligned to KDE Wayland outputs";
       # kscreen-doctor is launched by QProcess and systemd's user PATH is minimal.
-      path = [ pkgs.kdePackages.kscreen ];
+      path = [ pkgs.kdePackages.libkscreen ];
       wantedBy = [ "graphical-session.target" ];
       after = [ "plasma-kwin_wayland.service" ];
       partOf = [ "graphical-session.target" ];

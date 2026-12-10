@@ -1,4 +1,4 @@
-/* RustDesk 1.5.1: share a KDE ScreenCast grant, not the same PipeWire
+/* RustDesk: share a KDE ScreenCast grant, not the same PipeWire
  * socket between independent GStreamer pipelines. Keep AppRun's unsafe
  * execvp interposer disabled; intercept only GstPipeWireSrc.fd when enabled.
  * Exact behavior verified in the two-monitor capture probe on 2026-11-07.

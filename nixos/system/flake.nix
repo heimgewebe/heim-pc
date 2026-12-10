@@ -7,9 +7,9 @@
       url = "github:microvm-nix/microvm.nix";
       inputs.nixpkgs.follows = "nixpkgs";
     };
-    nixer.url = "github:heimgewebe/nixer/b229f81de906cc28b3e9cf8d29bf757232b6ed97";
+    nixer.url = "github:heimgewebe/nixer/6775fa537c3add8a1006d9269429011f685d46da";
     nabu = {
-      url = "github:heimgewebe/nabu/def030b340534519fdb5e923422565cb677ab726";
+      url = "github:heimgewebe/nabu/796a41b5c909a714a6e7d52a34a9d9cc720d803e";
       flake = false;
     };
   };
@@ -463,7 +463,7 @@
                   packageOnly = true;
                 };
                 releaseId =
-                  "51ace077-nixos-lock264e747ad05a-contract68f334e7af2d";
+                  "8b0da12f-nixos-lock264e747ad05a-contractdadc962e1a1c";
               };
             })
           ];
@@ -589,8 +589,8 @@
               inherit pkgs;
               packageOnly = true;
             };
-            release = "51ace077-nixos-lock264e747ad05a-contract68f334e7af2d";
-            revision = "51ace07752e57119020314e64a857509e7bc0235";
+            release = "8b0da12f-nixos-lock264e747ad05a-contractdadc962e1a1c";
+            revision = "8b0da12f3431aa9019aebec51adf60e5b9ed2de8";
             lockSha256 = "264e747ad05a536e9ca7639c6cba5a45636b93df0fe3153b4ae040ec14d456e3";
           in
           assert operator.passthru.releaseId == release && broker.passthru.releaseId == release;
@@ -1114,7 +1114,7 @@ PY
           assert cfg.heimPc.grabowskiProduction.operatorPackage.outPath == originalOperator.outPath;
           assert cfg.heimPc.grabowskiProduction.brokerPackage.outPath == originalBroker.outPath;
           assert cfg.heimPc.grabowskiProduction.releaseId ==
-            "51ace077-nixos-lock264e747ad05a-contract68f334e7af2d";
+            "8b0da12f-nixos-lock264e747ad05a-contractdadc962e1a1c";
           assert cfg.system.configurationRevision == sourceRevision;
           assert cfg.system.switch.enable;
           assert cfg.fileSystems."/".device == "/dev/disk/by-label/NIXOS_STAGE0_ROOT";
@@ -1182,7 +1182,7 @@ PY
         # operator/broker artifacts fail before enabling either service.
         grabowski-production-unit-contract =
           let
-            release = "51ace077-nixos-lock264e747ad05a-contract68f334e7af2d";
+            release = "8b0da12f-nixos-lock264e747ad05a-contractdadc962e1a1c";
             inactive = self.nixosConfigurations.heim-pc-seagate-primary-candidate.config;
             candidatePkgs = self.nixosConfigurations.heim-pc-seagate-grabowski-headless-candidate.pkgs;
             pinnedOperator = import ./modules/grabowski-operator-package.nix { pkgs = candidatePkgs; };
@@ -1230,7 +1230,7 @@ PY
           assert !inactive.heimPc.grabowskiProduction.enable;
           assert inactive.heimPc.grabowskiProduction.operatorPackage == null;
           assert inactive.heimPc.grabowskiProduction.brokerPackage.passthru.sourceRevision
-            == "51ace07752e57119020314e64a857509e7bc0235";
+            == "8b0da12f3431aa9019aebec51adf60e5b9ed2de8";
           assert !(builtins.tryEval noPackages.system.build.toplevel.drvPath).success;
           assert !(builtins.tryEval wrongOperator.system.build.toplevel.drvPath).success;
           assert !(builtins.tryEval wrongBroker.system.build.toplevel.drvPath).success;
@@ -1241,15 +1241,30 @@ PY
           assert !(builtins.hasAttr "grabowski-runtime-retention" inactive.systemd.timers);
           assert !(builtins.hasAttr "grabowski-bureau-runtime-refresh" inactive.systemd.services);
           assert !(builtins.hasAttr "grabowski-bureau-runtime-refresh" inactive.systemd.timers);
+          assert !(builtins.hasAttr "grabowski-native-release" inactive.systemd.generators);
+          assert builtins.hasAttr "grabowski-native-release" proof.systemd.generators;
+          assert proof.systemd.services."grabowski-operator-release@".serviceConfig.User == "root";
+          assert proof.systemd.services."grabowski-operator-release@".serviceConfig.Type == "oneshot";
+          assert proof.systemd.services."grabowski-operator-release@".serviceConfig.TimeoutStopSec == "infinity";
+          assert proof.systemd.services."grabowski-operator-release@".serviceConfig.NoNewPrivileges;
+          assert proof.systemd.services."grabowski-operator-release@".serviceConfig.PrivateTmp;
+          assert proof.systemd.services."grabowski-operator-release@".serviceConfig.ProtectSystem == "strict";
+          assert proof.systemd.services."grabowski-operator-release@".serviceConfig.ReadWritePaths == [
+            "/run"
+            "/nix/var/nix/profiles"
+            "/home/alex/.local/state/grabowski"
+          ];
+          assert proof.systemd.services."grabowski-operator-release@".wantedBy == [ ];
           assert refresh.User == "alex" && refresh.Group == "users";
           assert refresh.Type == "oneshot" && refresh.NoNewPrivileges;
+          assert builtins.elem "XDG_RUNTIME_DIR=/run/user/1000" refresh.Environment;
+          assert builtins.elem "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus" refresh.Environment;
           assert refresh.ProtectHome == "read-only" && refresh.ProtectSystem == "strict";
           assert refresh.ReadWritePaths == [
             "/home/alex/.local/state/grabowski"
             "/home/alex/.local/state/bureau"
           ];
-          assert refresh.ExecStart ==
-            "${pinnedOperator}/bin/python3 -I -B -m grabowski_bureau_runtime_refresh_reconcile";
+          assert builtins.match "/nix/store/[0-9a-z]{32}-grabowski-native-release active bureau" refresh.ExecStart != null;
           assert refreshUnit.unitConfig.RequiresMountsFor == "/home/alex";
           assert refreshUnit.unitConfig.Requisite == "grabowski-operator.service";
           assert refreshUnit.unitConfig.ConditionPathExists == [
@@ -1271,8 +1286,7 @@ PY
           assert ntfyRetry.Type == "oneshot" && ntfyRetry.NoNewPrivileges;
           assert ntfyRetry.ProtectHome == "read-only" && ntfyRetry.ProtectSystem == "strict";
           assert ntfyRetry.ReadWritePaths == [ "/home/alex/.local/state/grabowski" ];
-          assert ntfyRetry.ExecStart ==
-            "${pinnedOperator}/bin/python3 -I -B -m grabowski_ntfy_dispatch";
+          assert builtins.match "/nix/store/[0-9a-z]{32}-grabowski-native-release active ntfy" ntfyRetry.ExecStart != null;
           assert ntfyRetryUnit.unitConfig.RequiresMountsFor == "/home/alex";
           assert ntfyRetryUnit.unitConfig.ConditionPathExists == "/home/alex/.config/grabowski/ntfy-topic";
           assert ntfyRetryUnit.wantedBy == [ ];
@@ -1285,10 +1299,8 @@ PY
           assert retention.SuccessExitStatus == "2";
           assert retention.ProtectHome == "read-only" && retention.ProtectSystem == "strict";
           assert retention.ReadWritePaths == [ "-/home/alex/.local/state/grabowski" ];
-          assert retention.ExecStartPre ==
-            "${pinnedOperator}/bin/python3 -I -B ${pinnedOperator}/share/grabowski/tools/maintain_runtime_state.py --provision-receipt-root";
-          assert retention.ExecStart ==
-            "${pinnedOperator}/bin/python3 -I -B ${pinnedOperator}/share/grabowski/tools/maintain_runtime_state.py --periodic-apply --minimum-job-age-seconds 86400 --max-archive-jobs 128";
+          assert builtins.match "/nix/store/[0-9a-z]{32}-grabowski-native-release active retention-provision" retention.ExecStartPre != null;
+          assert builtins.match "/nix/store/[0-9a-z]{32}-grabowski-native-release active retention" retention.ExecStart != null;
           assert builtins.elem "grabowski-operator.service" retentionUnit.after;
           assert builtins.elem "user@1000.service" retentionUnit.after;
           assert retentionTimer.wantedBy == [ "timers.target" ];
@@ -1395,6 +1407,7 @@ PY
           assert !(builtins.elem "grabowski" proof.users.users.alex.extraGroups);
           assert builtins.elem "grabowski" operator.SupplementaryGroups;
           pkgs.runCommand "heim-pc-grabowski-production-unit-contract" {} ''
+            test -x ${proof.systemd.generators."grabowski-native-release"}
             mkdir -p "$out"
           '';
 
@@ -1454,7 +1467,6 @@ PY
           assert !cfg.boot.loader.limine.secureBoot.autoGenerateKeys;
           assert !cfg.boot.loader.limine.secureBoot.autoEnrollKeys.enable;
           assert !cfg.boot.loader.efi.canTouchEfiVariables;
-          assert cfg.boot.initrd.systemd.enable;
           assert cfg.boot.initrd.luks.devices == {};
           assert (builtins.filter (arg: nixpkgs.lib.hasPrefix "rd.luks." arg)
             cfg.boot.kernelParams) == expectedArgs;

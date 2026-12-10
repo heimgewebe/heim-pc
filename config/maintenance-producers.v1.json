@@ -16,8 +16,8 @@
       "max_age_seconds": 600,
       "owner_component": "grabowski",
       "success_evidence": "systemd-service-result",
-      "timer_unit": "grabowski-reconcile-tasks.timer",
-      "unit": "grabowski-reconcile-tasks.service"
+      "timer_unit": "grabowski-running-task-reconcile.timer",
+      "unit": "grabowski-running-task-reconcile.service"
     },
     {
       "evidence_paths": [],

@@ -348,6 +348,11 @@ class ApprovedPromotionDispatchTests(unittest.TestCase):
         result = self.prepare()
         argv = result["argv"]
         self.assertEqual("execute-persistent-promotion", argv[argv.index("--")+2])
+        expected_readback = argv[:argv.index("--request-bundle-json")]
+        expected_readback[expected_readback.index("execute-persistent-promotion")] = "read-promotion-receipt"
+        self.assertEqual(expected_readback, result["readback_argv"])
+        self.assertNotIn("--request-bundle-json", result["readback_argv"])
+
         self.assertEqual(str(Path(self.f.CLOSURE)/"sw/bin/systemd-run"), argv[0])
         bundle = json.loads(argv[argv.index("--request-bundle-json")+1])
         self.assertEqual(self.staging, bundle["staging-receipt.json"])

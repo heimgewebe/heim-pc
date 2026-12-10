@@ -1,5 +1,8 @@
 # Netdata: lokale maschinenlesbare Heim-PC-Diagnose
 
+For native Linux diagnosis beyond Netdata, resolve `host.diagnostics` and use its
+`resolved_locator.diagnosticToolkit` links; see [diagnostic toolkit](diagnostic-toolkit.md).
+
 Netdata is the existing host time-series collector. The Heim-PC dashboard
 remains the authority for Git, Bureau and operator context. There is no
 second metrics database or new remote listener.
