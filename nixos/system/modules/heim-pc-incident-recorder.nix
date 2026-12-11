@@ -1,6 +1,12 @@
 { config, lib, pkgs, ... }:
 {
   config = lib.mkIf config.heimPc.grabowskiProduction.enable {
+    # As with memory-pressure evidence, keep the rootbroker group service-only.
+    # The named-user ACL permits reading bounded incident summaries, not writing.
+    systemd.tmpfiles.rules = [
+      "d /var/lib/heim-pc/incidents 0750 root grabowski -"
+      "a+ /var/lib/heim-pc/incidents - - - - u:alex:r-x,d:u:alex:r--"
+    ];
     systemd.services.heim-pc-incident-recorder = {
       description = "Preserve bounded systemd failure context";
       serviceConfig = {

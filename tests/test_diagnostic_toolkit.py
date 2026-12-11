@@ -47,7 +47,9 @@ def recorder(profile):
         "mode = if s == null then null else s.serviceConfig.StateDirectoryMode; "
         "exec = if s == null then null else s.serviceConfig.ExecStart; "
         "period = if t == null then null else t.timerConfig.OnUnitActiveSec; "
-        "enabled = if t == null then false else builtins.elem \"timers.target\" t.wantedBy; }"
+        "enabled = if t == null then false else builtins.elem \"timers.target\" t.wantedBy; "
+        "tmpfiles = c.systemd.tmpfiles.rules; "
+        "operatorOnly = !(builtins.elem \"grabowski\" c.users.users.alex.extraGroups); }"
     )
     result = subprocess.run(
         [
@@ -115,10 +117,20 @@ class DiagnosticToolkitTest(unittest.TestCase):
         self.assertEqual(actual["mode"], "0750")
         self.assertEqual(actual["period"], "30s")
         self.assertIn(" --operator-readable", actual["exec"])
+        self.assertTrue(actual["operatorOnly"])
+        for directory in ("memory-pressure", "incidents"):
+            path = f"/var/lib/heim-pc/{directory}"
+            self.assertIn(f"d {path} 0750 root grabowski -", actual["tmpfiles"])
+            self.assertIn(f"a+ {path} - - - - u:alex:r-x,d:u:alex:r--", actual["tmpfiles"])
 
     def test_vm_does_not_inherit_memory_recorder(self):
         actual = recorder(VM)
         self.assertFalse(actual["service"] or actual["timer"])
+        self.assertFalse(any(
+            f"/var/lib/heim-pc/{directory}" in rule
+            for directory in ("memory-pressure", "incidents")
+            for rule in actual["tmpfiles"]
+        ))
 
     def test_native_smart_export_is_bounded_and_operator_read_only(self):
         actual = smart_export(PHYSICAL)
