@@ -120,9 +120,14 @@ boot ID and the observed NixOS system closure when available, for correlation
 with existing journals and Netdata history.
 In the Grabowski profile only, the root-owned directory is group-readable
 (0750) and atomic completed JSON files are 0640 for the existing Grabowski
-group. No new group membership, write access, or process authority is granted.
+group. Ordinary systemd-user tasks run as `alex` without that privileged
+broker group. Native tmpfiles grants `alex` read/search on this evidence
+directory and a default read-only ACL inherited by each atomic replacement.
+All processes of that local UID can read these bounded diagnostic files;
+no new group membership, write access, or broker/process authority is granted.
 The files are `/var/lib/heim-pc/memory-pressure/latest.json` and
-`history.jsonl`. No command lines, environment, raw logs or dumps are copied.
+`history.jsonl`. Existing files receive the inherited ACL at the next natural
+recorder write; verify the new samples rather than mutating old files. No command lines, environment, raw logs or dumps are copied.
 The existing top 30 Cgroup rows also preserve a bounded memory.stat
 breakdown: anonymous memory, file cache, kernel memory, reclaimable and
 unreclaimable slab, inactive file pages and shared memory. These kernel
@@ -137,7 +142,9 @@ samples larger; the sample interval and both limits stay unchanged.
 
 Treat missing data or incomplete observations as unknown, not healthy.
 After a coordinated rollout, verify the timer is active, the last two samples
-advance, and the actual operator can read but cannot write them.
+advance, and a normal systemd-user Grabowski task can read but cannot write
+the directory or files. Verify it still has no `grabowski` supplementary group
+or access to the privileged broker socket.
 The independent passive observer is not the mutation-capable memory guard.
 
 ## Verification

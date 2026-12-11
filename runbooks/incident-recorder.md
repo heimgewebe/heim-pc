@@ -9,7 +9,11 @@ event-time process snapshot. No service is restarted, no raw messages or command
 lines are retained, and no new listener or MCP endpoint is introduced.
 
 Read `/var/lib/heim-pc/incidents/incidents.json` through the existing operator
-read path (root:grabowski, directory 0750, file 0640). Inspect `last_scan`,
+read path (root:grabowski, directory 0750, file 0640). The native tmpfiles
+ACL grants the local `alex` UID read/search on this evidence directory and
+read-only access to atomically replaced summaries. No broker group membership
+or write permission is granted; the next natural recorder run provides the
+new file after rollout. Inspect `last_scan`,
 `last_gap`, `gap_count` and `evicted_events` before using the results.
 The first scan covers the last ten minutes; later scans overlap by one minute
 and catch up at most one day. The newest 128 matching systemd manager failure
