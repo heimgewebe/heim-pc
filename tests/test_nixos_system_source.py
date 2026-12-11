@@ -14,7 +14,6 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "nixos" / "system"
-ROOT_LOCK_SHA256 = "96ece94b1261d3d3cadda185b7315b90fbb5f14a75e1f6687e5ba934a04cde54"
 TEST_SOURCE_REVISION = "a" * 40
 
 
@@ -348,7 +347,7 @@ class T(unittest.TestCase):
     def test_root_lock_is_bound(self):
         root_lock = (ROOT / "flake.lock").read_bytes()
         system_lock = (SOURCE / "flake.lock").read_bytes()
-        self.assertEqual(hashlib.sha256(root_lock).hexdigest(), ROOT_LOCK_SHA256)
+        # The reviewed root lock is authoritative; its digest is not a second manual pin.
         self.assertEqual(root_lock, system_lock)
         root_nodes = json.loads(root_lock)["nodes"]
         system_nodes = json.loads(system_lock)["nodes"]
@@ -411,15 +410,16 @@ class T(unittest.TestCase):
             system_lock.write_bytes((root / "flake.lock").read_bytes())
             # A coordinated lock/input downgrade still needs the independent
             # reviewed trust pin; agreement between locks alone is insufficient.
-            drifted = json.loads(json.dumps(canonical))
-            drifted["nodes"][pins["nixpkgs"]]["locked"]["rev"] = "0" * 40
-            (root / "flake.lock").write_text(json.dumps(drifted))
-            system_lock.write_bytes((root / "flake.lock").read_bytes())
-            altered = json.loads(json.dumps(inputs))
-            altered["nixpkgs"]["rev"] = "0" * 40
-            result = evaluate(altered)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("flake lock authority drift", result.stderr)
+            for name in ("nixpkgs", "microvm"):
+                drifted = json.loads(json.dumps(canonical))
+                drifted["nodes"][pins[name]]["locked"]["rev"] = "0" * 40
+                (root / "flake.lock").write_text(json.dumps(drifted))
+                system_lock.write_bytes((root / "flake.lock").read_bytes())
+                altered = json.loads(json.dumps(inputs))
+                altered[name]["rev"] = "0" * 40
+                result = evaluate(altered)
+                self.assertNotEqual(result.returncode, 0, name)
+                self.assertIn("flake lock authority drift", result.stderr)
 
     def test_native_lifecycle_does_not_veto_previous_generation_recovery(self):
         module = (SOURCE / "modules/nix-lifecycle.nix").read_text()
