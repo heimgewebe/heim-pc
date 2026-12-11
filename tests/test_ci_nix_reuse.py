@@ -154,6 +154,37 @@ class ExactMergeGroupReuseTests(unittest.TestCase):
                 jobs["jobs"][2]["conclusion"] = conclusion
                 self.assertEqual("reuse=false", self.select(runs, jobs)[0])
 
+    def test_microvm_eval_preserves_existing_step_and_fails_closed(self):
+        workflow = (ROOT / ".github/workflows/heim-pc-nix.yml").read_text()
+        step = workflow.split("- name: Evaluate live trust and lifecycle contracts\n", 1)[1]
+        step = step.split("\n      - name:", 1)[0]
+        self.assertIn("needs.detect.result != 'success'", step)
+        self.assertIn("needs.detect.outputs.control_changed != 'false'", step)
+        self.assertIn("needs.detect.outputs.nix_changed != 'false'", step)
+        script = textwrap.dedent(step.split("        run: |\n", 1)[1])
+        for evaluate, fail in (("false", False), ("true", False), ("true", True), ("", False)):
+            with self.subTest(evaluate=evaluate, fail=fail):
+                result = subprocess.run(
+                    ["bash", "-eu", "-o", "pipefail", "-c",
+                     'nix() { printf "%s\\n" "$*"; '
+                     'if test "$FAIL_MICROVM" = yes && [[ "$*" == *agent-microvm.drvPath* ]]; '
+                     'then return 19; fi; }\n' + script],
+                    env=dict(os.environ, EVALUATE_MICROVM=evaluate,
+                             FAIL_MICROVM="yes" if fail else "no"),
+                    text=True, capture_output=True, check=False,
+                )
+                calls = result.stdout.splitlines()
+                self.assertEqual(19 if fail else 0, result.returncode, result.stderr)
+                self.assertEqual(2 if evaluate == "false" else 3, len(calls))
+                self.assertIn("supply-chain-trust.drvPath", calls[0])
+                self.assertIn("nix-lifecycle-contract.drvPath", calls[1])
+                if evaluate != "false":
+                    self.assertIn("eval --no-update-lock-file", calls[2])
+                    self.assertIn("p.agent-microvm.drvPath", calls[2])
+                    self.assertIn("p.agent-vsock-proof-microvm.drvPath", calls[2])
+                    self.assertIn(".#packages.x86_64-linux", calls[2])
+                    self.assertNotIn("build", calls[2])
+
     def test_fresh_checks_and_conservative_build_condition_remain(self):
         workflow = (ROOT / ".github/workflows/heim-pc-nix.yml").read_text()
         live = workflow.split("  live-system:\n", 1)[1]

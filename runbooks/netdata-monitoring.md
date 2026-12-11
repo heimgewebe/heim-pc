@@ -130,4 +130,22 @@ Acceptance:
   A recently started daemon cannot establish 14 days of real history.
   Do not interpret an unreadable cache directory as zero DB size.
 
+## Collector cost control
+
+The production profile disables the unused NetFlow/sFlow receiver after
+retained packet/byte/flow counters showed no ingestion (missing history
+buckets are not evidence of zero traffic). Apps and debugfs collectors use
+a six-second interval; the global two-second interval, cgroup selection,
+retention and five-minute thermal alarm contract are unchanged. This is a
+configuration candidate until observed on the actual activated generation.
+After the coordinated Day2 rollout, confirm the NetFlow UDP listeners are
+absent and the apps/Tctl series report the intended interval. Compare the
+same 20-second cgroup CPU delta and longer native self-metrics with the
+pre-change sample, reporting boot, load and memory separately. Verify
+finite thermal history (at least 24 of 30 five-minute buckets, newest
+within 30 seconds), native doctor/snapshot, watcher dry-run and actual
+Podman cgroup coverage. If a collector ignores the interval or a required
+series/alert is degraded, correct or revert only this configuration; do
+not suppress an alarm or change the global interval to manufacture savings.
+
 No other monitoring stack is required.
