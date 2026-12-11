@@ -104,6 +104,27 @@ Für App-Daten müssen vor einem Restore die zuständigen Export-/Restore-Belege
 die tatsächlich gesicherten Datenpfade und passende DB-/Imageversionen lokal
 neu geprüft werden. Exporte allein ersetzen keinen erfolgreichen Restore.
 
+Familiengewebe auf Commonserver erhält die separate, fehlerisolierte native
+Sicherungseinheit `heim-pc-familiengewebe-backup.service` mit einem eigenen
+systemd-Timer. Beide Backup-Timer verwenden dieselbe zweimal tägliche
+persistente Zeitplan-Definition. Der entfernte Backup-Termin bleibt damit
+auch auslösbar, wenn die lokale Vollsicherung noch läuft; Restics
+Repository-Lock koordiniert exklusive Operationen. Die Sicherung nutzt
+dasselbe verschlüsselte Repository und die vorhandene SSH-Identität von alex;
+kein zusätzlicher Schlüssel oder eigener Scheduler. Der PostgreSQL-Custom-Dump
+und die Recovery-Konfiguration werden direkt gestreamt, ohne lokale
+Klartextdatei. Beide Snapshots tragen den beobachteten Git-Stand sowie
+dieselbe native systemd-Invocation-ID. Ein Quellfehler oder erkennbarer
+Releasewechsel lässt die Einheit fehlschlagen; einzelne vorhandene Snapshots
+sind dann kein vollständiges Sicherungspaar. Die NixOS-Retention bleibt
+unverändert. Ist der Heim-PC ausgeschaltet, kann diese Sicherung nicht laufen;
+der persistente Familiengewebe-Timer holt einen verpassten Termin beim Start
+nach. Nur der entfernte Sicherungsdienst wartet dabei auf Netzwerkstart und den
+vorhandenen Tailnet-Daemon; die lokale Sicherung bleibt unabhängig. Die
+Startreihenfolge allein garantiert keine Erreichbarkeit von Commonserver.
+Der Dienst ersetzt nicht den Nachweis, dass Medium und Recovery-Schlüssel
+ohne den Heim-PC zugänglich sind und ein echter Restore gelingt.
+
 **ntfy auf Heimberry ist ausdrücklich nicht vom Heim-PC-Restic gesichert.**
 Seine Konfiguration und Wiederherstellung müssen beim separaten Heimberry-Host geprüft werden.
 
