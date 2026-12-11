@@ -11,6 +11,15 @@ let
       // { expected_default_interface = wiredInterface; }
     )
   );
+  ethernetDropProbe = ../../../scripts/ethernet_drop_reasons.bt;
+  # One source, two immutable entry/exit bindings. The wrapper selects the
+  # register ABI only for the exact audited running kernel ELF and BTF.
+  ethernetDropOptimizedProbe = pkgs.writeText "ethernet_drop_reasons-x86_64-constprop.bt" (
+    builtins.replaceStrings
+      [ "kfunc:__netif_receive_skb_core\n" "kretfunc:__netif_receive_skb_core\n" "$s = *args.pskb;" ]
+      [ "kprobe:__netif_receive_skb_core.constprop.0\n" "kretprobe:__netif_receive_skb_core.constprop.0\n" "$s = *(struct sk_buff **)arg0;" ]
+      (builtins.readFile ethernetDropProbe)
+  );
   networkDiagnostics = pkgs.writeShellApplication {
     name = "heim-pc-network-link-diagnostics";
     runtimeInputs = [ pkgs.ethtool ];
@@ -101,13 +110,15 @@ in
       Group = if config.heimPc.grabowskiProduction.enable then "grabowski" else "root";
       StateDirectory = "heim-pc/ethernet-drop-reasons";
       StateDirectoryMode = if config.heimPc.grabowskiProduction.enable then "0750" else "0700";
-      ExecStart = "${pkgs.python3}/bin/python3 -I -B ${../../../scripts/ethernet_drop_diagnostics.py} --bpftrace ${pkgs.bpftrace}/bin/bpftrace --probe ${../../../scripts/ethernet_drop_reasons.bt}";
+      ExecStart = "${pkgs.python3}/bin/python3 -I -B ${../../../scripts/ethernet_drop_diagnostics.py} --bpftrace ${pkgs.bpftrace}/bin/bpftrace --probe ${ethernetDropProbe} --probe-optimized ${ethernetDropOptimizedProbe}";
       TimeoutStartSec = "30s";
       TimeoutStopSec = "2s";
       KillMode = "control-group";
       SendSIGKILL = true;
       MemoryMax = "1G";
       LimitFSIZE = 262144;
+      # kprobe PMU is sufficient. Never permit a legacy tracefs write fallback.
+      ReadOnlyPaths = [ "-/sys/kernel/tracing" "-/sys/kernel/debug/tracing" ];
       UMask = "0077";
       NoNewPrivileges = true;
       ProtectSystem = "strict";

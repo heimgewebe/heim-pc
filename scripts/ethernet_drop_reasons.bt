@@ -101,14 +101,14 @@ kretfunc:__netif_receive_skb_core
       } else if ($n > 0) {
         @unbound = sum($n);
       }
-      delete(@kind[tid, cpu, $d]);
-      delete(@packet[tid, cpu, $d]);
-      delete(@increments[tid, cpu, $d]);
-      delete(@frees[tid, cpu, $d]);
-      delete(@reason[tid, cpu, $d]);
+      if (!delete(@kind[tid, cpu, $d])) { @unsafe = sum((int64)1); }
+      if (!delete(@packet[tid, cpu, $d])) { @unsafe = sum((int64)1); }
+      if (!delete(@increments[tid, cpu, $d])) { @unsafe = sum((int64)1); }
+      if (!delete(@frees[tid, cpu, $d])) { @unsafe = sum((int64)1); }
+      if (!delete(@reason[tid, cpu, $d])) { @unsafe = sum((int64)1); }
     }
     if ($d == 1) {
-      delete(@depth[tid, cpu]);
+      if (!delete(@depth[tid, cpu])) { @unsafe = sum((int64)1); }
     } else {
       @depth[tid, cpu] = $d - 1;
     }
@@ -135,14 +135,14 @@ kretfunc:enqueue_to_backlog
       } else if ($n > 0) {
         @unbound = sum($n);
       }
-      delete(@kind[tid, cpu, $d]);
-      delete(@packet[tid, cpu, $d]);
-      delete(@increments[tid, cpu, $d]);
-      delete(@frees[tid, cpu, $d]);
-      delete(@reason[tid, cpu, $d]);
+      if (!delete(@kind[tid, cpu, $d])) { @unsafe = sum((int64)1); }
+      if (!delete(@packet[tid, cpu, $d])) { @unsafe = sum((int64)1); }
+      if (!delete(@increments[tid, cpu, $d])) { @unsafe = sum((int64)1); }
+      if (!delete(@frees[tid, cpu, $d])) { @unsafe = sum((int64)1); }
+      if (!delete(@reason[tid, cpu, $d])) { @unsafe = sum((int64)1); }
     }
     if ($d == 1) {
-      delete(@depth[tid, cpu]);
+      if (!delete(@depth[tid, cpu])) { @unsafe = sum((int64)1); }
     } else {
       @depth[tid, cpu] = $d - 1;
     }
@@ -156,6 +156,8 @@ interval:s:20 { exit(); }
 
 END {
   // bpftrace normally prints maps on exit. Never retain frame identities.
+  // A missed return or unclosed frame cannot establish complete coverage.
+  if (len(@depth) != 0) { @unsafe = sum((int64)1); }
   clear(@depth);
   clear(@kind);
   clear(@packet);

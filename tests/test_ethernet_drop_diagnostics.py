@@ -3,7 +3,10 @@ from __future__ import annotations
 import importlib.util
 import json
 from pathlib import Path
+import struct
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location(
@@ -48,6 +51,53 @@ CONTRACT = {"reason_names": {
 class EthernetDropTests(unittest.TestCase):
     def assess(self, events, delta):
         return observer.assess(snapshot(), snapshot(delta), parse(events), CONTRACT)
+
+    def test_exact_optimized_kernel_abi_selection(self):
+        typed, optimized = Path("/typed"), Path("/optimized")
+        build = bytes.fromhex(observer.OPTIMIZED_RX_BUILD_ID)
+        notes = struct.pack("<III", 4, len(build), 3) + b"GNU\0" + build
+        contract = {"sha256": observer.OPTIMIZED_RX_BTF_SHA256}
+
+        def read(path, limit):
+            return {
+                observer.KERNEL_NOTES: notes,
+                observer.KPROBE_PMU / "type": b"8\n",
+                observer.KPROBE_PMU / "format/retprobe": b"config:0\n",
+            }[path]
+
+        with patch.object(observer.os, "uname", return_value=SimpleNamespace(machine="x86_64")), \
+                patch.object(observer, "bounded_read", side_effect=read), \
+                patch.object(observer, "LIVEPATCH", Path("/nonexistent-test-livepatch")):
+            self.assertEqual(observer.select_rx_probe(typed, optimized, contract),
+                             (optimized, "verified_x86_64_constprop"))
+            self.assertEqual(observer.select_rx_probe(typed, optimized, {"sha256": "other"}),
+                             (typed, "typed_btf"))
+            with patch.object(observer, "bounded_read", return_value=notes[:-1]):
+                with self.assertRaisesRegex(observer.ObservationError, "kernel_notes_invalid"):
+                    observer.select_rx_probe(typed, optimized, contract)
+            other = struct.pack("<III", 4, 20, 3) + b"GNU\0" + bytes(20)
+            with patch.object(observer, "bounded_read", return_value=other):
+                self.assertEqual(observer.select_rx_probe(typed, optimized, contract),
+                                 (typed, "typed_btf"))
+            def invalid_pmu(path, limit):
+                if path == observer.KPROBE_PMU / "format/retprobe":
+                    return b"config:1\n"
+                return read(path, limit)
+
+            with patch.object(observer, "bounded_read", side_effect=invalid_pmu):
+                with self.assertRaisesRegex(observer.ObservationError, "optimized_rx_abi_unavailable"):
+                    observer.select_rx_probe(typed, optimized, contract)
+            with patch.object(observer, "LIVEPATCH", Path(__file__).parent):
+                with self.assertRaisesRegex(observer.ObservationError, "optimized_rx_abi_unavailable"):
+                    observer.select_rx_probe(typed, optimized, contract)
+        with patch.object(observer.os, "uname", return_value=SimpleNamespace(machine="aarch64")):
+            self.assertEqual(observer.select_rx_probe(typed, optimized, contract),
+                             (typed, "typed_btf"))
+
+    def test_duplicate_build_id_rejected(self):
+        note = struct.pack("<III", 4, 4, 3) + b"GNU\0" + bytes(4)
+        with self.assertRaisesRegex(observer.ObservationError, "kernel_build_id_unavailable"):
+            observer.kernel_build_id(note + note)
 
     def test_exact_paired_frame_and_link_delta(self):
         report = self.assess(trace(3, {"1, 74": 2, "2, 71": 1}), 3)
@@ -131,13 +181,21 @@ class EthernetDropTests(unittest.TestCase):
         for fragment in (
             "lib.mkIf physicalHost", 'Type = "oneshot"', 'TimeoutStartSec = "30s"',
             'KillMode = "control-group"', "LimitFSIZE = 262144",
-            "ethernet_drop_diagnostics.py", "ethernet_drop_reasons.bt",
+            "ethernet_drop_diagnostics.py", "--probe-optimized",
+            "ethernetDropOptimizedProbe", 'ReadOnlyPaths = [ "-/sys/kernel/tracing" "-/sys/kernel/debug/tracing" ];',
             'ProtectHome = true', '"AF_NETLINK"',
         ):
             self.assertIn(fragment, unit)
         self.assertNotIn("wantedBy", unit)
         self.assertNotIn("$@", unit)
         self.assertNotIn("systemd.timers.heim-pc-ethernet-drop-reasons", module)
+        self.assertIn("ethernetDropProbe = ../../../scripts/ethernet_drop_reasons.bt;", module)
+        self.assertIn("builtins.readFile ethernetDropProbe", module)
+        self.assertIn("kprobe:__netif_receive_skb_core.constprop.0", module)
+        self.assertIn("kretprobe:__netif_receive_skb_core.constprop.0", module)
+        probe = (ROOT / "scripts/ethernet_drop_reasons.bt").read_text()
+        self.assertEqual(probe.count("if (!delete("), 12)
+        self.assertIn("if (len(@depth) != 0)", probe)
 
 
 if __name__ == "__main__":
