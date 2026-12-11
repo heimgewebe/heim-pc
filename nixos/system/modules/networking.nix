@@ -86,6 +86,40 @@ in
     };
   };
 
+  # On-demand only. Reuse the existing owner administration path; no
+  # generic BPF/tracefs grant, new broker, timer or externally chosen argv.
+  systemd.tmpfiles.rules = lib.optionals (physicalHost && config.heimPc.grabowskiProduction.enable) [
+    "d /var/lib/heim-pc/ethernet-drop-reasons 0750 root grabowski -"
+    "a+ /var/lib/heim-pc/ethernet-drop-reasons - - - - u:alex:r-x,d:u:alex:r--"
+  ];
+  systemd.services.heim-pc-ethernet-drop-reasons = lib.mkIf physicalHost {
+    description = "Observe bounded physical Ethernet RX drop reasons without link mutation";
+    after = [ "NetworkManager.service" ];
+    serviceConfig = {
+      Type = "oneshot";
+      User = "root";
+      Group = if config.heimPc.grabowskiProduction.enable then "grabowski" else "root";
+      StateDirectory = "heim-pc/ethernet-drop-reasons";
+      StateDirectoryMode = if config.heimPc.grabowskiProduction.enable then "0750" else "0700";
+      ExecStart = "${pkgs.python3}/bin/python3 -I -B ${../../../scripts/ethernet_drop_diagnostics.py} --bpftrace ${pkgs.bpftrace}/bin/bpftrace --probe ${../../../scripts/ethernet_drop_reasons.bt}";
+      TimeoutStartSec = "30s";
+      TimeoutStopSec = "2s";
+      KillMode = "control-group";
+      SendSIGKILL = true;
+      MemoryMax = "1G";
+      LimitFSIZE = 262144;
+      UMask = "0077";
+      NoNewPrivileges = true;
+      ProtectSystem = "strict";
+      ProtectHome = true;
+      PrivateTmp = true;
+      ProtectKernelModules = true;
+      ProtectControlGroups = true;
+      RestrictAddressFamilies = [ "AF_UNIX" "AF_NETLINK" ];
+      Nice = 10;
+    };
+  };
+
   # Keep the NixOS hardware watchdog under systemd PID 1.
   systemd.settings.Manager.RuntimeWatchdogSec =
     lib.mkIf physicalHost "2min";

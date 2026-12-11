@@ -1,0 +1,174 @@
+// Fixed program; only the root-owned wrapper supplies these numeric values.
+// $1 physical ifindex, $2 host netns inode, $3 live BTF rx_dropped offset,
+// $4 live skb_drop_reason MAX. No addresses, payload, stacks or event stream
+// are exported. The internal packet identity is used only for equality.
+// Observe the actual core counter increment inside the same RX frame;
+// a global kfree_skb histogram is NOT evidence of a link-counter cause.
+BEGIN {
+  // Explicit zero aggregates distinguish an empty sample from a missing map.
+  @core = sum((int64)0);
+  @unbound = sum((int64)0);
+  @unsafe = sum((int64)0);
+  printf("heim-pc-drop-observation-begin\n");
+}
+
+kfunc:__netif_receive_skb_core
+
+{
+  $d = @depth[tid, cpu] + 1;
+  @depth[tid, cpu] = $d;
+  if ($d <= 4) {
+    @kind[tid, cpu, $d] = 1;
+    @packet[tid, cpu, $d] = (uint64)0;
+    @increments[tid, cpu, $d] = (int64)0;
+    @frees[tid, cpu, $d] = (int64)0;
+    @reason[tid, cpu, $d] = (int64)-1;
+    $s = *args.pskb;
+    if ($s != 0 && $s->dev != 0 &&
+        $s->dev->ifindex == $1 && $s->dev->nd_net.net != 0 &&
+        $s->dev->nd_net.net->ns.inum == $2) {
+      @packet[tid, cpu, $d] = (uint64)$s;
+    }
+  } else {
+    @unsafe = sum((int64)1);
+  }
+}
+
+kfunc:enqueue_to_backlog
+
+{
+  $d = @depth[tid, cpu] + 1;
+  @depth[tid, cpu] = $d;
+  if ($d <= 4) {
+    @kind[tid, cpu, $d] = 2;
+    @packet[tid, cpu, $d] = (uint64)0;
+    @increments[tid, cpu, $d] = (int64)0;
+    @frees[tid, cpu, $d] = (int64)0;
+    @reason[tid, cpu, $d] = (int64)-1;
+    $s = args.skb;
+    if ($s != 0 && $s->dev != 0 &&
+        $s->dev->ifindex == $1 && $s->dev->nd_net.net != 0 &&
+        $s->dev->nd_net.net->ns.inum == $2) {
+      @packet[tid, cpu, $d] = (uint64)$s;
+    }
+  } else {
+    @unsafe = sum((int64)1);
+  }
+}
+
+kfunc:netdev_core_stats_inc
+/args.dev != 0 && args.offset == $3 &&
+ args.dev->ifindex == $1 && args.dev->nd_net.net != 0 &&
+ args.dev->nd_net.net->ns.inum == $2/
+{
+  @core = sum((int64)1);
+  $d = @depth[tid, cpu];
+  if ($d > 0 && $d <= 4 && @packet[tid, cpu, $d] != 0) {
+    @increments[tid, cpu, $d] += 1;
+  } else {
+    @unbound = sum((int64)1);
+  }
+}
+
+tracepoint:skb:kfree_skb
+{
+  $s = (struct sk_buff *)args.skbaddr;
+  $d = @depth[tid, cpu];
+  if ($d > 0 && $d <= 4 && $s != 0 && $s->dev != 0 &&
+      $s->dev->ifindex == $1 && $s->dev->nd_net.net != 0 &&
+      $s->dev->nd_net.net->ns.inum == $2 &&
+      @packet[tid, cpu, $d] == (uint64)$s &&
+      @increments[tid, cpu, $d] == 1) {
+    @frees[tid, cpu, $d] += 1;
+    @reason[tid, cpu, $d] = (int64)args.reason;
+  }
+}
+
+kretfunc:__netif_receive_skb_core
+
+{
+  $d = @depth[tid, cpu];
+  if ($d > 0) {
+    if ($d <= 4) {
+      $n = @increments[tid, cpu, $d];
+      if (@kind[tid, cpu, $d] != 1) {
+        @unsafe = sum((int64)1);
+        if ($n > 0) { @unbound = sum($n); }
+      } else if ($n == 1 && @frees[tid, cpu, $d] == 1 &&
+                 @reason[tid, cpu, $d] >= 2 &&
+                 @reason[tid, cpu, $d] < $4) {
+        @paired[1, @reason[tid, cpu, $d]] = count();
+      } else if ($n > 0) {
+        @unbound = sum($n);
+      }
+      delete(@kind[tid, cpu, $d]);
+      delete(@packet[tid, cpu, $d]);
+      delete(@increments[tid, cpu, $d]);
+      delete(@frees[tid, cpu, $d]);
+      delete(@reason[tid, cpu, $d]);
+    }
+    if ($d == 1) {
+      delete(@depth[tid, cpu]);
+    } else {
+      @depth[tid, cpu] = $d - 1;
+    }
+  } else {
+    // Attachment may start during an already active RX frame.
+    @unsafe = sum((int64)1);
+  }
+}
+
+kretfunc:enqueue_to_backlog
+
+{
+  $d = @depth[tid, cpu];
+  if ($d > 0) {
+    if ($d <= 4) {
+      $n = @increments[tid, cpu, $d];
+      if (@kind[tid, cpu, $d] != 2) {
+        @unsafe = sum((int64)1);
+        if ($n > 0) { @unbound = sum($n); }
+      } else if ($n == 1 && @frees[tid, cpu, $d] == 1 &&
+                 @reason[tid, cpu, $d] >= 2 &&
+                 @reason[tid, cpu, $d] < $4) {
+        @paired[2, @reason[tid, cpu, $d]] = count();
+      } else if ($n > 0) {
+        @unbound = sum($n);
+      }
+      delete(@kind[tid, cpu, $d]);
+      delete(@packet[tid, cpu, $d]);
+      delete(@increments[tid, cpu, $d]);
+      delete(@frees[tid, cpu, $d]);
+      delete(@reason[tid, cpu, $d]);
+    }
+    if ($d == 1) {
+      delete(@depth[tid, cpu]);
+    } else {
+      @depth[tid, cpu] = $d - 1;
+    }
+  } else {
+    // Attachment may start during an already active RX frame.
+    @unsafe = sum((int64)1);
+  }
+}
+
+interval:s:20 { exit(); }
+
+END {
+  // bpftrace normally prints maps on exit. Never retain frame identities.
+  clear(@depth);
+  clear(@kind);
+  clear(@packet);
+  clear(@increments);
+  clear(@frees);
+  clear(@reason);
+  print(@core);
+  print(@paired);
+  print(@unbound);
+  print(@unsafe);
+  clear(@core);
+  clear(@paired);
+  clear(@unbound);
+  clear(@unsafe);
+  printf("heim-pc-drop-observation-end\n");
+}
