@@ -32,6 +32,8 @@ class T(unittest.TestCase):
             "scripts/storage_inventory.py",
             "scripts/storage_pressure_watch.py",
             "scripts/nixos_production_install.py",
+            "scripts/ethernet_drop_diagnostics.py",
+            "scripts/ethernet_drop_reasons.bt",
         ):
             with self.subTest(path=path):
                 self.assertTrue(nix_changed.path_requires_nix(path))
@@ -43,7 +45,7 @@ class T(unittest.TestCase):
         from pathlib import Path
 
         root = Path(__file__).resolve().parents[1]
-        pattern = re.compile(r"(?:\.\./)+scripts/([A-Za-z0-9_]+\.py)\b")
+        pattern = re.compile(r"(?:\.\./)+scripts/([A-Za-z0-9_]+\.(?:py|bt))\b")
         inputs = set()
         for module in (root / "nixos/system").rglob("*.nix"):
             inputs.update("scripts/" + name for name in pattern.findall(
@@ -51,6 +53,8 @@ class T(unittest.TestCase):
             ))
         self.assertIn("scripts/incident_recorder.py", inputs)
         self.assertIn("scripts/network_link_diagnostics.py", inputs)
+        self.assertIn("scripts/ethernet_drop_diagnostics.py", inputs)
+        self.assertIn("scripts/ethernet_drop_reasons.bt", inputs)
         missing = sorted(path for path in inputs if not nix_changed.path_requires_nix(path))
         self.assertEqual(missing, [], "direct Nix module inputs missing from CI detector")
 
