@@ -18,14 +18,20 @@ Home Assistant bindet sein persistentes Verzeichnis als `/config` ein,
 Music Assistant sein Verzeichnis `~/.local/share/heimgewebe/music-assistant`
 als `/data`. Ein gewöhnlicher Generationswechsel löscht sie nicht.
 
-- Paketvergleich: `nabu-deploy --check`. Die transaktionale Anwendung
+- Reguläre Anwendung: Das native Nix-Benutzerprofil enthält `nabu-deploy`
+  und `nabu-install-sender`. Maßgeblich für die ausgewählte Revision ist
+  `~/.nix-profile/share/nabu/release.json`. Die Systemgeneration überschreibt
+  diese Kommandonamen nicht.
+- Paketvergleich: `nabu-deploy --check-all`. Die transaktionale Anwendung
   verwendet `nabu-deploy --apply --expect-drift <fingerprint>` nach Prüfung
-  des gewünschten gepinnten Releases. Keine alte Hostkopie manuell installieren.
+  des ausgewählten Releases und seines Component-Fingerprints.
+- Gezielter generationgebundener Rückfall: `nabu-deploy-recovery --check`
+  und gegebenenfalls `nabu-deploy-recovery --apply --expect-drift <fingerprint>`
+  mit dem Fingerprint genau dieses Recovery-Checks. `nabu-install-sender-recovery`
+  verwendet ausschließlich den Installer der Systemgeneration. Die Recovery-Namen
+  sind keine regulären Update-Kommandos; keine alte Hostkopie manuell installieren.
 - Native Assist-Grammatik, Inline-Handler, private Prompts und Modellkonfiguration
-  anhand der gepinnten Assist-Profilquelle selektiv abgleichen. Der neue
-  Gesamtcheck `--check-all` ist verfügbar, sobald der gepinnte Wrapper
-  die entsprechende NABU-Version enthält; bis dahin kann der aktuelle
-  NABU-Checkout mit dem exakten gepinnten Deskriptor prüfen.
+  anhand der ausgewählten Assist-Profilquelle selektiv abgleichen.
 - Senderinstallation: `nabu-install-sender`. Der bestehende Schlüssel,
   die Erweiterungsidentität und der Receipt-Speicher bleiben erhalten.
   Chrome-Erweiterung anschließend im normalen Profil neu laden und tatsächlichen

@@ -153,7 +153,11 @@ class T(unittest.TestCase):
         self.assertIn('environment.etc."heim-pc/nabu-release.json".source = release;', module)
         self.assertIn("--pinned-release", module)
         self.assertIn('environment.etc."heim-pc/nabu-source".source = nabu.outPath;', module)
-        self.assertIn('pkgs.writeShellScriptBin "nabu-install-sender"', module)
+        self.assertIn('pkgs.writeShellScriptBin "nabu-deploy-recovery"', module)
+        self.assertIn('pkgs.writeShellScriptBin "nabu-install-sender-recovery"', module)
+        for normal_command in ("nabu-deploy", "nabu-install-sender"):
+            self.assertNotIn(f'pkgs.writeShellScriptBin "{normal_command}"', module)
+        self.assertIn('echo "Usage: nabu-install-sender-recovery"', module)
         self.assertIn("nabu.outPath}/nixos/system/nabu/setup_chatgpt_sender.py", module)
         self.assertIn("environment.systemPackages = [ deploy installSender ];", module)
         self.assertIn("source = toString nabu.outPath;", module)
