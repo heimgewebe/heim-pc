@@ -311,6 +311,28 @@ in pkgs.testers.runNixOSTest {
     owned = machine.succeed(ext + " create --pull=never --network=none --name synthetic-recovery-orphan --label org.heimgewebe.commonthing.recovery-run=fixture " + image + " true").strip()
     other = machine.succeed(ext + " create --pull=never --network=none --name synthetic-unrelated " + image + " true").strip()
     assert owned != other
+    machine.succeed(ext+" container exists "+shlex.quote(owned))
+    machine.succeed(ext+" container exists "+shlex.quote(other))
+    assert not machine.succeed(ext+" ps -q").strip()
+    # The direct fixture Podman commands can leave a rootless pause helper
+    # in the NixOS test driver's backdoor.service cgroup. On CI that helper
+    # survived SIGHUP and was SIGKILLed only after a 90s shutdown timeout.
+    # Reap only that identified disposable fixture helper, not the stopped
+    # containers whose persisted labels the real reboot must still test.
+    fixture_pause = machine.succeed(pause+" || true").split()
+    if fixture_pause:
+        assert len(fixture_pause) == 1 and fixture_pause[0].isdigit()
+        fixture_pid = fixture_pause[0]
+        machine.succeed(
+            "test \"$(awk '/^Uid:/{print $3}' /proc/"+fixture_pid+"/status)\" = \"$(id -u commonthing-recovery)\" && "
+            "test \"$(cat /proc/"+fixture_pid+"/comm)\" = 'podman pause' && "
+            "cg=$(systemctl show -p ControlGroup --value backdoor.service) && test -n \"$cg\" && "
+            "grep -Fx \"0::$cg\" /proc/"+fixture_pid+"/cgroup && "
+            "kill -KILL "+fixture_pid
+        )
+        machine.wait_until_succeeds("! "+pause, timeout=10)
+    print("CANDIDATE_FIXTURE_PAUSE_REAP_PASS")
+    # No Podman command here: it could create another pause helper.
     machine.reboot()
     machine.wait_for_unit("multi-user.target", timeout=180)
     machine.wait_until_succeeds("test $(systemctl show -p ExecMainStartTimestampMonotonic --value " + prepare + ") -gt 0 && ! systemctl is-active --quiet " + prepare, timeout=180)
