@@ -24,6 +24,15 @@ from typing import Any
 INTERFACE = "enp7s0"
 REPORT = Path("/var/lib/heim-pc/ethernet-drop-reasons/latest.json")
 BTF = Path("/sys/kernel/btf/vmlinux")
+KERNEL_NOTES = Path("/sys/kernel/notes")
+KPROBE_PMU = Path("/sys/bus/event_source/devices/kprobe")
+LIVEPATCH = Path("/sys/kernel/livepatch")
+# The exact booted ELF and its live BTF were matched on 2026-12-11.
+# Disassembly of __netif_receive_skb_core.constprop.0 proves that RDI
+# still points to the skb pointer; the optimized symbol has no FUNC BTF.
+# Do not generalize this register ABI to another kernel build.
+OPTIMIZED_RX_BUILD_ID = "1d8c58eb83e1d8a999f9ac020ad9291a9100b0b1"
+OPTIMIZED_RX_BTF_SHA256 = "ea43680fffe35ed2d47d7304442416671fd5b49e543b3639d586c17dd6183c26"
 MAX_BTF = 64 * 1024 * 1024
 MAX_OUTPUT = 256 * 1024
 MAX_REPORT = 64 * 1024
@@ -58,6 +67,43 @@ def bounded_read(path: Path, limit: int) -> bytes:
     if len(raw) > limit:
         raise ObservationError("input_size_limit")
     return raw
+
+
+def kernel_build_id(notes: bytes) -> str:
+    """Parse the actual little-endian ELF notes of the audited x86_64 kernel."""
+    pos, ids = 0, []
+    while pos < len(notes):
+        if len(notes) - pos < 12:
+            raise ObservationError("kernel_notes_invalid")
+        namesz, descsz, kind = struct.unpack_from("<III", notes, pos)
+        pos += 12
+        name_end = pos + namesz
+        desc_start = pos + ((namesz + 3) & ~3)
+        desc_end = desc_start + descsz
+        next_note = desc_start + ((descsz + 3) & ~3)
+        if name_end > len(notes) or desc_end > len(notes) or next_note > len(notes):
+            raise ObservationError("kernel_notes_invalid")
+        if kind == 3 and notes[pos:name_end] == b"GNU\0":
+            ids.append(notes[desc_start:desc_end].hex())
+        pos = next_note
+    if len(ids) != 1 or not ids[0]:
+        raise ObservationError("kernel_build_id_unavailable")
+    return ids[0]
+
+
+def select_rx_probe(typed: Path, optimized: Path, contract: dict) -> tuple[Path, str]:
+    if os.uname().machine != "x86_64" or contract["sha256"] != OPTIMIZED_RX_BTF_SHA256:
+        return typed, "typed_btf"
+    build_id = kernel_build_id(bounded_read(KERNEL_NOTES, 65536))
+    if build_id != OPTIMIZED_RX_BUILD_ID:
+        return typed, "typed_btf"
+    # The register probe is limited to the exact audited ELF/BTF pair.
+    # Require the native perf kprobe PMU; no dynamic tracefs fallback.
+    if (LIVEPATCH.exists()
+            or not bounded_read(KPROBE_PMU / "type", 64).strip().isdigit()
+            or bounded_read(KPROBE_PMU / "format/retprobe", 64).strip() != b"config:0"):
+        raise ObservationError("optimized_rx_abi_unavailable")
+    return optimized, "verified_x86_64_constprop"
 
 
 def btf_contract(raw: bytes) -> dict[str, Any]:
@@ -391,6 +437,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bpftrace", required=True, type=Path)
     parser.add_argument("--probe", required=True, type=Path)
+    parser.add_argument("--probe-optimized", required=True, type=Path)
     args = parser.parse_args()
     start = time.monotonic()
     report = {
@@ -404,7 +451,11 @@ def main() -> int:
         report["identity"] = before["identity"]
         contract = btf_contract(bounded_read(BTF, MAX_BTF))
         report["kernel_type_sha256"] = contract["sha256"]
-        aggregate = run_trace(args.bpftrace, args.probe, before["identity"], contract)
+        probe, binding = select_rx_probe(args.probe, args.probe_optimized, contract)
+        report["rx_probe_binding"] = binding
+        if binding == "verified_x86_64_constprop":
+            report["kernel_build_id"] = OPTIMIZED_RX_BUILD_ID
+        aggregate = run_trace(args.bpftrace, probe, before["identity"], contract)
         after = snapshot()
         if time.monotonic() - start > MAX_SECONDS:
             raise ObservationError("observation_time_limit")

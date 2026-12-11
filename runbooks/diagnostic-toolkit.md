@@ -87,6 +87,16 @@ timeout. No address, packet payload, pointer, raw event or stack is exported.
 Compare all native IFLA_STATS64 counters, link state and global softnet deltas.
 An unmatched frame, unexpected reason, counter discrepancy, trace diagnostic,
 failed attach, changed identity or timeout is not a successful attribution.
+For the audited x86_64 kernel build
+`1d8c58eb83e1d8a999f9ac020ad9291a9100b0b1` with the exact live BTF digest
+`ea43680fffe35ed2d47d7304442416671fd5b49e543b3639d586c17dd6183c26`,
+the compiler-optimized receive-core symbol has no usable FUNC BTF.
+The immutable probe variant uses the independently verified first-argument
+SKB-pointer ABI and the native kprobe PMU, with tracefs paths read-only.
+No guessed argument ABI or wildcard fallback is used on any other kernel;
+the normal typed BTF path remains the default. Failed map deletion or
+unclosed frames mark coverage incomplete. A future optimized build without
+an established ABI remains unknown until its own binding is verified.
 Even complete pairing is frame-bound association, not proof of the exact
 patched kernel callsite or a hardware/cable cause.
 
