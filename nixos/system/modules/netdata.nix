@@ -52,6 +52,14 @@ in
     claimTokenFile = null;
     config = {
       web."bind to" = "127.0.0.1";
+      # Retained input counters showed no NetFlow/sFlow ingestion. Keep
+      # the local metrics service, not an unused UDP flow receiver.
+      plugins.netflow = "no";
+      # Passive CPU samples identify apps and sensor/debugfs collection as
+      # dominant costs. Six seconds is a multiple of the unchanged 2s
+      # base interval and below the watcher's 10s thermal history buckets.
+      "plugin:apps"."update every" = "6s";
+      "plugin:debugfs"."update every" = "6s";
       "plugin:cgroups" = {
         "enable by default cgroups matching" = cgroupSelection;
         "run script to rename cgroups matching" = cgroupRenameSelection;

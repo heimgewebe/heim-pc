@@ -95,6 +95,33 @@ class DiagnosticToolkitTest(unittest.TestCase):
         actual = packages(PHYSICAL)
         self.assertFalse(EXPECTED - actual, sorted(EXPECTED - actual))
 
+    def test_production_netdata_collector_cost_preserves_core_contract(self):
+        result = subprocess.run(
+            [
+                "nix", "--extra-experimental-features", "nix-command flakes",
+                "eval", "--offline", "--json", "--apply",
+                'c: let n = c.services.netdata.config; in { '
+                'inherit (n) db web plugins; '
+                'apps = n."plugin:apps"."update every"; '
+                'debugfs = n."plugin:debugfs"."update every"; '
+                'cgroups = n."plugin:cgroups"."enable by default cgroups matching"; }',
+                f"./nixos/system#nixosConfigurations.{PHYSICAL}.config",
+            ],
+            cwd=ROOT, capture_output=True, text=True, timeout=120,
+            check=True,
+        )
+        actual = json.loads(result.stdout)
+        self.assertEqual(actual["plugins"]["netflow"], "no")
+        self.assertEqual(actual["apps"], "6s")
+        self.assertEqual(actual["debugfs"], "6s")
+        self.assertEqual(actual["db"]["update every"], 2)
+        self.assertEqual(actual["db"]["storage tiers"], 2)
+        self.assertEqual(actual["db"]["dbengine tier 0 retention time"], "14d")
+        self.assertEqual(actual["db"]["dbengine tier 1 retention time"], "14d")
+        self.assertEqual(actual["web"]["bind to"], "127.0.0.1")
+        self.assertIn("libpod-payload-", actual["cgroups"])
+        self.assertIn("libpod-*.scope/container", actual["cgroups"])
+
     def test_production_toplevel_derivation_evaluates(self):
         # Package names alone do not force transitive dependencies (e.g. CUDA
         # license checks). Evaluate the exact toplevel derivation without a build.
