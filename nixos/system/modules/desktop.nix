@@ -26,6 +26,10 @@ in {
     services.displayManager.sddm.settings.Autologin.Relogin = true;
     services.desktopManager.plasma6.enable = true;
 
+    # Native USB pairing and read-only AFC media imports (iOS trust required).
+    services.usbmuxd.enable = true;
+    environment.systemPackages = [ pkgs.libimobiledevice pkgs.ifuse ];
+
     # Host-side desktop entry only: the existing infra release owns the CLI.
     # Install only for the account owning the cockpit and its tmux sessions.
     users.users.alex.packages = [

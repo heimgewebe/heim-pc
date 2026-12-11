@@ -509,9 +509,16 @@ jobs:
 
 
       - name: Evaluate live trust and lifecycle contracts
+        env:
+          EVALUATE_MICROVM: ${{ needs.detect.result != 'success' || needs.detect.outputs.control_changed != 'false' || needs.detect.outputs.nix_changed != 'false' }}
         run: |
+          set -euo pipefail
           nix eval --no-update-lock-file --raw .#checks.x86_64-linux.supply-chain-trust.drvPath
           nix eval --no-update-lock-file --raw .#checks.x86_64-linux.nix-lifecycle-contract.drvPath
+          if test "$EVALUATE_MICROVM" != false; then
+            # Catch input compatibility regressions without building either guest.
+            nix eval --no-update-lock-file --json --apply 'p: [ p.agent-microvm.drvPath p.agent-vsock-proof-microvm.drvPath ]' .#packages.x86_64-linux
+          fi
 
       - name: Select exact merge-group build reuse
         id: reuse
