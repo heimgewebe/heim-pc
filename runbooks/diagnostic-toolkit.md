@@ -64,6 +64,52 @@ runtime accessibility.
 
 The additional baseline programs are executable-only; they introduce no new daemon or permission grant. `glxinfo` is provided by `mesa-demos` in the locked package set, not the removed `glxinfo` alias. `jq` is already supplied by the existing system profiles. The NVIDIA `nvtop` variant in the locked package set depends on `cuda-merged`, which is not allowed by the system's existing license predicate. Do not expand that predicate or install a CUDA toolkit merely for monitoring: use the already available `nvidia-smi` and Netdata until a lightweight compatible build is demonstrated. Hardware error logging (`rasdaemon`) and heavyweight profiling remain separate, demand-driven decisions. Verify the actual operator context after the coordinated rollout; package evaluation does not establish access to a display, device, registry or container.
 
+## On-demand Ethernet RX drop observation
+
+The physical NixOS host provides `heim-pc-ethernet-drop-reasons.service`
+from `nixos/system/modules/networking.nix`, in addition to the ordinary
+`heim-pc-network-link-diagnostics` negotiation check. It is not a timer,
+a packet capture, or the existing mutating Ethernet recovery unit. Use the
+existing authorized owner administration path to start only this fixed unit,
+for example `sudo -n systemctl start heim-pc-ethernet-drop-reasons.service`
+in an already authorized local owner context. No generic BPF grant, new
+sudo rule, user-selectable privileged arguments or extra broker is required.
+If the current operator context does not admit the fixed start, report the
+actual authority gap; do not loosen tracefs or launch a generic root probe.
+
+The immutable wrapper binds the physical interface, host network namespace,
+PCI device, boot, kernel and system closure before and after the sample.
+It resolves counter offsets and symbolic reason values from live BTF. The
+fixed program records core RX-drop increments and matching skb frees inside
+one receive/backlog frame, with bounded internal maps, a 20-second observation
+and a 30-second start deadline. The service kills remaining processes on
+timeout. No address, packet payload, pointer, raw event or stack is exported.
+Compare all native IFLA_STATS64 counters, link state and global softnet deltas.
+An unmatched frame, unexpected reason, counter discrepancy, trace diagnostic,
+failed attach, changed identity or timeout is not a successful attribution.
+Even complete pairing is frame-bound association, not proof of the exact
+patched kernel callsite or a hardware/cable cause.
+
+The latest bounded report is `/var/lib/heim-pc/ethernet-drop-reasons/latest.json`.
+It is replaced atomically by the root-owned one-shot; the production Grabowski
+profile uses the existing group/default ACL read-only pattern, including normal
+alex user tasks. No history or backup is required for this regenerable sample;
+do not restore an old result as current evidence. After a successful start,
+check the service result and read the report, require its timestamp to follow
+the request and its boot/kernel/closure/interface identity to match. A previous
+report after a failed start is historical only. `observed` means the sampled
+link delta is fully paired; `partial` means coverage is incomplete;
+`not_observed` means a complete sample with no drops, not a proof of health;
+`unknown` means the observation could not be established.
+
+After the shared Day2 activation, verify the unit exists only on the physical
+profile, run the real fixed one-shot against natural traffic, confirm detach
+(no lingering observer), bounded output, the ordinary operator read and its
+lack of write access, current identity and actual reason/delta coverage.
+No artificial packets or link reconfiguration to force a successful sample.
+If the kernel does not expose the necessary attach targets, retain unknown
+and investigate that concrete gap within this existing diagnostic task.
+
 ## Native SMART health export
 
 The existing smartd 7.5 already monitors both internal NVMe devices. Its
