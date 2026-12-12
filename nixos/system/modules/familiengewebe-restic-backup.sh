@@ -34,6 +34,19 @@ backup_stream familiengewebe-postgres familiengewebe.dump \
 # Do not call a mixed-release pair complete.
 [[ "$(source_revision)" == "$revision" ]]
 backup_stream familiengewebe-recovery-config familiengewebe-recovery.tar \
-    'sudo -n tar -C / -cf - -- etc/familiengewebe/runtime.env etc/systemd/system/familiengewebe-tailnet.service var/lib/familiengewebe-tailnet var/lib/private/familiengewebe-tailnet'
+    'sudo -n tar -C / -cf - -- etc/familiengewebe/runtime.env etc/familiengewebe/briefing-member etc/familiengewebe/briefing-ntfy-topic etc/systemd/system/familiengewebe-tailnet.service var/lib/familiengewebe-tailnet var/lib/private/familiengewebe-tailnet'
 [[ "$(source_revision)" == "$revision" ]]
 printf 'Familiengewebe backup pair completed: revision=%s invocation=%s\n' "$revision" "$batch"
+
+# Keep the entire off-host group, including partial runs. The local host's
+# retention selector never owns these snapshots. Report pressure without
+# suppressing the backup or manufacturing a failure after a successful pair.
+if usage="$(df --output=pcent -- "$RESTIC_REPOSITORY")"; then
+    used="${usage##*$'\n'}"
+    used="${used//[[:space:]%]/}"
+    if [[ "$used" =~ ^[0-9]+$ ]] && (( 10#$used >= 90 )); then
+        printf '<4>Familiengewebe backup volume %s%% full. Review capacity, preserve snapshot pairs.\n' "$used" >&2
+    fi
+else
+    printf '<4>Familiengewebe backup volume usage unavailable.\n' >&2
+fi
