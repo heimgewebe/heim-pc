@@ -277,6 +277,11 @@ PY
     install -m 0444 extracted/tools/grabowski_transport_ingress.py \
       "$out/lib/python3.12/site-packages/grabowski_transport_ingress.py"
 
+    # The separately enrolled external connector uses this same pinned
+    # source and isolated Python. Packaging does not enroll or start it.
+    install -m 0444 extracted/tools/grabowski_external_connector_gateway.py \
+      "$out/lib/python3.12/site-packages/grabowski_external_connector_gateway.py"
+
     # The canonical runtime source contract above now installs all four
     # PR review helper modules; no second out-of-contract copy is needed.
     makeWrapper "$out/bin/python3" "$out/bin/grabowski-pr-review-gate" \
@@ -402,7 +407,18 @@ if (review_gate.review_provenance.TRUSTED_SIGNERS != trusted_signers
         or not trusted_signers.is_file() or trusted_signers.is_symlink()):
     raise SystemExit("PR review helper did not resolve the immutable signer allowlist")
 print("nix isolated PR review helper and signer locator verified")
+# Verify the existing gateway and its signed-ingress dependency resolve
+# from this exact immutable package, not the live source checkout.
+import grabowski_external_connector_gateway as gateway
+import httpx
+import starlette
+import uvicorn
+for module in (gateway, gateway.signed_ingress, gateway.grabowski_connector_policy):
+    if not Path(module.__file__).resolve(strict=True).is_relative_to(review_site):
+        raise SystemExit("external connector gateway escaped pinned package")
+print("nix isolated external connector gateway verified")
 PY
+    "$out/bin/python3" -I -B -m grabowski_external_connector_gateway --help > "$TMPDIR/grabowski-external-connector-gateway-help"
     "$out/bin/grabowski-pr-review-gate" --help > "$TMPDIR/grabowski-pr-review-gate-help"
     test -x "$out/bin/grabowski-operator"
     test -x "$out/bin/git"
