@@ -118,6 +118,22 @@ with (root / "log.jsonl").open("a") as log:
         self.assertEqual(set(p.name for p in self.root.iterdir()),
                          {"bin", "repository", "mode", "counter", "log.jsonl"})
 
+    def test_briefing_restore_inputs_and_archive_pressure(self):
+        self.write_executable("df", 'print("Use%\\n 91%")')
+        result = self.invoke()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("91% full", result.stderr)
+        commands = [json.loads(line).get("source", "") for line in self.log.read_text().splitlines()]
+        tar, = [line for line in commands if "tar -C /" in line]
+        self.assertEqual(tar.split(" -- ")[1].split(), [
+            "etc/familiengewebe/runtime.env",
+            "etc/familiengewebe/briefing-member",
+            "etc/familiengewebe/briefing-ntfy-topic",
+            "etc/systemd/system/familiengewebe-tailnet.service",
+            "var/lib/familiengewebe-tailnet", "var/lib/private/familiengewebe-tailnet",
+        ])
+        self.assertEqual(len(self.snapshots()), 2)
+
     def test_missing_repository_does_not_contact_source(self):
         self.assertNotEqual(self.invoke(configured=False).returncode, 0)
         self.assertFalse(self.log.exists())
