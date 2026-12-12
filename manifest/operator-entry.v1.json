@@ -454,9 +454,7 @@
       "preferredReads": [
         "grabowski_status",
         "grabowski_context",
-        "grabowski_resource_list",
-        "grabowski_checkout_inventory",
-        "grabowski_task_list"
+        "grabowski_checkout_inventory"
       ],
       "doesNotEstablish": [
         "connector_client_snapshot_freshness_when_unobservable",
@@ -529,7 +527,9 @@
       "contractsRoot": "${HOME}/repos/metarepo/contracts"
     },
     "generalObservability": {
-      "repository": "${HOME}/repos/leitstand",
+      "repository": "${HOME}/repos/heim-pc",
+      "capabilityIntent": "host.diagnostics",
+      "locator": "#/capabilityLocators/netdataDiagnostics",
       "authority": "read_only_projection"
     },
     "boundedExperiments": {
