@@ -266,7 +266,7 @@ def observe_main(config: dict, env: dict) -> str:
     return revision
 
 
-def expected_package(config: dict) -> Path:
+def expected_package(config: dict, *, observe_only: bool = False) -> Path | dict:
     # Reuse the two-file source projection in the root-owned NixOS recipe.
     # Evaluate the derivation only; never build or execute candidate code as
     # root, or trust a user-supplied receipt/path as activation authority.
@@ -302,6 +302,19 @@ def expected_package(config: dict) -> Path:
                 "--arg", "operatorRecipe", str(operator_recipe)]
         package = Path(run(config, [*argv, "outPath"], timeout=180, env=env))
         drv = run(config, [*argv, "drvPath"], timeout=180, env=env)
+        if observe_only:
+            # Reuse the activation executor's exact immutable derivation.
+            # This observation grants no realization or activation authority.
+            if (package.parent != STORE or not PACKAGE.fullmatch(package.name)
+                    or not package.name.endswith("-" + revision[:8])
+                    or not re.fullmatch(r"/nix/store/[0-9a-z]{32}-grabowski-operator-"
+                                        + revision[:8] + r"\.drv", drv)):
+                raise ValueError("native desired package identity invalid")
+            if observe_main(config, env) != revision:
+                raise ValueError("protected main advanced during candidate verification")
+            return {"schema_version": 1, "kind": "heim_pc.native_app_desired_package",
+                    "operator_revision": revision, "package_path": str(package),
+                    "deriver": drv, "activation_authorized": False}
         info = json.loads(run(config, [config["nix"], "--store", "daemon",
                                         "path-info", "--json", str(package)], env=env))
         row = info.get(str(package)) if isinstance(info, dict) else None
@@ -813,6 +826,9 @@ def main() -> int:
     mode, args = sys.argv[2], sys.argv[3:]
     if mode == "active" and len(args) == 1:
         active_command(config, args[0])
+        return 0
+    if mode == "observe-package" and not args:
+        print(json.dumps(expected_package(config, observe_only=True), sort_keys=True))
         return 0
     if os.geteuid() != 0:
         raise PermissionError("native profile selection requires root")

@@ -4579,6 +4579,29 @@ class NativeNixBuildTests(unittest.TestCase):
         self.assertEqual(managed_build._native_build_argv(plan)[-1],
                          "path:.#grabowski-operator-pinned")
 
+    def test_operator_desired_package_constraint_preserves_receipt_identity(self):
+        legacy = self._operator_plan()
+        desired = "/nix/store/" + "a" * 32 + "-grabowski-operator-cccccccc"
+        plan = managed_build.native_nix_plan(
+            self.policy, repo=self.repo, revision=self.rev, ref=self.ref, home=self.home,
+            operator=True, expected_operator_package=desired)
+        self.assertEqual(plan["identity_sha256"], legacy["identity_sha256"])
+        self.assertEqual(plan["receipt"], legacy["receipt"])
+        self.assertEqual(plan["expected_operator_package"], desired)
+        with patch.object(managed_build, "_native_operator_projection"), \
+             patch.object(managed_build, "_native_read", return_value=b"/nix/store/different") as read, \
+             patch.object(managed_build.subprocess, "Popen") as start:
+            with self.assertRaisesRegex(managed_build.ManagedBuildError, "defer realization"):
+                managed_build.execute_native_nix(self.policy, plan, home=self.home)
+            self.assertIn("eval", read.call_args.args[0])
+            start.assert_not_called()
+        self.assertFalse(Path(plan["active_fence"]).exists())
+        self.assertFalse(Path(plan["receipt"]).exists())
+        with patch.object(managed_build, "_native_read", return_value=desired.encode()) as read:
+            managed_build._native_require_expected_operator_package(plan, self.home, self.repo)
+            self.assertEqual(read.call_args.kwargs["cwd"], self.repo)
+            self.assertNotIn("build", read.call_args.args[0])
+
     def test_operator_projection_failure_never_launches_daemon(self):
         plan = self._operator_plan()
         with patch.object(managed_build, "_native_operator_projection",
