@@ -2860,7 +2860,8 @@ def _native_operator_projection(plan: dict[str, Any], home: Path, scratch: Path)
 
 
 def native_nix_plan(policy: dict[str, Any], *, repo: Path, revision: str,
-                    ref: str, home: Path, operator: bool = False) -> dict[str, Any]:
+                    ref: str, home: Path, operator: bool = False,
+                    expected_operator_package: str | None = None) -> dict[str, Any]:
     reserve = policy.get("native_nix_minimum_free_bytes")
     if type(reserve) is not int or reserve < 1024**3:
         raise ManagedBuildError("native Nix minimum free-space policy is missing or invalid")
@@ -2875,6 +2876,11 @@ def native_nix_plan(policy: dict[str, Any], *, repo: Path, revision: str,
                 "target": NATIVE_OPERATOR_TARGET if operator else NATIVE_NIX_TARGET}
     if operator:
         identity.update(_native_operator_identity(source, home))
+    if expected_operator_package is not None:
+        if (not operator or not re.fullmatch(
+                r"/nix/store/[0-9a-z]{32}-grabowski-operator-"
+                + identity["operator_revision"][:8], expected_operator_package)):
+            raise ManagedBuildError("native desired operator package identity invalid")
     key = _sha256_json(identity)
     state = _expand_home(policy["state_root"], home) / "native-nix"
     root = Path(source["repository_root"])
@@ -2885,6 +2891,10 @@ def native_nix_plan(policy: dict[str, Any], *, repo: Path, revision: str,
     # filesystem growth/space guard, NOT a per-build allocation quota.
     return {"schema_version": 1, "kind": "heim_pc.native_nix_build_plan",
             **identity, "identity_sha256": key, "state_root": str(state),
+            # The expected output is a constraint on the same realization,
+            # not a new build identity. Existing valid receipts remain reusable.
+            **({"expected_operator_package": expected_operator_package}
+               if expected_operator_package is not None else {}),
             "out_link": str(state / "roots" / key),
             "receipt": str(state / "receipts" / (key + ".json")),
             "active_fence": str(state / "active.json"),
@@ -2915,6 +2925,21 @@ def _native_build_argv(plan: dict[str, Any]) -> list[str]:
             "--out-link", plan["out_link"], "--print-out-paths", source]
 
 
+def _native_require_expected_operator_package(plan: dict[str, Any], home: Path,
+                                              cwd: Path) -> None:
+    argv = [plan["nix_executable"], "--store", "daemon", "eval", "--raw",
+            "--no-update-lock-file", "--no-write-lock-file",
+            "--option", "accept-flake-config", "false",
+            "--option", "allow-import-from-derivation", "false",
+            "path:.#" + NATIVE_OPERATOR_TARGET + ".outPath"]
+    try:
+        observed = _native_read(argv, cwd=cwd, env=_native_environment(home)).decode("ascii").strip()
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        raise ManagedBuildError("native operator package identity evaluation failed") from exc
+    if observed != plan["expected_operator_package"]:
+        raise ManagedBuildError("protected-main operator recipe differs from active native recipe; defer realization")
+
+
 def _native_space_check(plan: dict[str, Any], initial: int) -> None:
     free = _native_free_bytes()
     if free < plan["minimum_free_bytes"] or initial - free >= plan["observed_growth_stop_bytes"]:
@@ -2929,6 +2954,9 @@ def _native_verify_closure(plan: dict[str, Any], home: Path) -> dict[str, Any]:
     package = plan["target"] == NATIVE_OPERATOR_TARGET
     release = None
     if package:
+        if ("expected_operator_package" in plan
+                and closure != plan["expected_operator_package"]):
+            raise ManagedBuildError("native realized operator package differs from desired package")
         if not re.fullmatch(r"/nix/store/[0-9a-z]{32}-grabowski-operator-" + plan["operator_revision"][:8], closure):
             raise ManagedBuildError("native Nix returned a non-operator package")
         try:
@@ -3135,7 +3163,9 @@ def execute_native_nix(policy: dict[str, Any], plan: dict[str, Any], *, home: Pa
             raise ManagedBuildError("native Nix build lifecycle is busy") from exc
         fresh = native_nix_plan(policy, repo=Path(plan["repository_root"]),
                                 revision=plan["source_revision"], ref=plan["source_ref"], home=home,
-                                **({"operator": True} if package else {}))
+                                **({"operator": True} if package else {}),
+                                **({"expected_operator_package": plan["expected_operator_package"]}
+                                   if "expected_operator_package" in plan else {}))
         if any(fresh[k] != plan[k] for k in fresh if k not in {"available_bytes", "blocked"}):
             raise ManagedBuildError("native Nix build identity drifted after planning")
         boot_id = _native_boot_id()
@@ -3182,6 +3212,10 @@ def execute_native_nix(policy: dict[str, Any], plan: dict[str, Any], *, home: Pa
                 _native_operator_projection(plan, home, cwd)
             except (OSError, ValueError, subprocess.SubprocessError) as exc:
                 raise ManagedBuildError("native operator source projection failed") from exc
+            # A changed Heim-PC recipe is not automatically admitted by
+            # the running system's root executor. Compare before realization.
+            if "expected_operator_package" in plan:
+                _native_require_expected_operator_package(plan, home, cwd)
             _native_space_check(plan, fresh["available_bytes"])
         incarnation = secrets.token_hex(32)
         _atomic_create_json(fence, {"schema_version": 1, "kind": "heim_pc.native_nix_active_fence",
@@ -3256,6 +3290,7 @@ def _parser() -> argparse.ArgumentParser:
     native.add_argument("--ref", required=True)
     native.add_argument("--dry-run", action="store_true")
     native.add_argument("--operator", action="store_true", help="build only the independent operator package (repository entrypoint)")
+    native.add_argument("--expected-operator-package", help="require the exact native desired store output before realization")
 
     plan = subparsers.add_parser("plan", help="emit a read-only managed-build plan")
     plan.add_argument("--repo", type=Path, required=True)
@@ -3355,7 +3390,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         home = Path(os.environ.get("HOME", "~")).expanduser().resolve()
         if args.operation == "native-nix":
             plan = native_nix_plan(policy, repo=args.repo, revision=args.revision, ref=args.ref, home=home,
-                                   **({"operator": True} if args.operator else {}))
+                                   **({"operator": True} if args.operator else {}),
+                                   **({"expected_operator_package": args.expected_operator_package}
+                                      if args.expected_operator_package is not None else {}))
             if args.dry_run:
                 print(json.dumps(plan, indent=2, sort_keys=True))
                 return 3 if plan["blocked"] else 0

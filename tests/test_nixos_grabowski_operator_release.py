@@ -86,6 +86,32 @@ class NativeReleaseTests(unittest.TestCase):
                         release.expected_package(config)
                     compatible.assert_not_called()
 
+    def test_desired_package_observation_has_no_realization_or_activation(self):
+        revision = "a" * 40
+        package = "/nix/store/" + "b" * 32 + "-grabowski-operator-" + revision[:8]
+        drv = "/nix/store/" + "c" * 32 + "-grabowski-operator-" + revision[:8] + ".drv"
+        config = {"base": "/nix/store/base", "recipe": "/recipe",
+                  "nix": "/bin/nix", "ca_file": "/ca"}
+        pin = SimpleNamespace(
+            OPERATOR_SITES={"operator.nix": None}, OPERATOR="operator.nix",
+            read_pin=lambda files: SimpleNamespace(revision=revision),
+            download_archive=lambda rev: b"archive",
+            prepare_operator=lambda files, *args: files,
+        )
+        with patch.dict(sys.modules, {"grabowski_source_pin": pin}), \
+             patch.object(release, "trusted_regular", return_value=b"recipe"), \
+             patch.object(release, "observe_main", return_value=revision), \
+             patch.object(release, "run", side_effect=[package, drv]) as run, \
+             patch.object(release, "compatible") as compatible:
+            result = release.expected_package(config, observe_only=True)
+            self.assertEqual(result["package_path"], package)
+            self.assertEqual(result["deriver"], drv)
+            self.assertEqual(result["operator_revision"], revision)
+            self.assertFalse(result["activation_authorized"])
+            self.assertEqual(run.call_count, 2)
+            self.assertTrue(all("eval" in call.args[1] for call in run.call_args_list))
+            compatible.assert_not_called()
+
     def test_observer_failure_logs_only_fixed_diagnostics(self):
         for output, expected in (
             (b'{"state":"failed","error_type":"ClientSnapshotError"}', "snapshot-verification"),

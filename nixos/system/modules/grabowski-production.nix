@@ -100,6 +100,13 @@ in
   };
 
   config = {
+    # Expose only read-only desired package observation from the existing
+    # immutable release runner; profile selection remains root-owned.
+    environment.systemPackages = lib.mkIf admit [
+      (pkgs.writeShellScriptBin "heim-pc-grabowski-package-observe" ''
+        exec ${nativeReleaseRunner} observe-package
+      '')
+    ];
     # Keep the exact derivation-backed executable available in both the
     # system Grabowski service and headless user-systemd review jobs.
     # /home is intentionally read-only, so user environment.d must live

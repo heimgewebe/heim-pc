@@ -57,6 +57,14 @@ class GrabowskiProductionPackagingTests(unittest.TestCase):
         self.assertIn('Unit = "grabowski-native-app-release-refresh.service";', timer)
         self.assertIn('appReleaseRefresh = "${./grabowski-native-app-release-refresh.py}";', production)
 
+    def test_native_desired_package_observer_reuses_existing_release_runner(self):
+        production = (MODULES / "grabowski-production.nix").read_text()
+        marker = 'pkgs.writeShellScriptBin "heim-pc-grabowski-package-observe"'
+        self.assertEqual(production.count(marker), 1)
+        observer = production.split(marker, 1)[1].split("''", 2)[1]
+        self.assertIn('exec ${nativeReleaseRunner} observe-package', observer)
+        self.assertNotIn("sudo", observer)
+
     def test_ntfy_retry_is_pinned_unprivileged_and_does_not_create_alerts(self):
         production = (MODULES / "grabowski-production.nix").read_text()
         service = production.split(
