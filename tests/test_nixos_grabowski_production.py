@@ -373,7 +373,7 @@ class GrabowskiProductionPackagingTests(unittest.TestCase):
         self.assertIn('unitConfig.DefaultDependencies = false;', production)
         self.assertIn('after = [ "basic.target" "grabowski-private-policy-install.service" ];', production)
         self.assertIn('requires = [ "grabowski-privileged-broker.socket" "grabowski-private-policy-install.service" "grabowski-runtime-schema-install.service" ];', production)
-        self.assertIn('wants = [ "network.target" "user@1000.service" ];', production)
+        self.assertIn('wants = [ "network.target" "user@1000.service" "heim-pc-browser-bootstrap.service" ];', production)
         self.assertIn('systemd.services."user@1000" = lib.mkIf admit {', production)
         self.assertIn('overrideStrategy = "asDropin";', production)
         self.assertIn('unitConfig.StartLimitIntervalSec = "0";', production)
