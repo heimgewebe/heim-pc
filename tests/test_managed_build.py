@@ -4669,6 +4669,28 @@ class NativeNixBuildTests(unittest.TestCase):
                 managed_build.execute_native_nix(self.policy, self.plan(), home=self.home)
             self.assertEqual(popen.call_count, 1)
 
+    def test_operator_plan_binds_new_full_contract_identity(self):
+        from types import SimpleNamespace
+        self.source.update(source_ref="refs/heads/main", source_authority="observed-main")
+        old_revision, target = "a" * 40, "c" * 40
+        lock, contract = "d" * 64, "f" * 64
+        old = SimpleNamespace(revision=old_revision, lock=lock,
+                              release=old_revision[:8] + "-nixos-lock" + lock[:12] + "-contract" + "e" * 12)
+        helper = Mock(OPERATOR="nixos/system/modules/grabowski-operator-package.nix")
+        helper.read_pin.return_value = old
+        helper.download_archive.return_value = b"exact target archive"
+        helper.archive_identity.return_value = (lock, contract)
+        helper.release_id.side_effect = lambda revision, lock, contract: (
+            revision[:8] + "-nixos-lock" + lock[:12] + "-contract" + contract[:12])
+        with patch.object(managed_build, "_native_operator_revision", return_value=target), \
+             patch.object(managed_build, "_native_operator_pin_module", return_value=helper), \
+             patch.object(managed_build, "_native_read", return_value=b"pinned recipe"):
+            result = managed_build._native_operator_identity(self.source, self.home)
+        self.assertEqual(result["operator_release_id"], "cccccccc-nixos-lock" + "d" * 12 + "-contract" + "f" * 12)
+        helper.download_archive.assert_called_once_with(target)
+        helper.archive_identity.assert_called_once_with(b"exact target archive", target)
+        self.assertEqual(result["operator_lock_sha256"], lock)
+
     def test_operator_requires_main_before_remote_access(self):
         with patch.object(managed_build, "_native_read") as read:
             with self.assertRaisesRegex(managed_build.ManagedBuildError, "observed Heim-PC main"):

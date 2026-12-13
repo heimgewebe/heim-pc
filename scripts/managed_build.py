@@ -2797,7 +2797,7 @@ def _native_operator_pin_module():
     return grabowski_source_pin
 
 
-def _native_operator_identity(source: dict[str, Any], home: Path) -> dict[str, str]:
+def _native_operator_revision(source: dict[str, Any], home: Path) -> str:
     if source["source_ref"] != "refs/heads/main":
         raise ManagedBuildError("operator build requires observed Heim-PC main")
     git = source["git_executable"]
@@ -2807,7 +2807,13 @@ def _native_operator_identity(source: dict[str, Any], home: Path) -> dict[str, s
     fields = raw.decode("ascii").strip().split("\t")
     if len(fields) != 2 or not NATIVE_NIX_REVISION_RE.fullmatch(fields[0]) or fields[1] != "refs/heads/main":
         raise ManagedBuildError("operator upstream main observation invalid")
-    revision = fields[0]
+    return fields[0]
+
+
+def _native_operator_identity(source: dict[str, Any], home: Path) -> dict[str, str]:
+    revision = _native_operator_revision(source, home)
+    git = source["git_executable"]
+    env = _native_environment(home)
     pin = _native_operator_pin_module()
     root = Path(source["repository_root"])
     raw = _native_read([git, "-C", str(root), "show",
@@ -2816,8 +2822,16 @@ def _native_operator_identity(source: dict[str, Any], home: Path) -> dict[str, s
     prefix = f"{old.revision[:8]}-nixos-lock{old.lock[:12]}-contract"
     if not old.release.startswith(prefix) or not re.fullmatch(r"[0-9a-f]{12}", old.release[len(prefix):]):
         raise ManagedBuildError("operator recipe release identity invalid")
-    return {"operator_revision": revision,
-            "operator_release_id": revision[:8] + old.release[8:],
+    # Planning binds the actual full target contract, including an internal
+    # module addition. The existing projection independently validates the
+    # old archive, additive compatibility and the exact pin before build.
+    target_release = old.release
+    if revision != old.revision:
+        lock, contract = pin.archive_identity(pin.download_archive(revision), revision)
+        if lock != old.lock:
+            raise ManagedBuildError("operator runtime lock changed; separate packaging required")
+        target_release = pin.release_id(revision, lock, contract)
+    return {"operator_revision": revision, "operator_release_id": target_release,
             "operator_lock_sha256": old.lock}
 
 
@@ -2854,8 +2868,7 @@ def _native_operator_projection(plan: dict[str, Any], home: Path, scratch: Path)
         (scratch / path).write_text(content, encoding="utf-8")
     # The source recipe was exported by exact commit, not local mutable files.
     # Do not silently build a now-superseded upstream main.
-    if _native_operator_identity(plan, home) != {
-            key: plan[key] for key in ("operator_revision", "operator_release_id", "operator_lock_sha256")}:
+    if _native_operator_revision(plan, home) != revision:
         raise ManagedBuildError("operator upstream main changed during projection")
 
 

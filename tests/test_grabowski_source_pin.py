@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import importlib.util
 import io
+import json
+from copy import deepcopy
 import subprocess
 import sys
 import tarfile
@@ -36,8 +38,8 @@ def archive(revision, lock=LOCK, contract=CONTRACT, duplicate=False):
     return data.getvalue()
 
 
-def fixture_files(revision, data):
-    release = pin.release_id(revision, pin.digest(LOCK), pin.digest(CONTRACT))
+def fixture_files(revision, data, contract=CONTRACT):
+    release = pin.release_id(revision, pin.digest(LOCK), pin.digest(contract))
     tokens = (release, revision, revision[:8], pin.sri(data), pin.digest(LOCK))
     files = {}
     for path, counts in pin.SITES.items():
@@ -51,6 +53,22 @@ def fixture_files(revision, data):
             parts.extend(f"{token}\n" for _ in range(count))
         files[path] = "".join(parts)
     return files
+
+
+def entrypoint_contract():
+    return {"schema_version": 4, "mode": "module", "module": "grabowski_operator",
+            "source": "src/grabowski_runtime.py", "expected_tools": ["one", "two"],
+            "runtime_assets": [{"source": "config/a.json", "destination": "config/a.json"}],
+            "spawn_dependencies": [{"kind": "python_module", "launcher_module": "grabowski_tasks",
+                                    "spawned_module": "grabowski_worker_process"}],
+            "supporting_sources": [
+                {"module": "grabowski_tasks", "source": "src/grabowski_tasks.py"},
+                {"module": "grabowski_operator_core", "source": "src/grabowski_operator.py"},
+            ]}
+
+
+def contract_bytes(contract):
+    return json.dumps(contract, sort_keys=True).encode()
 
 
 class SourcePinTests(unittest.TestCase):
@@ -87,6 +105,59 @@ class SourcePinTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "topology drift"):
             pin.prepare_operator({**files, pin.OPERATOR: files[pin.OPERATOR] + OLD},
                                  self.old, NEW, self.new)
+
+    def test_additive_operator_inventory_uses_actual_new_contract_digest(self):
+        old = entrypoint_contract()
+        new = deepcopy(old)
+        new["supporting_sources"].insert(1, {"module": "grabowski_chronik_outbox_release",
+                                             "source": "src/grabowski_chronik_outbox_release.py"})
+        old_raw, new_raw = contract_bytes(old), contract_bytes(new)
+        original, candidate = archive(OLD, contract=old_raw), archive(NEW, contract=new_raw)
+        files = fixture_files(OLD, original, old_raw)
+        projected = pin.prepare_operator({p: files[p] for p in pin.OPERATOR_SITES},
+                                         original, NEW, candidate)
+        expected = fixture_files(NEW, candidate, new_raw)
+        self.assertEqual(projected, {p: expected[p] for p in pin.OPERATOR_SITES})
+        self.assertEqual(pin.read_pin(projected).release,
+                         pin.release_id(NEW, pin.digest(LOCK), pin.digest(new_raw)))
+        with self.assertRaisesRegex(ValueError, "lock or entrypoint changed"):
+            pin.prepare(files, original, NEW, candidate)
+
+    def test_internal_additions_cannot_change_existing_mappings_or_system_fields(self):
+        old = entrypoint_contract()
+        added = {"module": "grabowski_internal", "source": "src/grabowski_internal.py"}
+        new = deepcopy(old)
+        new["supporting_sources"].append(added)
+        self.assertTrue(pin.compatible_contracts(contract_bytes(old), contract_bytes(new)))
+        variants = []
+        for field, value in (("schema_version", 4.0), ("expected_tools", ["one", "two", "three"]),
+                             ("runtime_assets", []), ("spawn_dependencies", [])):
+            variant = deepcopy(new)
+            variant[field] = value
+            variants.append(variant)
+        for mapping in ({"module": "grabowski_nixos_integrity", "source": "src/grabowski_nixos_integrity.py"},
+                        {"module": "grabowski_runtime", "source": "src/grabowski_runtime.py"},
+                        {"module": "grabowski_transport_ingress", "source": "src/grabowski_transport_ingress.py"},
+                        {"module": "grabowski_external_connector_gateway", "source": "src/grabowski_external_connector_gateway.py"},
+                        {"module": "json", "source": "src/json.py"},
+                        {"module": "grabowski_alias", "source": "src/other.py"},
+                        {"module": "grabowski_tasks", "source": "src/grabowski_tasks.py"}):
+            variant = deepcopy(old)
+            variant["supporting_sources"].append(mapping)
+            variants.append(variant)
+        variant = deepcopy(new)
+        variant["supporting_sources"].pop(0)
+        variants.append(variant)
+        variant = deepcopy(new)
+        variant["supporting_sources"][0]["source"] = "src/grabowski_other.py"
+        variants.append(variant)
+        variant = deepcopy(new)
+        variant["supporting_sources"].reverse()
+        variants.append(variant)
+        for variant in variants:
+            with self.subTest(variant=variant):
+                self.assertFalse(pin.compatible_contracts(contract_bytes(old), contract_bytes(variant)))
+        self.assertFalse(pin.compatible_contracts(contract_bytes(new), contract_bytes(old)))
 
     def test_current_pin_noop(self):
         self.assertEqual(pin.prepare(self.files, self.old, OLD, self.old), self.files)

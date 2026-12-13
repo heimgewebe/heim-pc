@@ -3,7 +3,8 @@
 
 Default: print a Git patch. --apply: apply that patch to clean pin files in
 the current checkout. No commit, push, build, deployment or activation.
-Lock/entrypoint changes require a separate packaging update.
+Dependency-lock or system-facing entrypoint changes require a separate
+packaging update. Pure additive internal module inventory changes do not.
 """
 from __future__ import annotations
 
@@ -12,6 +13,7 @@ import base64
 import difflib
 import hashlib
 import io
+import json
 import re
 import subprocess
 import sys
@@ -43,6 +45,9 @@ OPERATOR_SITES = {path: SITES[path] for path in (
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 HEX256 = re.compile(r"[0-9a-f]{64}\Z")
 SRI = re.compile(r"sha256-[A-Za-z0-9+/]{43}=\Z")
+INTERNAL_MODULE = re.compile(r"grabowski_[a-z][a-z0-9_]*\Z")
+SYSTEM_OWNED_MODULES = frozenset({"grabowski_operator", "grabowski_nixos_integrity",
+    "grabowski_transport_ingress", "grabowski_external_connector_gateway"})
 
 
 @dataclass(frozen=True)
@@ -82,7 +87,7 @@ def read_pin(files: dict[str, str]) -> Pin:
     return pin
 
 
-def archive_identity(data: bytes, revision: str) -> tuple[str, str]:
+def archive_identity_bytes(data: bytes, revision: str) -> tuple[bytes, bytes]:
     if not SHA.fullmatch(revision) or len(data) > MAX_ARCHIVE_BYTES:
         raise ValueError("invalid archive identity or size")
     expected = {f"grabowski-{revision}/{path}": path for path in (LOCK_PATH, CONTRACT_PATH)}
@@ -100,10 +105,94 @@ def archive_identity(data: bytes, revision: str) -> tuple[str, str]:
             raw = stream.read(MAX_IDENTITY_BYTES + 1)
             if len(raw) != member.size:
                 raise ValueError(f"invalid archive identity member size: {path}")
-            seen[path] = digest(raw)
+            seen[path] = raw
     if set(seen) != {LOCK_PATH, CONTRACT_PATH}:
         raise ValueError("archive does not contain the exact revision-bound identity files")
     return seen[LOCK_PATH], seen[CONTRACT_PATH]
+
+
+def archive_identity(data: bytes, revision: str) -> tuple[str, str]:
+    lock, contract = archive_identity_bytes(data, revision)
+    return digest(lock), digest(contract)
+
+
+def _unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate entrypoint contract field")
+        result[key] = value
+    return result
+
+
+def compatible_contracts(base: bytes, candidate: bytes) -> bool:
+    """Keep the full contract identity; relax only proven private additions.
+
+    Shared module mappings and their order must remain identical. Every new
+    mapping has a canonical, non-reserved Grabowski module/source pair. All
+    other contract fields, including tools, assets and spawn dependencies,
+    remain exact. This is deliberately not a generic ABI bypass.
+    """
+    if base == candidate:
+        return True
+    try:
+        old, new = (json.loads(raw, object_pairs_hook=_unique_object)
+                    for raw in (base, candidate))
+        if not isinstance(old, dict) or not isinstance(new, dict):
+            return False
+        before, after = old.pop("supporting_sources"), new.pop("supporting_sources")
+        # Canonical JSON comparison retains types (True is not the integer 1).
+        if (json.dumps(old, sort_keys=True, separators=(",", ":"), allow_nan=False)
+                != json.dumps(new, sort_keys=True, separators=(",", ":"), allow_nan=False)
+                or type(old.get("schema_version")) is not int or old["schema_version"] != 4
+                or old.get("mode") != "module"
+                or old.get("module") != "grabowski_operator"
+                or old.get("source") != "src/grabowski_runtime.py"):
+            return False
+        def inventory(items):
+            if not isinstance(items, list) or not items:
+                raise ValueError("missing module inventory")
+            names, sources = {old["module"]}, {old["source"]}
+            for entry in items:
+                if (not isinstance(entry, dict) or set(entry) != {"module", "source"}
+                        or not isinstance(entry["module"], str)
+                        or not isinstance(entry["source"], str)
+                        or entry["module"] in names or entry["source"] in sources):
+                    raise ValueError("invalid or duplicate module inventory")
+                names.add(entry["module"])
+                sources.add(entry["source"])
+            return names
+        names = inventory(before)
+        inventory(after)
+        if [entry for entry in after if entry["module"] in names] != before:
+            return False
+        additions = [entry for entry in after if entry["module"] not in names]
+        return bool(additions) and all(INTERNAL_MODULE.fullmatch(entry["module"])
+                   and entry["module"] not in SYSTEM_OWNED_MODULES
+                   and entry["source"] == f'src/{entry["module"]}.py'
+                   for entry in additions)
+    except (ValueError, KeyError, TypeError):
+        return False
+
+
+def project_pin(old: Pin, old_archive: bytes, revision: str, new_archive: bytes,
+                *, operator_only: bool = False) -> Pin:
+    if sri(old_archive) != old.source_hash:
+        raise ValueError("existing source archive does not match pinned hash")
+    lock_bytes, contract_bytes = archive_identity_bytes(old_archive, old.revision)
+    lock, contract = digest(lock_bytes), digest(contract_bytes)
+    if old.lock != lock or old.release != release_id(old.revision, lock, contract):
+        raise ValueError("existing release identity does not match its verified archive")
+    new_lock_bytes, new_contract_bytes = archive_identity_bytes(new_archive, revision)
+    if (new_lock_bytes != lock_bytes or not (
+            new_contract_bytes == contract_bytes or
+            (operator_only and compatible_contracts(contract_bytes, new_contract_bytes)))):
+        raise ValueError("runtime lock or entrypoint changed; use a separate reviewed packaging update")
+    new = Pin(revision, release_id(revision, digest(new_lock_bytes), digest(new_contract_bytes)),
+              sri(new_archive), digest(new_lock_bytes))
+    if old.revision == revision and old != new:
+        raise ValueError("archive bytes changed for the same source revision")
+    return new
 
 
 def prepare(files: dict[str, str], old_archive: bytes, revision: str, new_archive: bytes) -> dict[str, str]:
@@ -122,17 +211,7 @@ def _prepare(files: dict[str, str], old_archive: bytes, revision: str, new_archi
     if set(files) != set(sites):
         raise ValueError("pin file set changed")
     old = read_pin(files)
-    if sri(old_archive) != old.source_hash:
-        raise ValueError("existing source archive does not match pinned hash")
-    lock, contract = archive_identity(old_archive, old.revision)
-    if old.lock != lock or old.release != release_id(old.revision, lock, contract):
-        raise ValueError("existing release identity does not match its verified archive")
-    new_lock, new_contract = archive_identity(new_archive, revision)
-    if (new_lock, new_contract) != (lock, contract):
-        raise ValueError("runtime lock or entrypoint changed; use a separate reviewed packaging update")
-    new = Pin(revision, release_id(revision, lock, contract), sri(new_archive), lock)
-    if old.revision == revision and old != new:
-        raise ValueError("archive bytes changed for the same source revision")
+    new = project_pin(old, old_archive, revision, new_archive, operator_only=sites == OPERATOR_SITES)
     replacements = dict(zip(old.tokens, new.tokens))
     pattern = re.compile("|".join(re.escape(token) for token in sorted(old.tokens, key=len, reverse=True)))
     changed = {}

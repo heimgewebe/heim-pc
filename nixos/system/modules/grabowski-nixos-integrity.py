@@ -82,7 +82,7 @@ def _contract_entries(contract: dict[str, Any]) -> tuple[dict[str, str], dict[st
     if not isinstance(tools, list) or len(tools) != 209 or len(set(tools)) != 209:
         raise ValueError("209-tool contract absent")
     supporting = contract.get("supporting_sources")
-    if not isinstance(supporting, list) or len(supporting) != 140:
+    if not isinstance(supporting, list) or not supporting:
         raise ValueError("canonical source mapping incomplete")
     review_tools = {
         "pr_review_gate": "tools/pr_review_gate.py",
