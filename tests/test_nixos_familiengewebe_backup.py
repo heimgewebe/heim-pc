@@ -1,10 +1,13 @@
 """Exercise the native backup orchestration with disposable data only."""
+import io
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 
@@ -125,14 +128,68 @@ with (root / "log.jsonl").open("a") as log:
         self.assertIn("91% full", result.stderr)
         commands = [json.loads(line).get("source", "") for line in self.log.read_text().splitlines()]
         tar, = [line for line in commands if "tar -C /" in line]
-        self.assertEqual(tar.split(" -- ")[1].split(), [
-            "etc/familiengewebe/runtime.env",
-            "etc/familiengewebe/briefing-member",
+        self.assertEqual(shlex.split(tar)[:9], [
+            "sudo", "-n", "flock", "-s", "-w", "60",
+            "/run/lock/familiengewebe-deploy.lock", "bash", "-ec",
+        ])
+        self.assertIn("etc/familiengewebe/briefing-member", tar)
+        self.assertIn("etc/familiengewebe/briefing-ntfy-topic", tar)
+        self.assertEqual(len(self.snapshots()), 2)
+
+    def test_ntfy_recovery_archive_is_complete_or_fails_closed(self):
+        result = self.invoke()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        commands = [json.loads(line).get("source", "") for line in self.log.read_text().splitlines()]
+        command, = [line for line in commands if "tar -C /" in line]
+        script = shlex.split(command)[-1]
+        fixture = self.root / "source"
+        fixture.mkdir()
+        # Run the actual remote path-selection program against an isolated
+        # fixture owned by this test user, never the real root filesystem.
+        script = script.replace("cd /\n", 'cd "$FIXTURE"\n').replace(
+            "tar -C / -cf -", 'tar -C "$FIXTURE" -cf -')
+        baseline = {
+            "etc/familiengewebe/runtime.env", "etc/familiengewebe/briefing-member",
             "etc/familiengewebe/briefing-ntfy-topic",
             "etc/systemd/system/familiengewebe-tailnet.service",
             "var/lib/familiengewebe-tailnet", "var/lib/private/familiengewebe-tailnet",
-        ])
-        self.assertEqual(len(self.snapshots()), 2)
+        }
+        optional = {
+            "etc/familiengewebe/changes-recipients.json": 0o600,
+            "etc/ntfy/server.yml": 0o640,
+            "etc/apt/sources.list.d/ntfy.list": 0o644,
+            "etc/apt/keyrings/ntfy.gpg": 0o644,
+        }
+        def put(name, mode):
+            path = fixture / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"synthetic recovery input")
+            path.chmod(mode)
+        for name in baseline:
+            put(name, 0o600)
+        def archive():
+            return subprocess.run(["bash", "-ec", script],
+                                  env={**os.environ, "FIXTURE": str(fixture)},
+                                  capture_output=True, timeout=20)
+        def names(result):
+            self.assertEqual(result.returncode, 0, result.stderr)
+            with tarfile.open(fileobj=io.BytesIO(result.stdout)) as stream:
+                return {member.name: member.mode for member in stream.getmembers()}
+        self.assertEqual(set(names(archive())), baseline)
+        for name, mode in optional.items():
+            put(name, mode)
+        complete = names(archive())
+        self.assertEqual(set(complete), baseline | set(optional))
+        for name, mode in optional.items():
+            self.assertEqual(complete[name], mode)
+        config = fixture / "etc/ntfy/server.yml"
+        config.unlink()
+        self.assertNotEqual(archive().returncode, 0)
+        put("etc/ntfy/server.yml", 0o644)
+        self.assertNotEqual(archive().returncode, 0)
+        config.unlink()
+        config.symlink_to(fixture / "etc/familiengewebe/runtime.env")
+        self.assertNotEqual(archive().returncode, 0)
 
     def test_missing_repository_does_not_contact_source(self):
         self.assertNotEqual(self.invoke(configured=False).returncode, 0)
