@@ -79,6 +79,7 @@ let
   admit = cfg.enable && packagesPresent && releaseBound;
 in
 {
+  imports = [ ./browser-release.nix ];
   options.heimPc.grabowskiProduction = {
     enable = lib.mkEnableOption
       "full system-level Grabowski and its single privileged broker (never the demo)";
@@ -100,6 +101,7 @@ in
   };
 
   config = {
+    heimPc.browserRelease.enable = lib.mkIf admit true;
     # Expose only read-only desired package observation from the existing
     # immutable release runner; profile selection remains root-owned.
     environment.systemPackages = lib.mkIf admit [
@@ -374,9 +376,9 @@ in
     systemd.services.grabowski-operator = lib.mkIf admit {
       description = "Full Grabowski operator, headless system scope";
       wantedBy = [ "multi-user.target" ];
-      wants = [ "network.target" "user@1000.service" ];
+      wants = [ "network.target" "user@1000.service" "heim-pc-browser-bootstrap.service" ];
       requires = [ "grabowski-privileged-broker.socket" "grabowski-private-policy-install.service" "grabowski-runtime-schema-install.service" ];
-      after = [ "network.target" "user@1000.service" "grabowski-private-policy-install.service" "grabowski-runtime-schema-install.service" "grabowski-privileged-broker.socket" ];
+      after = [ "network.target" "user@1000.service" "grabowski-private-policy-install.service" "grabowski-runtime-schema-install.service" "grabowski-privileged-broker.socket" "heim-pc-browser-bootstrap.service" ];
       # A persistent broken user manager must not leave the operator in
       # start-limit-hit after a brief series of failures. Restart is bounded
       # by RestartSec, not abandoned after a fixed count.
@@ -418,8 +420,9 @@ in
           "GRABOWSKI_BWRAP_BIN=${pkgs.bubblewrap}/bin/bwrap"
           # Expose only the installed reviewer executable to the system service.
           "GRABOWSKI_CODEX_BIN=/home/alex/.nix-profile/bin/codex"
-          # Use the immutable Nixpkgs Chrome wrapper: it supplies EGL/GL runtime library paths.
-          "GRABOWSKI_BROWSER_EXECUTABLES=${pkgs.google-chrome}/bin/google-chrome-stable"
+          # Resolve the root-owned native profile to the immutable Nixpkgs
+          # Chrome wrapper for each worker. Never trust a user profile here.
+          "GRABOWSKI_BROWSER_EXECUTABLES=${config.heimPc.browserRelease.profilePath}/bin/google-chrome-stable"
           # Subscription-backed Claude Code lives in the user Nix profile;
           # append it last so pinned system tools keep precedence.
           "PATH=/run/wrappers/bin:${cfg.brokerPackage}/bin:${pkgs.coreutils}/bin:${pkgs.git}/bin:${pkgs.systemd}/bin:${pkgs.openssh}/bin:${pkgs.tailscale}/bin:${pkgs.procps}/bin:${pkgs.iproute2}/bin:${pkgs.tmux}/bin:/run/current-system/sw/bin:/home/alex/.nix-profile/bin"

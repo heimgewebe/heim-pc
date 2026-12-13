@@ -11,9 +11,10 @@ let
     ];
   });
 in {
-  imports = [ ./google-drive.nix ./ipad-virtual-monitor.nix ];
+  imports = [ ./google-drive.nix ./ipad-virtual-monitor.nix ./browser-release.nix ];
   options.heimPc.desktop.enable = lib.mkEnableOption "KDE Plasma/Wayland workstation profile";
   config = lib.mkIf cfg.enable {
+    heimPc.browserRelease.enable = true;
     services.xserver.enable = true;
     services.displayManager.sddm.enable = true;
     services.displayManager.sddm.wayland.enable = true;
@@ -33,6 +34,7 @@ in {
     # Host-side desktop entry only: the existing infra release owns the CLI.
     # Install only for the account owning the cockpit and its tmux sessions.
     users.users.alex.packages = [
+      config.heimPc.browserRelease.launcherPackage
       (pkgs.writeTextDir "share/applications/ssh-cockpit.desktop"
         (builtins.readFile ./ssh-cockpit.desktop))
     ];
@@ -69,7 +71,7 @@ in {
       isNormalUser = true;
       uid = 1001;
       description = "Independent remote desktop (ander)";
-      packages = [ pkgs.google-chrome ]; # Browser only in the remote user profile.
+      packages = [ config.heimPc.browserRelease.launcherPackage ];
     };
 
     # Retain the active Gen19 XRDP password-login KWallet unlock.
