@@ -655,7 +655,7 @@ class T(unittest.TestCase):
         self.assertIn('services.displayManager.defaultSession = "plasma";', desktop)
         self.assertIn("users.users.ander = {", desktop)
         self.assertIn("uid = 1001;", desktop)
-        self.assertIn("packages = [ pkgs.google-chrome ];", desktop)
+        self.assertIn("packages = [ config.heimPc.browserRelease.launcherPackage ];", desktop)
         self.assertNotIn("pkgs.firefox", desktop)
         self.assertIn("services.displayManager.sddm.wayland.enable = true;", desktop)
         self.assertIn("services.displayManager.autoLogin.enable = true;", desktop)
