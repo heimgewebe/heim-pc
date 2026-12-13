@@ -110,15 +110,57 @@ class BrowserRelease(unittest.TestCase):
         self.assertEqual(self.profile.read_text(), "retain me")
         self.assertFalse(self.calls.exists())
 
+    def test_refresh_only_publishes_already_realized_upstream_candidate(self):
+        body = SOURCE.split('name = "heim-pc-browser-refresh";', 1)[1]
+        body = body.split("text = ''\n", 1)[1].split("\n    '';", 1)[0]
+        body = body.replace("${config.system.nixos.release}", "26.11")
+        publisher = self.root / "publisher"
+        publisher.write_text(
+            "#!/bin/sh\n"
+            'printf "%s %s\n" "$1" "$2" >> "$PROFILE_CALLS"\n'
+        )
+        publisher.chmod(0o755)
+        body = body.replace("${publish}/bin/heim-pc-browser-publish", str(publisher))
+        tools = self.root / "tools"
+        nix = tools / "nix"
+        nix.write_text(
+            "#!/bin/sh\nset -eu\n"
+            'test "$1" = eval\n'
+            'printf "%s\n" "$CANDIDATE"\n'
+        )
+        nix.chmod(0o755)
+        nix_store = tools / "nix-store"
+        nix_store.write_text(
+            "#!/bin/sh\nset -eu\n"
+            'test "$1" = --check-validity\n'
+            'test "$2" = "$CANDIDATE"\n'
+            'test "$REALIZED" = yes\n'
+        )
+        nix_store.chmod(0o755)
+        env = {**self.env, "CANDIDATE": str(self.new), "REALIZED": "no"}
+        result = subprocess.run(["bash", "-euo", "pipefail", "-c", body],
+                                env=env, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 75, result.stderr)
+        self.assertFalse(self.calls.exists())
+        result = subprocess.run(["bash", "-euo", "pipefail", "-c", body],
+                                env={**env, "REALIZED": "yes"},
+                                text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.calls.read_text().splitlines(), [f"refresh {self.new}"])
+
     def test_shared_runtime_authority_and_refresh_contract(self):
         desktop = (MODULES / "desktop.nix").read_text()
         operator = (MODULES / "grabowski-production.nix").read_text()
         self.assertIn('profile = "/nix/var/nix/profiles/heim-pc-browser";', SOURCE)
         self.assertIn('nix-env --profile "$profile" --set "$candidate"', SOURCE)
         self.assertIn("exec ${profile}/bin/google-chrome-stable", SOURCE)
-        self.assertIn("github:NixOS/nixpkgs/nixos-${config.system.nixos.release}#google-chrome", SOURCE)
-        self.assertIn('--out-link "$candidate/result"', SOURCE)
-        self.assertIn("systemd.timers.heim-pc-browser-refresh", SOURCE)
+        self.assertIn("github:NixOS/nixpkgs/nixos-${config.system.nixos.release}#google-chrome.outPath", SOURCE)
+        self.assertIn('nix-store --check-validity "$candidate"', SOURCE)
+        self.assertIn("nix eval --impure --refresh --raw", SOURCE)
+        self.assertIn("--option allow-import-from-derivation false", SOURCE)
+        self.assertNotIn("nix build", SOURCE)
+        self.assertNotIn("systemd.timers.heim-pc-browser-refresh", SOURCE)
+        self.assertIn("systemd.services.heim-pc-browser-refresh", SOURCE)
         self.assertIn("--replace-fail '${pkgs.google-chrome}/bin/google-chrome-stable'", SOURCE)
         self.assertEqual(desktop.count("config.heimPc.browserRelease.launcherPackage"), 2)
         self.assertNotIn("packages = [ pkgs.google-chrome ];", desktop)

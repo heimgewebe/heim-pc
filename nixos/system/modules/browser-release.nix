@@ -64,13 +64,19 @@ let
     text = ''
       set -euo pipefail
       umask 077
-      # Keep the candidate GC-rooted until the native profile owns it.
-      candidate="$(mktemp -d "$RUNTIME_DIRECTORY/candidate.XXXXXX")"
-      trap 'rm -rf -- "$candidate"' EXIT
+      # Resolve the official stable package without realizing it. Publication
+      # consumes an existing realization; it never creates another automated
+      # build lane or a second shared-store budget authority.
       export NIXPKGS_ALLOW_UNFREE=1
-      nix build --impure --refresh --out-link "$candidate/result" \
-        'github:NixOS/nixpkgs/nixos-${config.system.nixos.release}#google-chrome'
-      ${publish}/bin/heim-pc-browser-publish refresh "$candidate/result"
+      candidate="$(nix eval --impure --refresh --raw \
+        --no-write-lock-file --option accept-flake-config false \
+        --option allow-import-from-derivation false \
+        'github:NixOS/nixpkgs/nixos-${config.system.nixos.release}#google-chrome.outPath')"
+      if ! nix-store --check-validity "$candidate"; then
+        echo "Chrome candidate is not realized; use the existing managed build authority first" >&2
+        exit 75
+      fi
+      ${publish}/bin/heim-pc-browser-publish refresh "$candidate"
     '';
   };
 
@@ -124,28 +130,20 @@ in {
     };
 
     systemd.services.heim-pc-browser-refresh = {
-      description = "Refresh Chrome independently of the NixOS generation";
+      description = "Publish an already realized Chrome package independently of the NixOS generation";
       wants = [ "network-online.target" "nix-daemon.socket" ];
       after = [ "network-online.target" "nix-daemon.socket" "systemd-tmpfiles-setup.service" "heim-pc-browser-bootstrap.service" ];
       serviceConfig = {
         Type = "oneshot";
         ExecStart = "${refresh}/bin/heim-pc-browser-refresh";
-        RuntimeDirectory = "heim-pc-browser-refresh";
-        RuntimeDirectoryMode = "0700";
-        TimeoutStartSec = "30min";
+        TimeoutStartSec = "2min";
         Nice = 10;
         UMask = "0077";
       };
     };
 
-    systemd.timers.heim-pc-browser-refresh = {
-      wantedBy = [ "timers.target" ];
-      timerConfig = {
-        OnBootSec = "10min";
-        OnCalendar = "*-*-* 04,16:00:00";
-        Persistent = true;
-        RandomizedDelaySec = "10min";
-      };
-    };
+    # No scheduled Nix realization here. Chrome may require a local build
+    # (unfree package); only the existing managed build authority may schedule it.
+    # An operator invokes the publication service after a realized candidate exists.
   };
 }
