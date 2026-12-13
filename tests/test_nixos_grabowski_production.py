@@ -194,11 +194,11 @@ class GrabowskiProductionPackagingTests(unittest.TestCase):
         self.assertIn("stat.S_ISREG(candidate_runner.lstat().st_mode)", operator)
         self.assertIn("candidate_runner.read_bytes() != candidate_asset.read_bytes()", operator)
 
-    def test_browser_worker_allowlists_the_pinned_nixpkgs_chrome(self):
+    def test_browser_worker_allowlists_the_root_owned_nix_chrome_profile(self):
         production = (MODULES / "grabowski-production.nix").read_text()
         operator = production.split("systemd.services.grabowski-operator = ", 1)[1]
         self.assertIn(
-            '"GRABOWSKI_BROWSER_EXECUTABLES=${pkgs.google-chrome}/bin/google-chrome-stable"',
+            '"GRABOWSKI_BROWSER_EXECUTABLES=${config.heimPc.browserRelease.profilePath}/bin/google-chrome-stable"',
             operator,
         )
         self.assertNotIn("${pkgs.google-chrome}/share/google/chrome/chrome", operator)
@@ -373,7 +373,7 @@ class GrabowskiProductionPackagingTests(unittest.TestCase):
         self.assertIn('unitConfig.DefaultDependencies = false;', production)
         self.assertIn('after = [ "basic.target" "grabowski-private-policy-install.service" ];', production)
         self.assertIn('requires = [ "grabowski-privileged-broker.socket" "grabowski-private-policy-install.service" "grabowski-runtime-schema-install.service" ];', production)
-        self.assertIn('wants = [ "network.target" "user@1000.service" ];', production)
+        self.assertIn('wants = [ "network.target" "user@1000.service" "heim-pc-browser-bootstrap.service" ];', production)
         self.assertIn('systemd.services."user@1000" = lib.mkIf admit {', production)
         self.assertIn('overrideStrategy = "asDropin";', production)
         self.assertIn('unitConfig.StartLimitIntervalSec = "0";', production)
