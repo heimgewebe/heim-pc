@@ -8,7 +8,8 @@ BEGIN {
   // Explicit zero aggregates distinguish an empty sample from a missing map.
   @core = sum((int64)0);
   @unbound = sum((int64)0);
-  @unsafe = sum((int64)0);
+  // Fixed reason keys: 0 is an explicit zero sentinel, 1..10 are faults.
+  @unsafe[0] = sum((int64)0);
   printf("heim-pc-drop-observation-begin\n");
 }
 
@@ -30,7 +31,7 @@ kfunc:__netif_receive_skb_core
       @packet[tid, cpu, $d] = (uint64)$s;
     }
   } else {
-    @unsafe = sum((int64)1);
+    @unsafe[1] = sum((int64)1); // depth limit
   }
 }
 
@@ -52,7 +53,7 @@ kfunc:enqueue_to_backlog
       @packet[tid, cpu, $d] = (uint64)$s;
     }
   } else {
-    @unsafe = sum((int64)1);
+    @unsafe[1] = sum((int64)1); // depth limit
   }
 }
 
@@ -92,7 +93,7 @@ kretfunc:__netif_receive_skb_core
     if ($d <= 4) {
       $n = @increments[tid, cpu, $d];
       if (@kind[tid, cpu, $d] != 1) {
-        @unsafe = sum((int64)1);
+        @unsafe[2] = sum((int64)1); // frame kind mismatch
         if ($n > 0) { @unbound = sum($n); }
       } else if ($n == 1 && @frees[tid, cpu, $d] == 1 &&
                  @reason[tid, cpu, $d] >= 2 &&
@@ -101,20 +102,20 @@ kretfunc:__netif_receive_skb_core
       } else if ($n > 0) {
         @unbound = sum($n);
       }
-      if (!delete(@kind[tid, cpu, $d])) { @unsafe = sum((int64)1); }
-      if (!delete(@packet[tid, cpu, $d])) { @unsafe = sum((int64)1); }
-      if (!delete(@increments[tid, cpu, $d])) { @unsafe = sum((int64)1); }
-      if (!delete(@frees[tid, cpu, $d])) { @unsafe = sum((int64)1); }
-      if (!delete(@reason[tid, cpu, $d])) { @unsafe = sum((int64)1); }
+      if (!delete(@kind[tid, cpu, $d])) { @unsafe[4] = sum((int64)1); }
+      if (!delete(@packet[tid, cpu, $d])) { @unsafe[5] = sum((int64)1); }
+      if (!delete(@increments[tid, cpu, $d])) { @unsafe[6] = sum((int64)1); }
+      if (!delete(@frees[tid, cpu, $d])) { @unsafe[7] = sum((int64)1); }
+      if (!delete(@reason[tid, cpu, $d])) { @unsafe[8] = sum((int64)1); }
     }
     if ($d == 1) {
-      if (!delete(@depth[tid, cpu])) { @unsafe = sum((int64)1); }
+      if (!delete(@depth[tid, cpu])) { @unsafe[9] = sum((int64)1); }
     } else {
       @depth[tid, cpu] = $d - 1;
     }
   } else {
     // Attachment may start during an already active RX frame.
-    @unsafe = sum((int64)1);
+    @unsafe[3] = sum((int64)1); // return without entry
   }
 }
 
@@ -126,7 +127,7 @@ kretfunc:enqueue_to_backlog
     if ($d <= 4) {
       $n = @increments[tid, cpu, $d];
       if (@kind[tid, cpu, $d] != 2) {
-        @unsafe = sum((int64)1);
+        @unsafe[2] = sum((int64)1); // frame kind mismatch
         if ($n > 0) { @unbound = sum($n); }
       } else if ($n == 1 && @frees[tid, cpu, $d] == 1 &&
                  @reason[tid, cpu, $d] >= 2 &&
@@ -135,20 +136,20 @@ kretfunc:enqueue_to_backlog
       } else if ($n > 0) {
         @unbound = sum($n);
       }
-      if (!delete(@kind[tid, cpu, $d])) { @unsafe = sum((int64)1); }
-      if (!delete(@packet[tid, cpu, $d])) { @unsafe = sum((int64)1); }
-      if (!delete(@increments[tid, cpu, $d])) { @unsafe = sum((int64)1); }
-      if (!delete(@frees[tid, cpu, $d])) { @unsafe = sum((int64)1); }
-      if (!delete(@reason[tid, cpu, $d])) { @unsafe = sum((int64)1); }
+      if (!delete(@kind[tid, cpu, $d])) { @unsafe[4] = sum((int64)1); }
+      if (!delete(@packet[tid, cpu, $d])) { @unsafe[5] = sum((int64)1); }
+      if (!delete(@increments[tid, cpu, $d])) { @unsafe[6] = sum((int64)1); }
+      if (!delete(@frees[tid, cpu, $d])) { @unsafe[7] = sum((int64)1); }
+      if (!delete(@reason[tid, cpu, $d])) { @unsafe[8] = sum((int64)1); }
     }
     if ($d == 1) {
-      if (!delete(@depth[tid, cpu])) { @unsafe = sum((int64)1); }
+      if (!delete(@depth[tid, cpu])) { @unsafe[9] = sum((int64)1); }
     } else {
       @depth[tid, cpu] = $d - 1;
     }
   } else {
     // Attachment may start during an already active RX frame.
-    @unsafe = sum((int64)1);
+    @unsafe[3] = sum((int64)1); // return without entry
   }
 }
 
@@ -157,7 +158,7 @@ interval:s:20 { exit(); }
 END {
   // bpftrace normally prints maps on exit. Never retain frame identities.
   // A missed return or unclosed frame cannot establish complete coverage.
-  if (len(@depth) != 0) { @unsafe = sum((int64)1); }
+  if (len(@depth) != 0) { @unsafe[10] = sum((int64)1); }
   clear(@depth);
   clear(@kind);
   clear(@packet);

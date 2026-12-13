@@ -23,7 +23,7 @@ def trace(core=0, paired=None, unbound=0, unsafe=0):
         {"type": "map", "data": {"@core": core}},
         {"type": "map", "data": {"@paired": paired or {}}},
         {"type": "map", "data": {"@unbound": unbound}},
-        {"type": "map", "data": {"@unsafe": unsafe}},
+        {"type": "map", "data": {"@unsafe": {"0": 0, "3": unsafe} if isinstance(unsafe, int) else unsafe}},
         {"type": "printf", "data": "heim-pc-drop-observation-end\n"},
     ]
 
@@ -132,6 +132,20 @@ class EthernetDropTests(unittest.TestCase):
     def test_unsafe_frame_disqualifies_complete_sample(self):
         self.assertEqual(self.assess(trace(unsafe=1), 0)["status"], "partial")
 
+    def test_unsafe_breakdown_preserves_strict_coverage(self):
+        report = self.assess(trace(1, {"1, 74": 1}, unsafe={"0": 0, "3": 2, "5": 3, "10": 1}), 1)
+        self.assertEqual(report["status"], "partial")
+        self.assertEqual(report["coverage"]["unsafe_frames"], 6)
+        self.assertEqual(report["coverage"]["unsafe_reasons"]["return_without_entry"], 2)
+        self.assertEqual(report["coverage"]["unsafe_reasons"]["delete_packet"], 3)
+        self.assertEqual(report["coverage"]["unsafe_reasons"]["unclosed_contexts"], 1)
+        self.assertEqual(report["coverage"]["unsafe_reasons"]["delete_depth"], 0)
+
+    def test_invalid_or_missing_unsafe_reason_schema_rejected(self):
+        for value in ({"3": 1}, {"0": 1}, {"0": 0, "11": 1}, {"0": 0, "03": 1}, {"0": 0, "3": -1}):
+            with self.subTest(value=value), self.assertRaises(observer.ObservationError):
+                parse(trace(unsafe=value))
+
     def test_inconsistent_aggregate_rejected(self):
         with self.assertRaisesRegex(observer.ObservationError, "inconsistent"):
             self.assess(trace(1, {"1, 74": 2}), 1)
@@ -196,6 +210,9 @@ class EthernetDropTests(unittest.TestCase):
         probe = (ROOT / "scripts/ethernet_drop_reasons.bt").read_text()
         self.assertEqual(probe.count("if (!delete("), 12)
         self.assertIn("if (len(@depth) != 0)", probe)
+        self.assertNotIn("@unsafe =", probe)
+        for key in range(11):
+            self.assertIn(f"@unsafe[{key}]", probe)
 
 
 if __name__ == "__main__":
