@@ -318,13 +318,13 @@ class GrabowskiProductionPackagingTests(unittest.TestCase):
         # the previous grabowski_operator.py to grabowski_operator_core.
         self.assertIn('contract.get("source") == "src/grabowski_runtime.py"', op)
         self.assertIn('len(expected) == 209', op)
-        self.assertIn('len(supporting) != 140', op)
+        self.assertIn('not isinstance(supporting, list) or not supporting', op)
         self.assertIn('import grabowski_native_receipt as native_receipt', op)
         self.assertIn('native_receipt.plan(None)', op)
         self.assertIn('receipt_plan.get("parameter_names") != []', op)
         self.assertIn('receipt_plan.get("activation_authorized") is not False', op)
         integrity = (MODULES / 'grabowski-nixos-integrity.py').read_text()
-        self.assertIn('len(supporting) != 140', integrity)
+        self.assertIn('not isinstance(supporting, list) or not supporting', integrity)
         self.assertNotIn('for helper in pr_review_gate.py', op)
         self.assertIn('len(tools) != 209', integrity)
         self.assertIn('len(set(tools)) != 209', integrity)
@@ -648,6 +648,13 @@ class GrabowskiNixEntrypointMetadataRegression(unittest.TestCase):
         }
         modules, _assets = adapter._contract_entries(contract)
         self.assertEqual(len(modules), 141)
+        expanded = deepcopy(contract)
+        expanded["supporting_sources"].append({"module": "grabowski_chronik_outbox_release",
+                                                "source": "src/grabowski_chronik_outbox_release.py"})
+        updated, _ = adapter._contract_entries(expanded)
+        self.assertEqual(len(updated), 142)
+        self.assertEqual(updated["grabowski_chronik_outbox_release"],
+                         adapter.SITE_RELATIVE + "/grabowski_chronik_outbox_release.py")
         for name in helpers:
             self.assertEqual(modules[name], adapter.SITE_RELATIVE + "/" + name + ".py")
 
