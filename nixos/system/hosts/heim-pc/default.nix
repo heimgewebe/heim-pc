@@ -103,6 +103,9 @@ in
   heimPc.physicalGates.enable = heimPcProfile.physicalGates or false;
   heimPc.hostProtection.enable = heimPcProfile.physical or false;
   heimPc.day2Activation.enable = heimPcProfile.physical or false;
+  # Owner mandate 2026-12-13: future accepted physical testboots converge
+  # automatically. Generic/demo profiles remain opt-out by default.
+  heimPc.day2Activation.autoPromotion.enable = heimPcProfile.physical or false;
   heimPc.grosserAdler.enable = heimPcProfile.physical or false;
 
   # Host policy: users.mutableUsers is intentionally global (and is the NixOS

@@ -20,6 +20,8 @@ DEFERRED = frozenset({
     "build_pending", "release_pending", "release_observation_required",
     "release_target_changed", "resources_busy", "approved_system_required",
     "staged_system_executor_required", "build_budget_blocked", "rollback_held",
+    "day2_promotion_completed", "day2_promotion_waiting",
+    "day2_owner_bootstrap_required", "day2_auto_promotion_disabled",
 })
 CONTEXT = {
     "reason": "Converge native Grabowski application release",
@@ -104,8 +106,19 @@ def classify(result):
     # Failed/reconciliation-required tasks are not retried by this client.
     # A later tick only invokes the same convergence operation without any
     # retry_reason; its existing task owner observes the prior effect.
-    if isinstance(status, str) and re.fullmatch(r"[a-z_]{1,80}", status):
-        return {"status": status, "operator_revision": revision}, 1
+    if isinstance(status, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,79}", status):
+        summary = {"status": status, "operator_revision": revision}
+        if status == "day2_promotion_blocked":
+            promotion = result.get("promotion")
+            detail = promotion.get("status") if isinstance(promotion, dict) else None
+            if isinstance(detail, str) and re.fullmatch(r"[a-z_]{1,80}", detail):
+                summary["promotion_status"] = detail
+            # Unknown effect is intentionally not converted to failure-before-effect.
+            if isinstance(promotion, dict) and promotion.get("reconciliation_required") is True:
+                summary["reconciliation_required"] = True
+            elif result.get("reconciliation_required") is True:
+                summary["reconciliation_required"] = True
+        return summary, 1
     raise RuntimeError("native release status invalid")
 
 
