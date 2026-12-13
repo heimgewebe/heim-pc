@@ -677,54 +677,6 @@ in
       };
     };
 
-    # The pinned Grabowski runtime already reconciles Captain-verified merges
-    # into RepoGround via its existing targeted publisher. Preserve that
-    # post-merge path after the NixOS system-service migration; no second
-    # publisher, repository list, or user-service installation is introduced.
-    systemd.services."grabowski-repoground-post-merge-reconcile" = lib.mkIf admit {
-      description = "Reconcile verified Captain merges into RepoGround publications";
-      wants = [ "grabowski-operator.service" "user@1000.service" ];
-      after = [ "grabowski-operator.service" "user@1000.service" ];
-      # RepoGround's fleet publisher uses #!/usr/bin/env bash; without bash
-      # in this system service PATH the inventory probe exits 127 and
-      # historical nonmember merge follow-ups are retried indefinitely.
-      path = [ pkgs.bash pkgs.git pkgs.openssh pkgs.systemd ];
-      serviceConfig = {
-        Type = "oneshot";
-        User = "alex";
-        Group = "users";
-        WorkingDirectory = "/home/alex";
-        ExecStart = "${nativeReleaseRunner} active repoground";
-        Environment = [
-          "HOME=/home/alex"
-          "XDG_RUNTIME_DIR=/run/user/1000"
-          "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus"
-          "PYTHONDONTWRITEBYTECODE=1"
-        ];
-        TimeoutStartSec = "30min";
-        NoNewPrivileges = true;
-        PrivateTmp = true;
-        # The existing RepoGround publisher creates source worktrees, bundles,
-        # state and logs under /home/alex. Read-only home would prevent every
-        # reconciliation despite a healthy timer; the service runs as alex.
-        ProtectSystem = "full";
-        ProtectHome = false;
-        RestrictAddressFamilies = [ "AF_UNIX" "AF_INET" "AF_INET6" ];
-        UMask = "0077";
-      };
-    };
-    systemd.timers."grabowski-repoground-post-merge-reconcile" = lib.mkIf admit {
-      description = "Reconcile pending verified RepoGround post-merge follow-ups";
-      wantedBy = [ "timers.target" ];
-      timerConfig = {
-        OnActiveSec = "15s";
-        OnUnitInactiveSec = "1min";
-        AccuracySec = "5s";
-        Persistent = true;
-        Unit = "grabowski-repoground-post-merge-reconcile.service";
-      };
-    };
-
     # The packaged reconciler observes and prepares native Bureau intents.
     # All apply, release and closeout effects still cross the existing MCP
     # authority boundary. Do not start a second operator or start an operator

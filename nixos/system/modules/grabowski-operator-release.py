@@ -803,8 +803,6 @@ def active_command(config: dict, operation: str) -> None:
         "task-reconcile": ["-m", "grabowski_task_reconcile", "--mode", "refresh",
                            "--batch-size", "50"],
         "hygiene": [config["hygiene"], maintain],
-        "repoground": ["-m", "grabowski_repoground_post_merge",
-                       "--reconcile-audit-followups", "--reconcile-lookback-seconds", "25200"],
         "bureau": ["-m", "grabowski_bureau_runtime_refresh_reconcile"],
         "recovery": [config["recovery"]],
         "app-release": [config["appReleaseRefresh"]],

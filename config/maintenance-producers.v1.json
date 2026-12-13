@@ -85,19 +85,6 @@
       "unit": "systemkatalog-drift-watch.service"
     },
     {
-      "bureau_binding": {
-        "candidate_id": "candidate-0127daa2b9ee7044a4194f3f",
-        "task_id": "REPOGROUND-AGENT-UTILITY-V1-T009"
-      },
-      "evidence_paths": [],
-      "id": "repoground-publish-fleet",
-      "max_age_seconds": 10800,
-      "owner_component": "repoground",
-      "success_evidence": "systemd-service-result",
-      "timer_unit": "repoground-publish-fleet-watch.timer",
-      "unit": "repoground-publish-fleet-watch.service"
-    },
-    {
       "evidence_paths": [],
       "id": "heim-pc-hardware-error-watch",
       "max_age_seconds": 10800,
