@@ -48,6 +48,13 @@ FIELDS = (
     "rx_otherhost_dropped"
 ).split()
 FRAME_NAMES = {1: "receive_core", 2: "enqueue_backlog"}
+# Fixed aggregate keys only; the observer never publishes map keys carrying identities.
+UNSAFE_REASONS = {
+    1: "depth_limit", 2: "frame_kind_mismatch", 3: "return_without_entry",
+    4: "delete_kind", 5: "delete_packet", 6: "delete_increments",
+    7: "delete_frees", 8: "delete_reason", 9: "delete_depth",
+    10: "unclosed_contexts",
+}
 # A matching RX frame is evidence of association, not a proof of every
 # possible caller in a patched kernel. Unknown or unexpected reasons remain
 # uncovered rather than becoming an apparently complete attribution.
@@ -269,6 +276,7 @@ def parse_trace(raw: bytes) -> dict[str, Any]:
     if len(raw) > MAX_OUTPUT:
         raise ObservationError("trace_output_limit")
     aggregate = {"core": 0, "unbound": 0, "unsafe": 0, "paired": {}}
+    unsafe_reasons: dict[str, int] = {}
     seen: set[str] = set()
     begin = end = False
     for line in raw.splitlines():
@@ -317,10 +325,28 @@ def parse_trace(raw: bytes) -> dict[str, Any]:
                     if ident in aggregate["paired"]:
                         raise ObservationError("duplicate_trace_reason")
                     aggregate["paired"][ident] = _number(count)
+            elif name == "unsafe":
+                if not isinstance(value, dict) or len(value) > len(UNSAFE_REASONS) + 1:
+                    raise ObservationError("trace_unsafe_schema")
+                if "0" not in value or _number(value["0"]) != 0:
+                    raise ObservationError("trace_unsafe_sentinel")
+                for key, count in value.items():
+                    if key == "0":
+                        continue
+                    if not isinstance(key, str) or not re.fullmatch(r"[1-9][0-9]?", key):
+                        raise ObservationError("trace_unsafe_key")
+                    reason = UNSAFE_REASONS.get(int(key))
+                    if reason is None:
+                        raise ObservationError("trace_unsafe_key")
+                    unsafe_reasons[reason] = _number(count)
+                aggregate["unsafe"] = sum(unsafe_reasons.values())
+                if aggregate["unsafe"] >= 2**63:
+                    raise ObservationError("trace_count")
             else:
                 aggregate[name] = _number(value)
     if not begin or not end or not {"core", "unbound", "unsafe"} <= seen:
         raise ObservationError("trace_not_completed")
+    aggregate["unsafe_reasons"] = {name: unsafe_reasons.get(name, 0) for name in UNSAFE_REASONS.values()}
     return aggregate
 
 
@@ -405,6 +431,7 @@ def assess(before: dict, after: dict, aggregate: dict, contract: dict) -> dict:
             "complete": complete, "core_increments": core, "paired_increments": paired,
             "unbound_increments": aggregate["unbound"], "unknown_reason_increments": unknown,
             "unsafe_frames": aggregate["unsafe"],
+            "unsafe_reasons": aggregate["unsafe_reasons"],
             "unresolved_link_drops": max(0, delta["rx_dropped"] - paired),
         },
         "attribution": "paired_rx_frame" if complete and paired else "not_complete",
