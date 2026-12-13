@@ -58,12 +58,30 @@ let
     '';
   };
 
+  # Immutable projection of the existing native builder. Run as the same
+  # owner as Day2 and operator builds, so the state, lock, fence and budget
+  # are shared; never run caller-controlled code or a new builder as root.
+  managedBuild = pkgs.runCommand "heim-pc-browser-managed-build" {
+    nativeBuildInputs = [ pkgs.makeWrapper ];
+  } ''
+    mkdir -p "$out/scripts" "$out/config" "$out/bin"
+    cp ${../../../scripts/managed_build.py} "$out/scripts/managed_build.py"
+    cp ${../../../scripts/storage_inventory.py} "$out/scripts/storage_inventory.py"
+    cp ${../../../config/managed-build.v1.json} "$out/config/managed-build.v1.json"
+    makeWrapper ${pkgs.python3}/bin/python3 "$out/bin/heim-pc-browser-realize" \
+      --add-flags "-B $out/scripts/managed_build.py native-nix-browser --release ${config.system.nixos.release}"
+  '';
+
   refresh = pkgs.writeShellApplication {
     name = "heim-pc-browser-refresh";
     runtimeInputs = [ pkgs.coreutils nix ];
     text = ''
       set -euo pipefail
       umask 077
+      # ExecStartPost runs this fixed publisher as root, not as the builder.
+      # Do not let root create cache or configuration files in Alex's home.
+      export HOME=/root
+      unset XDG_CACHE_HOME XDG_CONFIG_HOME XDG_STATE_HOME XDG_DATA_HOME
       # Resolve the official stable package without realizing it. Publication
       # consumes an existing realization; it never creates another automated
       # build lane or a second shared-store budget authority.
@@ -130,20 +148,31 @@ in {
     };
 
     systemd.services.heim-pc-browser-refresh = {
-      description = "Publish an already realized Chrome package independently of the NixOS generation";
+      description = "Realize and publish the native Chrome release through Managed Build";
       wants = [ "network-online.target" "nix-daemon.socket" ];
       after = [ "network-online.target" "nix-daemon.socket" "systemd-tmpfiles-setup.service" "heim-pc-browser-bootstrap.service" ];
       serviceConfig = {
         Type = "oneshot";
-        ExecStart = "${refresh}/bin/heim-pc-browser-refresh";
-        TimeoutStartSec = "2min";
+        User = "alex";
+        Environment = "HOME=${config.users.users.alex.home}";
+        ExecStart = "${managedBuild}/bin/heim-pc-browser-realize";
+        # Root independently resolves the approved upstream target and
+        # publishes only a valid realized store path, never a user path.
+        ExecStartPost = "+${refresh}/bin/heim-pc-browser-refresh";
+        TimeoutStartSec = "100min";
         Nice = 10;
         UMask = "0077";
       };
     };
 
-    # No scheduled Nix realization here. Chrome may require a local build
-    # (unfree package); only the existing managed build authority may schedule it.
-    # An operator invokes the publication service after a realized candidate exists.
+    systemd.timers.heim-pc-browser-refresh = {
+      description = "Refresh the shared native Chrome release daily";
+      wantedBy = [ "timers.target" ];
+      timerConfig = {
+        OnCalendar = "daily";
+        Persistent = true;
+        RandomizedDelaySec = "20min";
+      };
+    };
   };
 }
