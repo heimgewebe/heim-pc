@@ -33,8 +33,31 @@ backup_stream familiengewebe-postgres familiengewebe.dump \
     'sudo -n docker compose --project-directory /opt/familiengewebe -p familiengewebe --env-file /etc/familiengewebe/runtime.env exec -T db pg_dump -U familiengewebe -Fc --no-owner --no-acl familiengewebe'
 # Do not call a mixed-release pair complete.
 [[ "$(source_revision)" == "$revision" ]]
-backup_stream familiengewebe-recovery-config familiengewebe-recovery.tar \
-    'sudo -n tar -C / -cf - -- etc/familiengewebe/runtime.env etc/familiengewebe/briefing-member etc/familiengewebe/briefing-ntfy-topic etc/systemd/system/familiengewebe-tailnet.service var/lib/familiengewebe-tailnet var/lib/private/familiengewebe-tailnet'
+# One configuration archive, serialized with local enrollment and deployment.
+# Before enrollment the optional map does not exist; keep the old backup intact.
+# Once enrolled, an incomplete or unsafe ntfy configuration is a backup failure.
+recovery_command=$(cat <<'RECOVERY'
+sudo -n flock -s -w 60 /run/lock/familiengewebe-deploy.lock bash -ec '
+cd /
+paths=(etc/familiengewebe/runtime.env etc/familiengewebe/briefing-member
+       etc/familiengewebe/briefing-ntfy-topic etc/systemd/system/familiengewebe-tailnet.service
+       var/lib/familiengewebe-tailnet var/lib/private/familiengewebe-tailnet)
+map=etc/familiengewebe/changes-recipients.json
+if [[ -e "$map" || -L "$map" ]]; then
+    ntfy_paths=("$map" etc/ntfy/server.yml
+                etc/apt/sources.list.d/ntfy.list etc/apt/keyrings/ntfy.gpg)
+    for path in "${ntfy_paths[@]}"; do
+        [[ -f "$path" && ! -L "$path" && -O "$path" ]]
+    done
+    [[ "$(stat -c %a "$map")" == 600 && -G "$map" ]]
+    [[ "$(stat -c %a etc/ntfy/server.yml)" == 640 ]]
+    paths+=("${ntfy_paths[@]}")
+fi
+exec tar -C / -cf - -- "${paths[@]}"
+'
+RECOVERY
+)
+backup_stream familiengewebe-recovery-config familiengewebe-recovery.tar "$recovery_command"
 [[ "$(source_revision)" == "$revision" ]]
 printf 'Familiengewebe backup pair completed: revision=%s invocation=%s\n' "$revision" "$batch"
 
