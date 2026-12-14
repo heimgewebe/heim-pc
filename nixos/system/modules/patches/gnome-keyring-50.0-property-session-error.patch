@@ -1,0 +1,24 @@
+From GNOME gnome-keyring merge request !121 (head 437a7c8ccb948314ee8fd0fcce89432952a5b256).
+https://gitlab.gnome.org/GNOME/gnome-keyring/-/merge_requests/121
+
+diff --git a/daemon/dbus/gkd-secret-objects.c b/daemon/dbus/gkd-secret-objects.c
+index 656443815eb3d4f313d85a12454d3f44216f33c8..390913117b6dec8b58aba84bc103b33b2e1260db 100644
+--- a/daemon/dbus/gkd-secret-objects.c
++++ b/daemon/dbus/gkd-secret-objects.c
+@@ -430,7 +430,15 @@ secret_objects_lookup_gck_object_for_path (GkdSecretObjects *self,
+ 
+ 	/* The session we're using to access the object */
+ 	session = gkd_secret_service_get_pkcs11_session (self->service, sender);
+-	g_return_val_if_fail (session, FALSE);
++	if (!session) {
++		/* The caller may already have disconnected; callers such as the
++		 * property getters must not return NULL without a GError. */
++		g_set_error (error_out, G_DBUS_ERROR, G_DBUS_ERROR_ACCESS_DENIED,
++		             "No secret service session for caller %s", sender);
++		g_free (c_ident);
++		g_free (i_ident);
++		return NULL;
++	}
+ 
+ 	if (i_ident) {
+ 		gck_builder_add_ulong (&builder, CKA_CLASS, CKO_SECRET_KEY);
