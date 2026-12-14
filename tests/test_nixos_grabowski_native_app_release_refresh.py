@@ -69,6 +69,19 @@ class RefreshTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await refresh.converge(session))[1], 1)
                 self.assertEqual(session.call_tool.await_count, 3)
 
+    async def test_postboot_promotion_is_not_application_success_or_replayed(self):
+        session = self.session(operation_result("day2_promotion_completed", effect_started=True))
+        result, code = await refresh.converge(session)
+        self.assertEqual((result["status"], code), ("day2_promotion_completed", 75))
+        self.assertEqual(session.call_tool.await_count, 3)
+        blocked = self.session(operation_result("day2_promotion_blocked", effect_started=None,
+            promotion={"status": "promotion_unconfirmed", "reconciliation_required": True}))
+        result, code = await refresh.converge(blocked)
+        self.assertEqual(code, 1)
+        self.assertEqual(result["promotion_status"], "promotion_unconfirmed")
+        self.assertTrue(result["reconciliation_required"])
+        self.assertEqual(blocked.call_tool.await_count, 3)
+
     async def test_older_fallback_does_not_dispatch(self):
         session = self.session(supported=False)
         self.assertEqual(await refresh.converge(session), ({"status": "unsupported"}, 75))

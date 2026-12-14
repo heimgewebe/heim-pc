@@ -104,8 +104,12 @@ let
   '';
 in
 {
-  options.heimPc.day2Activation.enable = lib.mkEnableOption
-    "narrow closure-bound NixOS Day-2 activation executor";
+  options.heimPc.day2Activation = {
+    enable = lib.mkEnableOption
+      "narrow closure-bound NixOS Day-2 activation executor";
+    autoPromotion.enable = lib.mkEnableOption
+      "owner opt-in for automatic promotion of an independently accepted exact Day2 testboot";
+  };
 
   config = lib.mkIf cfg.enable {
     environment.systemPackages = [ bundle preparation ];
@@ -115,6 +119,22 @@ in
 
     environment.etc."heim-pc/nixos-day2-build-metadata.json".text =
       builtins.toJSON buildMetadata;
+
+    # This is immutable, root-owned consent, not a promotion request or a
+    # credential. Both the already Approved closure and the tested closure
+    # must contain it; the first opt-in release still needs normal owner
+    # promotion. Disabling the option in either closure prevents automatic
+    # promotion. The existing Rootbroker, exact stage, functional acceptance,
+    # recovery and lease checks remain authoritative.
+    environment.etc."heim-pc/native-day2-auto-promotion-v1.json" =
+      lib.mkIf cfg.autoPromotion.enable {
+        text = builtins.toJSON {
+          kind = "heim_pc.native_day2_auto_promotion";
+          schema_version = 1;
+          target = "host:heim-pc";
+          enabled = true;
+        };
+      };
 
     # These directories are intentionally root-only. The executor can stage
     # exact hash-bound request bundles within the existing privileged scope.

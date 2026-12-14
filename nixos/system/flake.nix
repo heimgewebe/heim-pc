@@ -433,6 +433,9 @@
               # Only the complete Grabowski/Nixer/Restic successor may
               # replace the active workstation's systemd service set.
               system.switch.enable = lib.mkForce true;
+              # Owner mandate 2026-12-13: opt in only at the exact deployed
+              # Seagate Day2 target, not generic physical/Firstboot VM profiles.
+              heimPc.day2Activation.autoPromotion.enable = true;
               # The original operator's bounded task/job tools call systemd-run --user.
               # Enable this manager only for the full, explicit Grabowski successor.
               users.users.alex.linger = pkgs.lib.mkForce true;
@@ -1019,6 +1022,15 @@ PY
           assert cfg.security.sudo.wheelNeedsPassword;
           assert !cfg.users.users.alex.linger;
           assert !cfg.heimPc.grabowskiProduction.enable;
+          assert !cfg.heimPc.day2Activation.autoPromotion.enable;
+          assert !(builtins.hasAttr "heim-pc/native-day2-auto-promotion-v1.json" cfg.environment.etc);
+          assert liveCfg.heimPc.day2Activation.autoPromotion.enable;
+          assert builtins.fromJSON liveCfg.environment.etc."heim-pc/native-day2-auto-promotion-v1.json".text == {
+            kind = "heim_pc.native_day2_auto_promotion";
+            schema_version = 1;
+            target = "host:heim-pc";
+            enabled = true;
+          };
           assert cfg.heimPc.desktop.enable && cfg.heimPc.hardware.nvidia.enable;
           assert cfg.services.xserver.enable;
           assert cfg.services.displayManager.sddm.enable;
