@@ -27,6 +27,17 @@ in {
     services.displayManager.sddm.settings.Autologin.Relogin = true;
     services.desktopManager.plasma6.enable = true;
 
+    # GNOME !121 returns a D-Bus error when a property reader's session is gone.
+    nixpkgs.overlays = lib.mkDefault [
+      (_final: prev: {
+        gnome-keyring = prev.gnome-keyring.overrideAttrs (old: {
+          patches = (old.patches or []) ++ [
+            ./patches/gnome-keyring-50.0-property-session-error.patch
+          ];
+        });
+      })
+    ];
+
     # Native USB pairing and read-only AFC media imports (iOS trust required).
     services.usbmuxd.enable = true;
     environment.systemPackages = [ pkgs.libimobiledevice pkgs.ifuse ];
