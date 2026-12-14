@@ -104,6 +104,23 @@ class BrowserRelease(unittest.TestCase):
         self.assertEqual(self.profile.resolve(), self.old)
         self.assertFalse(self.calls.exists())
 
+    def test_native_version_output_trailing_blank_is_accepted(self):
+        old = self.package("158.0.8127.107", "c", reported="158.0.8127.107 ")
+        new = self.package("159.0.8154.58", "d", reported="159.0.8154.58 \t")
+        self.publish("bootstrap", old)
+        self.publish("refresh", new)
+        self.assertEqual(self.profile.resolve(), new)
+        self.assertEqual(self.calls.read_text().splitlines(), [str(old), str(new)])
+
+    def test_padded_wrong_version_and_nonblank_suffix_are_rejected(self):
+        self.profile.symlink_to(self.old)
+        for prefix, reported in (("c", "159.0.8154.59 "), ("d", "159.0.8154.58 extra")):
+            with self.subTest(reported=reported):
+                bad = self.package("159.0.8154.58", prefix, reported=reported)
+                self.publish("refresh", bad, expected=1)
+                self.assertEqual(self.profile.resolve(), self.old)
+                self.assertFalse(self.calls.exists())
+
     def test_non_profile_object_is_not_overwritten(self):
         self.profile.write_text("retain me")
         self.publish("bootstrap", self.new, expected=1)
