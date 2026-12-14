@@ -20,7 +20,7 @@ let
 
       version_of() {
         local target="$1"
-        local version
+        local version reported
         if [[ "$target" =~ ^/nix/store/[a-z0-9]{32}-google-chrome-([0-9]+([.][0-9]+){3})$ ]]; then
           version="''${BASH_REMATCH[1]}"
         else
@@ -28,7 +28,13 @@ let
           return 1
         fi
         test -x "$target/bin/google-chrome-stable" || return 1
-        test "$("$target/bin/google-chrome-stable" --version)" = "Google Chrome $version" || return 1
+        # Chrome's native --version output can end in horizontal whitespace.
+        # Keep the exact package/version identity check, not a prefix match.
+        reported="$("$target/bin/google-chrome-stable" --version)" || return 1
+        if ! [[ "$reported" =~ ^"Google Chrome $version"[[:blank:]]*$ ]]; then
+          echo "Chrome binary version differs from package identity" >&2
+          return 1
+        fi
         printf '%s\n' "$version"
       }
 
