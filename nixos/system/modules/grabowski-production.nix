@@ -74,6 +74,47 @@ let
   nativeReleaseGenerator = pkgs.writeShellScript "grabowski-native-release-generator" ''
     exec ${nativeReleaseRunner} generator "$@"
   '';
+  # Muse follows the same root-controlled native application profile as the
+  # operator. Unit installation is separate from credential enrollment and
+  # explicit activation; the profile must exist (no alternate interpreter).
+  musePython = "/nix/var/nix/profiles/grabowski-operator/bin/python3";
+  museTransport = "%h/.local/state/grabowski/transport-connectors";
+  museExternal = "%h/.local/state/grabowski/external-connectors";
+  museIngress = "grabowski-transport-ingress-muse-operator.service";
+  museUnitConfig = {
+    ConditionUser = "alex";
+    ConditionPathExists = [
+      musePython
+      "${museTransport}/require-identity"
+      "${museTransport}/require-tool-policy"
+      "${museTransport}/muse-operator.token"
+      "${museTransport}/muse-operator.tools.json"
+      "${museExternal}/muse-operator.token"
+    ];
+    StartLimitIntervalSec = 300;
+    StartLimitBurst = 10;
+  };
+  museServiceConfig = {
+    Type = "simple";
+    WorkingDirectory = "%h";
+    Restart = "on-failure";
+    RestartSec = "2s";
+    TimeoutStartSec = "20s";
+    TimeoutStopSec = "20s";
+    KillMode = "mixed";
+    UMask = "0077";
+    Environment = "PYTHONUNBUFFERED=1";
+    NoNewPrivileges = true;
+    PrivateTmp = true;
+    ProtectSystem = "strict";
+    ProtectHome = "read-only";
+    RestrictAddressFamilies = [ "AF_UNIX" "AF_INET" "AF_INET6" ];
+    LockPersonality = true;
+    MemoryDenyWriteExecute = true;
+    RestrictRealtime = true;
+    LimitCORE = 0;
+    SystemCallArchitectures = "native";
+  };
   # The root broker remains gated until real NixOS peer authorization and
   # private policy runtime acceptance. Evaluation is NOT activation approval.
   admit = cfg.enable && packagesPresent && releaseBound;
@@ -159,6 +200,9 @@ in
       "d /home/alex/.local/state/chronik 0700 alex users -"
       "d /home/alex/.local/state/chronik/data 0755 alex users -"
       "d /home/alex/.local/state/grabowski 0700 alex users -"
+      # Only the private parent directory: never generate connector secrets
+      # in a system derivation or as a side effect of system activation.
+      "d /home/alex/.local/state/grabowski/external-connectors 0700 alex users -"
       # Retention treats a missing jobs root as an error, even on a fresh host.
       "d /home/alex/.local/state/grabowski/jobs 0700 alex users -"
       "d /home/alex/.local/state/bureau 0700 alex users -"
@@ -644,6 +688,30 @@ in
         Persistent = true;
         AccuracySec = "10s";
         Unit = "grabowski-running-task-reconcile.service";
+      };
+    };
+
+    # Installed but deliberately not enabled or started at activation/boot.
+    # Only the separately enrolled Muse principal can use these loopback
+    # listeners. No public route, tunnel or primary credential is provisioned.
+    systemd.user.services."grabowski-transport-ingress-muse-operator" = lib.mkIf admit {
+      description = "Grabowski signed transport ingress for the separate Muse principal";
+      after = [ "network.target" ];
+      wantedBy = [ ];
+      unitConfig = museUnitConfig;
+      serviceConfig = museServiceConfig // {
+        ExecStart = "${musePython} -I -B -m grabowski_transport_ingress --host 127.0.0.1 --port 18190 --selector-file ${museTransport}/operator-routing-selector.json --token-file ${museTransport}/muse-operator.token";
+      };
+    };
+    systemd.user.services."grabowski-external-connector-muse-operator" = lib.mkIf admit {
+      description = "Grabowski separate Muse MCP gateway (explicit activation only)";
+      after = [ "network.target" museIngress ];
+      requires = [ museIngress ];
+      partOf = [ museIngress ];
+      wantedBy = [ ];
+      unitConfig = museUnitConfig;
+      serviceConfig = museServiceConfig // {
+        ExecStart = "${musePython} -I -B -m grabowski_external_connector_gateway --host 127.0.0.1 --port 18191 --upstream http://127.0.0.1:18190/mcp --connector-id muse-operator --external-token-file ${museExternal}/muse-operator.token --internal-token-file ${museTransport}/muse-operator.token --tool-policy-file ${museTransport}/muse-operator.tools.json --operator-mode";
       };
     };
 
