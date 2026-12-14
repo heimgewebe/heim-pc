@@ -1226,6 +1226,19 @@ PY
             policy = policyUnit.serviceConfig;
             broker = proof.systemd.services."grabowski-privileged-broker@".serviceConfig;
             operator = proof.systemd.services.grabowski-operator.serviceConfig;
+            museIngressUnit = proof.systemd.user.services."grabowski-transport-ingress-muse-operator";
+            museGatewayUnit = proof.systemd.user.services."grabowski-external-connector-muse-operator";
+            musePython = "/nix/var/nix/profiles/grabowski-operator/bin/python3";
+            museTransport = "%h/.local/state/grabowski/transport-connectors";
+            museExternal = "%h/.local/state/grabowski/external-connectors";
+            museConditions = [
+              musePython
+              "${museTransport}/require-identity"
+              "${museTransport}/require-tool-policy"
+              "${museTransport}/muse-operator.token"
+              "${museTransport}/muse-operator.tools.json"
+              "${museExternal}/muse-operator.token"
+            ];
             refreshUnit = proof.systemd.services."grabowski-bureau-runtime-refresh";
             refresh = refreshUnit.serviceConfig;
             refreshTimer = proof.systemd.timers."grabowski-bureau-runtime-refresh";
@@ -1254,6 +1267,21 @@ PY
           assert !(builtins.hasAttr "grabowski-bureau-runtime-refresh" inactive.systemd.services);
           assert !(builtins.hasAttr "grabowski-bureau-runtime-refresh" inactive.systemd.timers);
           assert !(builtins.hasAttr "grabowski-native-release" inactive.systemd.generators);
+          assert !(builtins.hasAttr "grabowski-transport-ingress-muse-operator" inactive.systemd.user.services);
+          assert !(builtins.hasAttr "grabowski-external-connector-muse-operator" inactive.systemd.user.services);
+          assert museIngressUnit.wantedBy == [ ] && museGatewayUnit.wantedBy == [ ];
+          assert museIngressUnit.unitConfig.ConditionUser == "alex" && museGatewayUnit.unitConfig.ConditionUser == "alex";
+          assert museIngressUnit.unitConfig.ConditionPathExists == museConditions;
+          assert museGatewayUnit.unitConfig.ConditionPathExists == museConditions;
+          assert museIngressUnit.serviceConfig.ExecStart == "${musePython} -I -B -m grabowski_transport_ingress --host 127.0.0.1 --port 18190 --selector-file ${museTransport}/operator-routing-selector.json --token-file ${museTransport}/muse-operator.token";
+          assert museGatewayUnit.serviceConfig.ExecStart == "${musePython} -I -B -m grabowski_external_connector_gateway --host 127.0.0.1 --port 18191 --upstream http://127.0.0.1:18190/mcp --connector-id muse-operator --external-token-file ${museExternal}/muse-operator.token --internal-token-file ${museTransport}/muse-operator.token --tool-policy-file ${museTransport}/muse-operator.tools.json --operator-mode";
+          assert museGatewayUnit.requires == [ "grabowski-transport-ingress-muse-operator.service" ];
+          assert museGatewayUnit.partOf == [ "grabowski-transport-ingress-muse-operator.service" ];
+          assert builtins.elem "grabowski-transport-ingress-muse-operator.service" museGatewayUnit.after;
+          assert museIngressUnit.serviceConfig.NoNewPrivileges && museGatewayUnit.serviceConfig.NoNewPrivileges;
+          assert museIngressUnit.serviceConfig.ProtectHome == "read-only" && museGatewayUnit.serviceConfig.ProtectHome == "read-only";
+          assert museIngressUnit.serviceConfig.UMask == "0077" && museGatewayUnit.serviceConfig.UMask == "0077";
+          assert builtins.elem "d /home/alex/.local/state/grabowski/external-connectors 0700 alex users -" proof.systemd.tmpfiles.rules;
           assert builtins.hasAttr "grabowski-native-release" proof.systemd.generators;
           assert proof.systemd.services."grabowski-operator-release@".serviceConfig.User == "root";
           assert proof.systemd.services."grabowski-operator-release@".serviceConfig.Type == "oneshot";
