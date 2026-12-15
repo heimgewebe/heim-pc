@@ -16,11 +16,23 @@ let
     cp ${./muse-grabowski.py} "$out/lib/bridge.py"
     export PYTHONPATH="$out/lib"
     export GI_TYPELIB_PATH="${pkgs.glib}/lib/girepository-1.0"
-    export SSL_CERT_FILE="${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
+    # Use the upstream SDK's certificate and SPKI denylist only for this process.
+    mkdir "$out/empty"
+    export SSL_CERT_DIR="$out/empty"
+    export SSL_CERT_FILE="$out/roots.pem"
+    ${python}/bin/python3 -B -P - "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt" <<'PY'
+import os, ssl, sys
+from musegadget.tls import distrusted_name
+roots = ssl.create_default_context(cafile=sys.argv[1]).get_ca_certs(binary_form=True)
+with open(os.environ["SSL_CERT_FILE"], "w", encoding="ascii") as out:
+    for root in roots:
+        if not distrusted_name(root):
+            out.write(ssl.DER_cert_to_PEM_cert(root))
+PY
     ${python}/bin/python3 -B -P ${../tests/muse-linux.py}
     makeWrapper ${python}/bin/python3 "$out/bin/muse-grabowski" \
       --set PYTHONPATH "$PYTHONPATH" --set GI_TYPELIB_PATH "$GI_TYPELIB_PATH" \
-      --set SSL_CERT_FILE "$SSL_CERT_FILE" --add-flags "-B -P $out/lib/bridge.py"
+      --set SSL_CERT_DIR "$SSL_CERT_DIR" --set SSL_CERT_FILE "$SSL_CERT_FILE" --add-flags "-B -P $out/lib/bridge.py"
   '';
   sdkToken = "/var/lib/muse-gadget-secrets/sdk_token";
   gateway = "/home/alex/.local/state/grabowski/external-connectors/muse-operator.token";
