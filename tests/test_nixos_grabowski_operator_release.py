@@ -466,6 +466,42 @@ class NativeReleaseTests(unittest.TestCase):
                 release.application_system()
             run.assert_not_called()
 
+    def test_only_shared_immutable_generator_permits_additive_comparison(self):
+        with tempfile.TemporaryDirectory() as temp:
+            store = Path(temp)
+            current, staged = store / "current", store / "staged"
+            system = {"boot_state": {"current": str(current), "profile": str(staged),
+                                     "approved": str(current)}}
+            fallback = Path("/nix/store/" + "2" * 32 + "-grabowski-operator-01234567")
+            unit = staged / "etc/systemd/system/grabowski-operator.service"
+            unit.parent.mkdir(parents=True)
+            unit.write_text(f"ExecStart={fallback}/bin/grabowski-operator\n")
+            name = "etc/systemd/system-generators/grabowski-native-release"
+            checker = store / ("a" * 32 + "-grabowski-native-release-generator")
+            checker.touch()
+            for closure in (current, staged):
+                (closure / name).parent.mkdir(parents=True)
+                (closure / name).symlink_to(checker)
+            candidate = store / "candidate"
+            with patch.object(release, "STORE", store), \
+                 patch.object(release, "trusted_regular", side_effect=lambda path: path.read_bytes()), \
+                 patch.object(release, "compatible") as compatible:
+                release.require_next_boot_compatibility(candidate, system)
+                compatible.assert_called_once_with(candidate, fallback, exact_contract=False)
+                compatible.reset_mock()
+                system["boot_state"].update(profile=str(current), approved=str(staged))
+                compatible.side_effect = ValueError("incompatible ABI")
+                with self.assertRaisesRegex(ValueError, "incompatible ABI"):
+                    release.require_next_boot_compatibility(candidate, system)
+                compatible.assert_called_once_with(candidate, fallback, exact_contract=False)
+                compatible.reset_mock(side_effect=True)
+                different = store / ("b" * 32 + "-grabowski-native-release-generator")
+                different.touch()
+                (staged / name).unlink()
+                (staged / name).symlink_to(different)
+                release.require_next_boot_compatibility(candidate, system)
+                compatible.assert_called_once_with(candidate, fallback, exact_contract=True)
+
     def test_staged_system_uses_immutable_fallback_for_abi_check(self):
         candidate = Path("/nix/store/" + "1" * 32 + "-grabowski-operator-89abcdef")
         fallback = Path("/nix/store/" + "2" * 32 + "-grabowski-operator-01234567")

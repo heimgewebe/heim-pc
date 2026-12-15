@@ -569,9 +569,18 @@ def require_next_boot_compatibility(candidate: Path, system: dict) -> None:
                          starts[0]) if len(starts) == 1 else None
     if match is None:
         raise ValueError("other boot lacks a canonical operator fallback")
-    # A different boot closure may still contain the earlier exact-hash
-    # comparator. Until that boot is reconciled, retain its strict contract.
-    compatible(candidate, Path(match.group(1)), exact_contract=True)
+    # The same immutable generator binds the same release checker and recipe.
+    # Older or unproven generators may require an exact contract match.
+    generator = "etc/systemd/system-generators/grabowski-native-release"
+    try:
+        current = (Path(state["current"]) / generator).resolve(strict=True)
+        other = (Path(next_system) / generator).resolve(strict=True)
+        shared = (current == other and current.parent == STORE
+                  and re.fullmatch(r"[0-9a-z]{32}-grabowski-native-release-generator", current.name)
+                  is not None and current.is_file())
+    except (OSError, RuntimeError):
+        shared = False
+    compatible(candidate, Path(match.group(1)), exact_contract=not shared)
 
 
 def system_state(config: dict) -> str:
