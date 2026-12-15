@@ -100,9 +100,24 @@ class RefreshTests(unittest.IsolatedAsyncioTestCase):
             response({"operations": {refresh.OPERATION: {"parameters": ["automatic (optional)"]}}}),
             response({"status": "blocked"}),
         ]))
-        with self.assertRaises(RuntimeError):
+        with self.assertRaises(refresh.RefreshError) as failure:
             await refresh.converge(session)
+        self.assertEqual(refresh.failure_label(failure.exception),
+                         "native release transport not admitted")
         self.assertEqual(session.call_tool.await_count, 2)
+
+    async def test_target_failure_does_not_log_provider_details_or_replay(self):
+        session = self.session()
+        calls = list(session.call_tool.side_effect)
+        calls[-1].structuredContent["output"]["target_result"] = {
+            "isError": True, "message": "private provider detail",
+        }
+        session.call_tool.side_effect = calls
+        with self.assertRaises(refresh.RefreshError) as failure:
+            await refresh.converge(session)
+        self.assertEqual(session.call_tool.await_count, 3)
+        self.assertEqual(refresh.failure_label(failure.exception), "native release target failed")
+        self.assertEqual(refresh.failure_label(RuntimeError("private provider detail")), "RuntimeError")
 
     async def test_lost_execute_response_never_retries(self):
         session = SimpleNamespace(call_tool=AsyncMock(side_effect=[
