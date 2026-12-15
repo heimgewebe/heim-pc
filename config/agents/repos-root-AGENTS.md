@@ -4,9 +4,9 @@ Diese Datei ist ein lokaler Pointer für Arbeiten unter `/home/alex/repos`. Repo
 
 ## Kanonischer Maschinenstart
 
-Lies zuerst den installierten Host-Vertrag unter `/home/alex/.config/heimgewebe/operator-entry.v1.json`. Seine versionierte Quelle liegt in `/home/alex/repos/heim-pc/manifest/operator-entry.v1.json`.
+Für lokale Regeln und Pfade lies den installierten Host-Vertrag unter `/home/alex/.config/heimgewebe/operator-entry.v1.json`. Seine versionierte Quelle liegt in `/home/alex/repos/heim-pc/manifest/operator-entry.v1.json`.
 
-Für ChatGPT über Grabowski beginnt der Live-Check mit `grabowski_status(view="evidence")`, `grabowski_agent_bootstrap()` und `grabowski_context(profile="concise")`. ChatGPT über Grabowski ist der Operator; der Mensch liefert Ziel, Bedeutung, Freigaben und Abbruchentscheidungen und soll nicht als Shell-Ausführer benutzt werden.
+Bei einer klaren, rein lesenden Frage zuerst die Chronik und dann direkt die engste Primärquelle prüfen. Vor Eingriffen sowie bei unklarer Identität, komplexen Aufgaben oder Transportproblemen zuerst `grabowski_status(view="evidence")` und `grabowski_agent_bootstrap()` frisch prüfen. `grabowski_context(profile="concise")` nur bei offener Kontextfrage. Nach Release- oder Verbindungswechsel neu prüfen. Schutzregeln gelten immer. ChatGPT über Grabowski ist der Operator; der Mensch liefert Ziel, Bedeutung, Freigaben und Abbruchentscheidungen und soll nicht als Shell-Ausführer benutzt werden.
 
 ## Chronik: Gedächtnis zuerst
 

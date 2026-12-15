@@ -330,19 +330,20 @@
       "arguments": {
         "view": "evidence"
       },
-      "purpose": "verify runtime identity, integrity, policy and connector warnings"
+      "purpose": "verify runtime identity, integrity, policy and connector warnings before effects, complex work or uncertainty and after release or connector changes"
     },
     {
       "id": "execution_contract",
       "surface": "grabowski",
       "operation": "grabowski_agent_bootstrap",
       "arguments": {},
-      "purpose": "load bounded execution rules and immutable boundaries"
+      "purpose": "refresh execution rules and immutable boundaries with the runtime check"
     },
     {
       "id": "operator_context",
       "surface": "grabowski",
       "operation": "grabowski_context",
+      "onlyWhen": "unresolved_context",
       "arguments": {
         "profile": "concise"
       },
@@ -350,6 +351,7 @@
     },
     {
       "id": "local_entry",
+      "onlyWhen": "local_locator_or_policy_needed",
       "surface": "filesystem",
       "operation": "grabowski_read_text",
       "arguments": {

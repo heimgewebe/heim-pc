@@ -41,13 +41,11 @@ Der kanonische Maschinenvertrag ist `manifest/operator-entry.v1.json`. Die lokal
 
 ## Erster Leseweg
 
-1. Bei ChatGPT über Grabowski: `grabowski_status(view="evidence")`, `grabowski_agent_bootstrap()` und `grabowski_context(profile="concise")`.
-2. `manifest/operator-entry.v1.json` für lokale Lokatoren, Einstiegskette und Wahrheitsauflösung.
-3. `README.md` für die Rolle des Repositories.
-4. `SYSTEM_MAP.md` für die kanonischen Dokumente dieses Repositories.
-5. `architecture/operatorium-entry.md` für die normative Entrée-Architektur.
-6. `runtime/home-entry.md` für die lokale Home-Projektion und deren Grenzen.
-7. `architecture/security.md` vor jeder Aktion, die lokale Pfade, Runtime-Flächen oder Inhaltsnähe berührt.
+Bei einer klaren, rein lesenden Frage zuerst die Chronik und dann direkt die engste Primärquelle prüfen. Vor Eingriffen sowie bei unklarer Identität, komplexen Aufgaben oder Transportproblemen zuerst `grabowski_status(view="evidence")` und `grabowski_agent_bootstrap()` frisch prüfen. `grabowski_context(profile="concise")` nur bei offener Kontextfrage. Nach Release- oder Verbindungswechsel neu prüfen. Schutzregeln gelten immer.
+
+Je nach Frage die passende Quelle wählen. Lokale Regeln und Pfade stehen in `manifest/operator-entry.v1.json`, die Projektrolle in `README.md`, der Dokumentindex in `SYSTEM_MAP.md`. Für Einstiegsarchitektur und Projektion gelten `architecture/operatorium-entry.md` und `runtime/home-entry.md`. Bereits geprüfte gültige Quellen wiederverwenden.
+
+`architecture/security.md` vor jeder Aktion lesen, die lokale Pfade, Runtime-Flächen oder Inhaltsnähe berührt.
 
 **Funktionen vor Neuaufbau:** Die [NixOS-Funktionskarte im README](README.md#nixos-funktionskarte-für-agenten) nennt übernommene Fähigkeiten, konkrete Nutzerwege, Prüfkommandos und noch fehlende Abnahmen. Sie verweist auf den Pop!_OS-Migrationsvergleich und die Audio-Fachautorität. Sie ist eine datierte Orientierung, nie ein Ersatz für Live-Readback.
 

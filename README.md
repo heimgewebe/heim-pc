@@ -124,12 +124,12 @@ Der Vertrag enthält absichtlich keine Live-Gesundheit, Taskpriorität, Branchst
 
 Der Installer arbeitet fail-closed: Er sperrt parallele Installationen, bindet Writes an den gelesenen Vorzustand, öffnet die jeweilige letzte Pfadkomponente mit `O_NOFOLLOW`, lehnt erkannte Symlink-Ziele und -Eltern ab und ersetzt abweichende bestehende Pointer nur mit `--replace-existing`. Ein absichtlicher paralleler Austausch eines übergeordneten Verzeichnisses ist damit nicht vollständig ausgeschlossen. Vor dem atomaren Ersetzen werden Backups unter `~/.local/state/heim-pc/operator-entry-backups/` angelegt. Der maschinenlesbare Installationsbeleg liegt unter `~/.local/state/heim-pc/operator-entry-install-receipt.v1.json`. Die vier Dateien werden einzeln atomar geschrieben; eine atomare Gesamttransaktion über alle Dateien wird ausdrücklich nicht behauptet.
 
-Für ChatGPT über Grabowski beginnt jede neue Operatorroute mit:
+Für ChatGPT über Grabowski gelten je nach Aufgabe folgende Schritte. Bei rein lesenden Fragen zuerst die Chronik und dann direkt die engste Primärquelle prüfen. Bei unbekannter Identität, komplexer Arbeit, Transportproblemen und vor Eingriffen die ersten beiden Schritte frisch ausführen. Nach Release- oder Verbindungswechsel erneut prüfen.
 
 1. `grabowski_status(view="evidence")` für Runtime-Identität, Integrität und Connector-Warnungen;
 2. `grabowski_agent_bootstrap()` für den gebundenen Ausführungsvertrag;
-3. `grabowski_context(profile="concise")` für kompakten Operator-Kontext ohne Prosa als Livewahrheit;
-4. Lesen des installierten JSON-Vertrags;
+3. `grabowski_context(profile="concise")` nur bei offener Kontextfrage heranziehen. Prosa belegt keinen Livezustand.
+4. Den installierten JSON-Vertrag bei Bedarf an lokalen Pfaden oder Regeln lesen. Bereits validierte Angaben nur bei unveränderter Bindung wiederverwenden.
 5. Auflösen von `${HOME}` gegen das absolute Operator-Home; unaufgelöste Variablen blockieren Dateizugriffe;
 6. Klassifikation als Einzelrepo-, systemweiter, Host-, Task- oder Historienfall;
 7. zuerst eine bereits veröffentlichte native typed Grabowski-Oberfläche verwenden, wenn sie den Auftrag erfüllt;
