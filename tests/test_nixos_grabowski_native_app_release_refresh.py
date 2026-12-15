@@ -132,5 +132,35 @@ class RefreshTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await refresh.converge(session))[1], 1)
 
 
+class SignedIngressTests(unittest.IsolatedAsyncioTestCase):
+    async def test_owner_identity_is_required_before_connecting(self):
+        import sys
+        from unittest.mock import Mock, patch
+
+        connect = Mock(side_effect=ConnectionRefusedError)
+        read = Mock(side_effect=[PermissionError, "test-capability"])
+        snapshot = SimpleNamespace(
+            AUTO_REFRESH_CONNECTOR_TOKEN_PATH=object(),
+            TRANSPORT_INGRESS_AUTH_HEADER="X-Grabowski-Ingress-Auth",
+            _SIGNED_SNAPSHOT_INGRESS_MCP_URL="http://127.0.0.1:18180/mcp",
+            _read_transport_connector_capability=read,
+        )
+        with patch.dict(sys.modules, {
+            "grabowski_client_snapshot": snapshot,
+            "mcp": SimpleNamespace(ClientSession=object),
+            "mcp.client.streamable_http": SimpleNamespace(streamablehttp_client=connect),
+        }):
+            with self.assertRaises(PermissionError):
+                await refresh.refresh()
+            connect.assert_not_called()
+            with self.assertRaises(ConnectionRefusedError):
+                await refresh.refresh()
+        self.assertEqual(read.call_args.args, (snapshot.AUTO_REFRESH_CONNECTOR_TOKEN_PATH,))
+        connect.assert_called_once()
+        self.assertEqual(connect.call_args.args, ("http://127.0.0.1:18180/mcp",))
+        self.assertEqual(connect.call_args.kwargs["headers"],
+                         {"X-Grabowski-Ingress-Auth": "test-capability"})
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -12,7 +12,6 @@ import json
 import re
 import sys
 
-MCP_URL = "http://127.0.0.1:18181/mcp"
 OPERATION = "native-nix-app-release"
 TOOL = "grabowski_operation_run"
 TIMEOUT = timedelta(seconds=180)
@@ -56,8 +55,7 @@ async def converge(session):
     ):
         return {"status": "automatic_mode_unsupported"}, 75
 
-    # Fixed local loopback clients use the existing exact transport challenge;
-    # neither a new connector credential nor a privileged local command.
+    # Keep the existing single-use challenge bound to the exact operation.
     arguments = {"operation": OPERATION, "parameters": {"automatic": "true"}, **CONTEXT}
     binding = {"target_tool_name": TOOL, "target_arguments": arguments}
     envelope = {"name": "transport-roundtrip", "profile": "operator",
@@ -126,8 +124,18 @@ async def refresh():
     from mcp import ClientSession
     from mcp.client.streamable_http import streamablehttp_client
 
+    from grabowski_client_snapshot import (
+        AUTO_REFRESH_CONNECTOR_TOKEN_PATH, TRANSPORT_INGRESS_AUTH_HEADER,
+        _SIGNED_SNAPSHOT_INGRESS_MCP_URL, _read_transport_connector_capability,
+    )
+
+    # This fixed timer runs under the same UID as the snapshot client.
+    # Fail before connecting if its private identity cannot be verified.
+    credential = _read_transport_connector_capability(AUTO_REFRESH_CONNECTOR_TOKEN_PATH)
     async with streamablehttp_client(
-        MCP_URL, timeout=12, sse_read_timeout=TIMEOUT.total_seconds()
+        _SIGNED_SNAPSHOT_INGRESS_MCP_URL,
+        headers={TRANSPORT_INGRESS_AUTH_HEADER: credential},
+        timeout=12, sse_read_timeout=TIMEOUT.total_seconds()
     ) as (reader, writer, _):
         async with ClientSession(reader, writer, read_timeout_seconds=TIMEOUT) as session:
             await asyncio.wait_for(session.initialize(), timeout=30)
