@@ -436,6 +436,18 @@
               # Owner mandate 2026-12-13: opt in only at the exact deployed
               # Seagate Day2 target, not generic physical/Firstboot VM profiles.
               heimPc.day2Activation.autoPromotion.enable = true;
+              # Four concurrent local jobs can each request six of the 32 threads.
+              # Keep headroom for Plasma and services. Managed builds can request fewer jobs.
+              nix.settings = {
+                max-jobs = 4;
+                cores = 6;
+              };
+              # The workstation has no IPMI device. FreeIPMI probes physical
+              # memory and fails at every boot. Keep hwmon and SMART active.
+              services.netdata.config.plugins.freeipmi = "no";
+              # Use the first password-based Plasma unlock after SDDM autologin.
+              # PAM keeps GNOME Keyring optional, alongside the KDE wallet.
+              security.pam.services.kde.enableGnomeKeyring = true;
               # The original operator's bounded task/job tools call systemd-run --user.
               # Enable this manager only for the full, explicit Grabowski successor.
               users.users.alex.linger = pkgs.lib.mkForce true;

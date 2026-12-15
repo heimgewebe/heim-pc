@@ -28,10 +28,20 @@ CONTEXT = {
 }
 
 
+class RefreshError(RuntimeError):
+    """Only locally defined messages may reach the timer journal."""
+
+
+def failure_label(exc):
+    if type(exc) is RefreshError:
+        return str(exc)
+    return type(exc).__name__
+
+
 def mapping(result):
     value = getattr(result, "structuredContent", None)
     if getattr(result, "isError", True) or not isinstance(value, dict):
-        raise RuntimeError("native operation response unavailable")
+        raise RefreshError("native operation response unavailable")
     return value
 
 
@@ -41,7 +51,7 @@ async def converge(session):
         "grabowski_operation_list", dict(CONTEXT), read_timeout_seconds=TIMEOUT
     )).get("operations")
     if not isinstance(available, dict):
-        raise RuntimeError("native operation inventory unavailable")
+        raise RefreshError("native operation inventory unavailable")
     operation = available.get(OPERATION)
     if not isinstance(operation, dict):
         return {"status": "unsupported"}, 75
@@ -68,7 +78,7 @@ async def converge(session):
     challenge = output.get("challenge_receipt_sha256") if isinstance(output, dict) else None
     if (begun.get("status") != "passed" or not isinstance(challenge, str)
             or re.fullmatch(r"[0-9a-f]{64}", challenge) is None):
-        raise RuntimeError("native release transport not admitted")
+        raise RefreshError("native release transport not admitted")
     executed = mapping(await session.call_tool(
         "grip_run", {**envelope, "parameters": {
             "action": "execute", "challenge_receipt_sha256": challenge, **binding,
@@ -78,13 +88,13 @@ async def converge(session):
     if (executed.get("status") != "passed" or not isinstance(output, dict)
             or output.get("state") != "executed"
             or output.get("application_result_observed") is not True):
-        raise RuntimeError("native release outcome not observed")
+        raise RefreshError("native release outcome not observed")
     target = output.get("target_result")
     if not isinstance(target, dict) or target.get("isError") or target.get("is_error"):
-        raise RuntimeError("native release target failed")
+        raise RefreshError("native release target failed")
     result = target.get("structured_content", target.get("structuredContent", target))
     if not isinstance(result, dict):
-        raise RuntimeError("native release result unavailable")
+        raise RefreshError("native release result unavailable")
     return classify(result)
 
 
@@ -95,7 +105,7 @@ def classify(result):
             or re.fullmatch(r"[0-9a-f]{40}", revision) is None
             or result.get("reboot_requested") is not False
             or result.get("system_activation_requested") is not False):
-        raise RuntimeError("native release result identity invalid")
+        raise RefreshError("native release result identity invalid")
     status = result.get("status")
     if status == "already_current" and result.get("success") is True and result.get("effect_started") is False:
         return {"status": status, "operator_revision": revision}, 0
@@ -117,7 +127,7 @@ def classify(result):
             elif result.get("reconciliation_required") is True:
                 summary["reconciliation_required"] = True
         return summary, 1
-    raise RuntimeError("native release status invalid")
+    raise RefreshError("native release status invalid")
 
 
 async def refresh():
@@ -158,6 +168,6 @@ if __name__ == "__main__":
         # systemd tick starts with operation discovery and domain reconciliation.
         while isinstance(exc, BaseExceptionGroup) and exc.exceptions:
             exc = exc.exceptions[0]
-        print("native-app-release-refresh-failed: " + type(exc).__name__,
+        print("native-app-release-refresh-failed: " + failure_label(exc),
               file=sys.stderr, flush=True)
         sys.exit(1)
