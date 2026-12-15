@@ -1,0 +1,84 @@
+{ config, lib, pkgs, ... }:
+let
+  src = pkgs.fetchzip {
+    url = "https://codeload.github.com/facebookincubator/muse-gadget-sdk/tar.gz/5e011153dca517d7f75ac530ab868f083f38880d";
+    extension = "tar.gz";
+    hash = "sha256-2H3W2RbjuHpkQxd9TcoFgOoc/bPo3XnP/i83k2W+7qc=";
+  };
+  python = pkgs.python3.withPackages (p: [
+    p.cryptography p.websockets p.dbus-python p.pygobject3
+  ]);
+  client = pkgs.runCommand "heim-pc-muse-linux-5e011153" {
+    nativeBuildInputs = [ pkgs.makeWrapper ];
+  } ''
+    mkdir -p "$out/bin" "$out/lib"
+    cp -R ${src}/linux/src/musegadget "$out/lib/"
+    cp ${./muse-grabowski.py} "$out/lib/bridge.py"
+    export PYTHONPATH="$out/lib"
+    export GI_TYPELIB_PATH="${pkgs.glib}/lib/girepository-1.0"
+    export SSL_CERT_FILE="${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
+    ${python}/bin/python3 -B -P ${../tests/muse-linux.py}
+    makeWrapper ${python}/bin/python3 "$out/bin/muse-grabowski" \
+      --set PYTHONPATH "$PYTHONPATH" --set GI_TYPELIB_PATH "$GI_TYPELIB_PATH" \
+      --set SSL_CERT_FILE "$SSL_CERT_FILE" --add-flags "-B -P $out/lib/bridge.py"
+  '';
+  sdkToken = "/var/lib/muse-gadget-secrets/sdk_token";
+  gateway = "/home/alex/.local/state/grabowski/external-connectors/muse-operator.token";
+  pairing = "/var/lib/muse-grabowski/pairing.json";
+  common = {
+    User = "muse-grabowski";
+    Group = "muse-grabowski";
+    StateDirectory = "muse-grabowski";
+    StateDirectoryMode = "0700";
+    RuntimeDirectory = "muse-grabowski";
+    RuntimeDirectoryMode = "0700";
+    UMask = "0077";
+    NoNewPrivileges = true;
+    ProtectSystem = "strict";
+    ProtectHome = true;
+    PrivateTmp = true;
+    PrivateDevices = true;
+    CapabilityBoundingSet = "";
+    RestrictAddressFamilies = [ "AF_UNIX" "AF_INET" "AF_INET6" "AF_NETLINK" ];
+    Environment = [
+      "MUSEGADGET_STATE_DIR=/var/lib/muse-grabowski"
+      "MUSEGADGET_SOCKET=/run/muse-grabowski/muse.sock"
+    ];
+  };
+in {
+  config = lib.mkIf config.heimPc.grabowskiProduction.enable {
+    hardware.bluetooth.enable = true;
+    hardware.bluetooth.powerOnBoot = false;
+    users.groups.muse-grabowski = {};
+    users.users.muse-grabowski = {
+      isSystemUser = true;
+      group = "muse-grabowski";
+    };
+    system.build.museLinux = client;
+    systemd.services.muse-grabowski-pair = {
+      description = "Explicit local Muse BLE pairing";
+      after = [ "bluetooth.service" "network-online.target" ];
+      requires = [ "bluetooth.service" ];
+      unitConfig.ConditionPathExists = [ sdkToken "!${pairing}" ];
+      unitConfig.ConditionPathExistsGlob = "/sys/class/bluetooth/hci*";
+      serviceConfig = common // {
+        Type = "oneshot";
+        TimeoutStartSec = "12min";
+        LoadCredential = [ "sdk_token:${sdkToken}" ];
+        ExecStart = "${client}/bin/muse-grabowski pair";
+      };
+    };
+    systemd.services.muse-grabowski = {
+      description = "Muse Linux SDK via the dedicated local Grabowski gateway";
+      wantedBy = [ "multi-user.target" ];
+      after = [ "network-online.target" "muse-grabowski-pair.service" ];
+      unitConfig.ConditionPathExists = [ sdkToken pairing gateway ];
+      serviceConfig = common // {
+        LoadCredential = [ "sdk_token:${sdkToken}" "gateway:${gateway}" ];
+        ExecStart = "${client}/bin/muse-grabowski run";
+        Restart = "on-failure";
+        RestartSec = 30;
+      };
+    };
+  };
+}
