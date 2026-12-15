@@ -41,13 +41,6 @@ in
   imports = [ ../../modules/brotli-security.nix ../../modules/desktop.nix ../../modules/nvidia.nix ../../modules/build-reproducibility.nix ../../modules/audio.nix ../../modules/development.nix ../../modules/ssh-cockpit-autocopy.nix ../../modules/containers.nix ../../modules/grabowski.nix ../../modules/bureau.nix ../../modules/networking.nix ../../modules/backup.nix ../../modules/nix-trust.nix ../../modules/nix-lifecycle.nix ../../modules/observability.nix ../../modules/host-protection.nix ../../modules/physical-gates.nix ../../modules/day2-activation.nix ../../modules/grosser-adler.nix ];
   networking.hostName = "heim-pc";
   nixpkgs.config.allowUnfree = true;
-
-  # Four concurrent local jobs can each request six of the 32 threads.
-  # Keep headroom for Plasma and services. Managed builds can request fewer jobs.
-  nix.settings = {
-    max-jobs = 4;
-    cores = 6;
-  };
   # Canonical local interaction policy for the physical workstation.  Reuse the
   # XKB definition for the early console so LUKS and SDDM see the same layout.
   services.xserver.xkb.layout = "de";
