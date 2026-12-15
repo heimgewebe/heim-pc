@@ -71,6 +71,17 @@ in {
       group = "muse-grabowski";
     };
     system.build.museLinux = client;
+    # Conditions keep both units dormant before pairing. Restic still needs
+    # existing source directories on the first unattended backup.
+    systemd.tmpfiles.rules = [
+      "d /var/lib/muse-gadget-secrets 0700 root root -"
+      "d /var/lib/muse-grabowski 0700 muse-grabowski muse-grabowski -"
+    ];
+    services.restic.backups."heim-pc".paths =
+      lib.mkIf (config.fileSystems ? "/var/lib/heim-pc-backup") [
+        "/var/lib/muse-gadget-secrets"
+        "/var/lib/muse-grabowski"
+      ];
     systemd.services.muse-grabowski-pair = {
       description = "Explicit local Muse BLE pairing";
       wants = [ "network-online.target" ];
