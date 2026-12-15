@@ -51,6 +51,12 @@ Der kanonische Maschinenvertrag ist `manifest/operator-entry.v1.json`. Die lokal
 
 **Funktionen vor Neuaufbau:** Die [NixOS-Funktionskarte im README](README.md#nixos-funktionskarte-für-agenten) nennt übernommene Fähigkeiten, konkrete Nutzerwege, Prüfkommandos und noch fehlende Abnahmen. Sie verweist auf den Pop!_OS-Migrationsvergleich und die Audio-Fachautorität. Sie ist eine datierte Orientierung, nie ein Ersatz für Live-Readback.
 
+## Diagnose bei Fehlern und Leistungsproblemen
+
+Bei Abstürzen, Hängern, Regressionen oder auffälligem Ressourcenverbrauch vor einer Änderung die Ursache mit einer passenden Messung eingrenzen. Vorhandene aktuelle Messwerte, Logs oder CI-Belege zuerst auswerten. Version, Zeitraum und betroffenen Prozess prüfen.
+
+Für lokale Lücken auf dem Heim-PC nach den nativen Lesewerkzeugen über `grabowski_host_capability_resolve(intent="host.diagnostics")` oder lokal im installierten Operator-Entry unter `capabilityLocators.netdataDiagnostics` nachsehen. `diagnosticToolkit` führt zu Recordern, Inventar und Profiling. Nur fehlende Daten gezielt erheben, Berechtigungsgrenzen beachten. Befund und offene Fragen benennen. Nach einer Korrektur denselben Nutzerweg erneut prüfen.
+
 ## Arbeitsregeln
 
 * Keine privaten Inhalte, Browserprofile, Keyrings, Agent-Runtime-Historien, Tokens, SSH-Schlüssel oder Secret-Flächen lesen oder ausgeben.

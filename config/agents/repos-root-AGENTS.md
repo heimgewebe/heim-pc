@@ -14,6 +14,12 @@ Chronik (`~/repos/chronik`) ist das append-only Gedächtnis: `agent.ledger` (Gra
 
 Dauerhafte, belegte Erkenntnisse am Ende einer Aufgabe über `tools/knowledge_ledger.py capture` erfassen (Vertrag: `~/repos/chronik/docs/chronik/knowledge-ledger-v1.md`). Keine Routine, keine Vermutungen ohne Beleg, keine Chats, Logs oder Geheimnisse; `implemented` ist nicht `production_verified`.
 
+## Diagnose bei Fehlern und Leistungsproblemen
+
+Bei Abstürzen, Hängern, Regressionen oder auffälligem Ressourcenverbrauch vor einer Änderung die Ursache mit einer passenden Messung eingrenzen. Vorhandene aktuelle Messwerte, Logs oder CI-Belege zuerst auswerten. Version, Zeitraum und betroffenen Prozess prüfen.
+
+Für lokale Lücken auf dem Heim-PC nach den nativen Lesewerkzeugen über `grabowski_host_capability_resolve(intent="host.diagnostics")` oder lokal im installierten Operator-Entry unter `capabilityLocators.netdataDiagnostics` nachsehen. `diagnosticToolkit` führt zu Recordern, Inventar und Profiling. Nur fehlende Daten gezielt erheben, Berechtigungsgrenzen beachten. Befund und offene Fragen benennen. Nach einer Korrektur denselben Nutzerweg erneut prüfen.
+
 ## Vorhandene Heim-PC-Programme
 
 Bei einer Aufgabe, für die eine lokal installierte Anwendung nützlich sein könnte, die kuratierte Übersicht `~/repos/heim-pc/docs/heim-pc-apps.md` verwenden; weitere Programme über den aktuellen lokalen Inventarbericht `~/.local/state/heim-pc/inventory/nixos-program-inventory.md` suchen. Native typed Werkzeuge bevorzugen, App-Readiness und Auth vor Nutzung prüfen und keinen Parallelservice nur wegen fehlender Erinnerung aufbauen. Für reine Repository-Codearbeit nicht pauschal laden.
