@@ -4,13 +4,13 @@ Diese Datei ist ein lokaler Pointer. Die versionierte Wahrheit liegt in `~/repos
 
 ## Maschinenvertrag
 
-Lies zuerst:
+Für lokale Regeln und Pfade die passenden Quellen wählen. Die geltenden Schutzregeln vor jedem Zugriff prüfen.
 
 1. `~/.config/heimgewebe/operator-entry.v1.json`
 2. `~/repos/heim-pc/AGENTS.md`
 3. bei systemweiten Fragen `~/repos/systemkatalog/AGENTS.md`
 
-Für ChatGPT über Grabowski beginnt der Live-Check mit `grabowski_status(view="evidence")`, `grabowski_agent_bootstrap()` und `grabowski_context(profile="concise")`.
+Bei einer klaren, rein lesenden Frage zuerst die Chronik und dann direkt die engste Primärquelle prüfen. Vor Eingriffen sowie bei unklarer Identität, komplexen Aufgaben oder Transportproblemen zuerst `grabowski_status(view="evidence")` und `grabowski_agent_bootstrap()` frisch prüfen. `grabowski_context(profile="concise")` nur bei offener Kontextfrage. Nach Release- oder Verbindungswechsel neu prüfen. Schutzregeln gelten immer.
 
 ## Vorhandene Heim-PC-Apps und Werkzeuge
 
