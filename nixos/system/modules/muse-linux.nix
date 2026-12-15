@@ -59,6 +59,13 @@ PY
   };
 in {
   config = lib.mkIf config.heimPc.grabowskiProduction.enable {
+    # USB-BT500 (RTL8761BU). The workstation omits the full firmware bundle.
+    hardware.firmware = [
+      (pkgs.runCommand "muse-rtl8761bu-firmware" {} ''
+        install -Dm444 -t "$out/lib/firmware/rtl_bt" \
+          ${pkgs.linux-firmware}/lib/firmware/rtl_bt/rtl8761bu_{fw,config}.bin
+      '')
+    ];
     hardware.bluetooth.enable = true;
     hardware.bluetooth.powerOnBoot = false;
     # Match the pinned SDK installer. Android caps GATT writes at 512 bytes.
