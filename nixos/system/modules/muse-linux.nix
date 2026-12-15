@@ -57,6 +57,7 @@ in {
     system.build.museLinux = client;
     systemd.services.muse-grabowski-pair = {
       description = "Explicit local Muse BLE pairing";
+      wants = [ "network-online.target" ];
       after = [ "bluetooth.service" "network-online.target" ];
       requires = [ "bluetooth.service" ];
       unitConfig.ConditionPathExists = [ sdkToken "!${pairing}" ];
@@ -71,6 +72,7 @@ in {
     systemd.services.muse-grabowski = {
       description = "Muse Linux SDK via the dedicated local Grabowski gateway";
       wantedBy = [ "multi-user.target" ];
+      wants = [ "network-online.target" ];
       after = [ "network-online.target" "muse-grabowski-pair.service" ];
       unitConfig.ConditionPathExists = [ sdkToken pairing gateway ];
       serviceConfig = common // {
