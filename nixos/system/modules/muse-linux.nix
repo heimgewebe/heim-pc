@@ -61,6 +61,10 @@ in {
   config = lib.mkIf config.heimPc.grabowskiProduction.enable {
     hardware.bluetooth.enable = true;
     hardware.bluetooth.powerOnBoot = false;
+    # Match the pinned SDK installer. Android caps GATT writes at 512 bytes.
+    hardware.bluetooth.settings.GATT.ExchangeMTU = 256;
+    # Avoid a second, OS-level bonding prompt when pairing an iPhone.
+    hardware.bluetooth.disabledPlugins = [ "battery" ];
     users.groups.muse-grabowski = {};
     users.users.muse-grabowski = {
       isSystemUser = true;

@@ -100,6 +100,8 @@ Standard-Baseline ist die aktive Closure; `--baseline-closure` erlaubt einen exp
 
 ### Muse am Heim-PC
 
+Die erste Kopplung erfordert Bluetooth LE mit Advertising. Danach verbindet sich das Gerät über das Netzwerk. Der Host übernimmt die BlueZ-Einstellungen des SDK-Installers für Android und iOS. Die GATT-MTU beträgt 256. Das BlueZ-Batterieplugin bleibt für den gesamten Rechner abgeschaltet, wodurch Akkustände anderer Bluetooth-Geräte fehlen können.
+
 Das [Linux Device SDK](https://github.com/facebookincubator/muse-gadget-sdk/tree/5e011153dca517d7f75ac530ab868f083f38880d/linux) verbindet das gekoppelte Gerät ausgehend mit Muse. Der [Dienst](nixos/system/modules/muse-linux.nix) läuft unter einem eigenen Systemkonto. Der [Adapter](nixos/system/modules/muse-grabowski.py) bietet nur Status, Friction-Zusammenfassung und das Melden einer konkreten Connector-Störung über das bestehende Muse-Gateway auf Loopback an. Keine allgemeine Shell, keine Dateibefehle, kein Funnel. Die Geräteverbindung und die Web-Connector-Karte sind getrennt.
 
 - Voraussetzungen sind ein BLE-Controller mit Advertising, das private Muse-Gateway und ein gültiges SDK-Token im rootgeschützten `/var/lib/muse-gadget-secrets/sdk_token` (0700 für das Verzeichnis, 0600 für die Datei). Schlüssel gehören weder ins Repository noch in die Nix-Auswertung.
