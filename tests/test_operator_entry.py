@@ -648,6 +648,14 @@ class OperatorEntryTests(unittest.TestCase):
             ],
         )
 
+    def test_agent_entries_point_to_existing_diagnostic_toolkit(self) -> None:
+        for path in (installer.SOURCE_AGENT_POINTER, installer.SOURCE_REPOS_AGENT_POINTER, ROOT / "AGENTS.md"):
+            with self.subTest(path=path.name):
+                entry = path.read_text(encoding="utf-8")
+                self.assertIn('grabowski_host_capability_resolve(intent="host.diagnostics")', entry)
+                self.assertIn("capabilityLocators.netdataDiagnostics", entry)
+                self.assertIn("diagnosticToolkit", entry)
+
     def test_diagnostic_toolkit_discovery_uses_existing_sources_and_native_probe(self) -> None:
         contract = json.loads(
             (ROOT / "manifest/operator-entry.v1.json").read_text(encoding="utf-8")
