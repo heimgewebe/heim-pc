@@ -34,6 +34,7 @@ GENERATION = re.compile(r"grabowski-operator-([1-9][0-9]*)-link\Z")
 REVISION = re.compile(r"[0-9a-f]{40}\Z")
 SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 MANIFEST = "share/grabowski/nixos-integrity-manifest.json"
+CONTRACT = "share/grabowski/config/runtime-entrypoint.json"
 RELEASE = "share/grabowski/nixos-release.json"
 SCHEMA = "lib/python3.12/site-packages/grabowski_runtime_contract.py"
 ALEX = "/home/alex"
@@ -70,6 +71,10 @@ def package_identity(path: Path, *, store: Path = STORE, uid: int = 0) -> dict:
     release_id = release.get("release_id")
     lock = release.get("runtime_lock_sha256")
     contract = manifest.get("entrypoint_contract_sha256")
+    contract_data = trusted_regular(path / CONTRACT, uid=uid, maximum=64 * 1024)
+    if (hashlib.sha256(contract_data).hexdigest() != contract
+            or json.loads(contract_data) != manifest.get("entrypoint_contract")):
+        raise ValueError("immutable package entrypoint contract binding invalid")
     if (not isinstance(revision, str) or not REVISION.fullmatch(revision)
             or revision[:8] != match.group(1)
             or not isinstance(lock, str) or not SHA256.fullmatch(lock)
@@ -90,10 +95,22 @@ def package_identity(path: Path, *, store: Path = STORE, uid: int = 0) -> dict:
                 trusted_regular(path / SCHEMA, uid=uid)).hexdigest())}
 
 
-def compatible(path: Path, base: Path, *, store: Path = STORE, uid: int = 0) -> dict:
+def compatible(path: Path, base: Path, *, store: Path = STORE, uid: int = 0,
+               exact_contract: bool = False) -> dict:
     candidate = package_identity(path, store=store, uid=uid)
-    if candidate["abi"] != package_identity(base, store=store, uid=uid)["abi"]:
+    previous = package_identity(base, store=store, uid=uid)
+    lock, contract, schema = candidate["abi"]
+    old_lock, old_contract, old_schema = previous["abi"]
+    if lock != old_lock or schema != old_schema:
         raise ValueError("application changes the system-owned runtime ABI; use a system release")
+    if contract != old_contract:
+        # The same immutable recipe helper authorizes the source projection.
+        # The installed bytes still bind the full release identity.
+        from grabowski_source_pin import compatible_contracts
+        if exact_contract or not compatible_contracts(
+                trusted_regular(base / CONTRACT, uid=uid, maximum=64 * 1024),
+                trusted_regular(path / CONTRACT, uid=uid, maximum=64 * 1024)):
+            raise ValueError("application changes the system-owned runtime ABI; use a system release")
     return candidate
 
 
@@ -552,7 +569,18 @@ def require_next_boot_compatibility(candidate: Path, system: dict) -> None:
                          starts[0]) if len(starts) == 1 else None
     if match is None:
         raise ValueError("other boot lacks a canonical operator fallback")
-    compatible(candidate, Path(match.group(1)))
+    # The same immutable generator binds the same release checker and recipe.
+    # Older or unproven generators may require an exact contract match.
+    generator = "etc/systemd/system-generators/grabowski-native-release"
+    try:
+        current = (Path(state["current"]) / generator).resolve(strict=True)
+        other = (Path(next_system) / generator).resolve(strict=True)
+        shared = (current == other and current.parent == STORE
+                  and re.fullmatch(r"[0-9a-z]{32}-grabowski-native-release-generator", current.name)
+                  is not None and current.is_file())
+    except (OSError, RuntimeError):
+        shared = False
+    compatible(candidate, Path(match.group(1)), exact_contract=not shared)
 
 
 def system_state(config: dict) -> str:
@@ -821,6 +849,14 @@ def main() -> int:
     if config_path.parent != STORE or config_path.resolve(strict=True) != config_path:
         raise ValueError("configuration is not an immutable store file")
     config = json.loads(trusted_regular(config_path))
+    # The existing root-owned recipe contains the canonical source-pin helper.
+    # Python -I excludes caller import paths; never load it from a checkout.
+    recipe = Path(config["recipe"])
+    if recipe.parent != STORE or recipe.resolve(strict=True) != recipe:
+        raise ValueError("release recipe is not an immutable store directory")
+    trusted_directory(recipe)
+    trusted_regular(recipe / "grabowski_source_pin.py")
+    sys.path.insert(0, str(recipe))
     mode, args = sys.argv[2], sys.argv[3:]
     if mode == "active" and len(args) == 1:
         active_command(config, args[0])

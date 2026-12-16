@@ -433,6 +433,21 @@
               # Only the complete Grabowski/Nixer/Restic successor may
               # replace the active workstation's systemd service set.
               system.switch.enable = lib.mkForce true;
+              # Owner mandate 2026-12-13: opt in only at the exact deployed
+              # Seagate Day2 target, not generic physical/Firstboot VM profiles.
+              heimPc.day2Activation.autoPromotion.enable = true;
+              # Four concurrent local jobs can each request six of the 32 threads.
+              # Keep headroom for Plasma and services. Managed builds can request fewer jobs.
+              nix.settings = {
+                max-jobs = 4;
+                cores = 6;
+              };
+              # The workstation has no IPMI device. FreeIPMI probes physical
+              # memory and fails at every boot. Keep hwmon and SMART active.
+              services.netdata.config.plugins.freeipmi = "no";
+              # Use the first password-based Plasma unlock after SDDM autologin.
+              # PAM keeps GNOME Keyring optional, alongside the KDE wallet.
+              security.pam.services.kde.enableGnomeKeyring = true;
               # The original operator's bounded task/job tools call systemd-run --user.
               # Enable this manager only for the full, explicit Grabowski successor.
               users.users.alex.linger = pkgs.lib.mkForce true;
@@ -1019,6 +1034,15 @@ PY
           assert cfg.security.sudo.wheelNeedsPassword;
           assert !cfg.users.users.alex.linger;
           assert !cfg.heimPc.grabowskiProduction.enable;
+          assert !cfg.heimPc.day2Activation.autoPromotion.enable;
+          assert !(builtins.hasAttr "heim-pc/native-day2-auto-promotion-v1.json" cfg.environment.etc);
+          assert liveCfg.heimPc.day2Activation.autoPromotion.enable;
+          assert builtins.fromJSON liveCfg.environment.etc."heim-pc/native-day2-auto-promotion-v1.json".text == {
+            kind = "heim_pc.native_day2_auto_promotion";
+            schema_version = 1;
+            target = "host:heim-pc";
+            enabled = true;
+          };
           assert cfg.heimPc.desktop.enable && cfg.heimPc.hardware.nvidia.enable;
           assert cfg.services.xserver.enable;
           assert cfg.services.displayManager.sddm.enable;
@@ -1214,6 +1238,19 @@ PY
             policy = policyUnit.serviceConfig;
             broker = proof.systemd.services."grabowski-privileged-broker@".serviceConfig;
             operator = proof.systemd.services.grabowski-operator.serviceConfig;
+            museIngressUnit = proof.systemd.user.services."grabowski-transport-ingress-muse-operator";
+            museGatewayUnit = proof.systemd.user.services."grabowski-external-connector-muse-operator";
+            musePython = "/nix/var/nix/profiles/grabowski-operator/bin/python3";
+            museTransport = "%h/.local/state/grabowski/transport-connectors";
+            museExternal = "%h/.local/state/grabowski/external-connectors";
+            museConditions = [
+              musePython
+              "${museTransport}/require-identity"
+              "${museTransport}/require-tool-policy"
+              "${museTransport}/muse-operator.token"
+              "${museTransport}/muse-operator.tools.json"
+              "${museExternal}/muse-operator.token"
+            ];
             refreshUnit = proof.systemd.services."grabowski-bureau-runtime-refresh";
             refresh = refreshUnit.serviceConfig;
             refreshTimer = proof.systemd.timers."grabowski-bureau-runtime-refresh";
@@ -1242,6 +1279,21 @@ PY
           assert !(builtins.hasAttr "grabowski-bureau-runtime-refresh" inactive.systemd.services);
           assert !(builtins.hasAttr "grabowski-bureau-runtime-refresh" inactive.systemd.timers);
           assert !(builtins.hasAttr "grabowski-native-release" inactive.systemd.generators);
+          assert !(builtins.hasAttr "grabowski-transport-ingress-muse-operator" inactive.systemd.user.services);
+          assert !(builtins.hasAttr "grabowski-external-connector-muse-operator" inactive.systemd.user.services);
+          assert museIngressUnit.wantedBy == [ ] && museGatewayUnit.wantedBy == [ ];
+          assert museIngressUnit.unitConfig.ConditionUser == "alex" && museGatewayUnit.unitConfig.ConditionUser == "alex";
+          assert museIngressUnit.unitConfig.ConditionPathExists == museConditions;
+          assert museGatewayUnit.unitConfig.ConditionPathExists == museConditions;
+          assert museIngressUnit.serviceConfig.ExecStart == "${musePython} -I -B -m grabowski_transport_ingress --host 127.0.0.1 --port 18190 --selector-file ${museTransport}/operator-routing-selector.json --token-file ${museTransport}/muse-operator.token";
+          assert museGatewayUnit.serviceConfig.ExecStart == "${musePython} -I -B -m grabowski_external_connector_gateway --host 127.0.0.1 --port 18191 --upstream http://127.0.0.1:18190/mcp --connector-id muse-operator --external-token-file ${museExternal}/muse-operator.token --internal-token-file ${museTransport}/muse-operator.token --tool-policy-file ${museTransport}/muse-operator.tools.json --operator-mode";
+          assert museGatewayUnit.requires == [ "grabowski-transport-ingress-muse-operator.service" ];
+          assert museGatewayUnit.partOf == [ "grabowski-transport-ingress-muse-operator.service" ];
+          assert builtins.elem "grabowski-transport-ingress-muse-operator.service" museGatewayUnit.after;
+          assert museIngressUnit.serviceConfig.NoNewPrivileges && museGatewayUnit.serviceConfig.NoNewPrivileges;
+          assert museIngressUnit.serviceConfig.ProtectHome == "read-only" && museGatewayUnit.serviceConfig.ProtectHome == "read-only";
+          assert museIngressUnit.serviceConfig.UMask == "0077" && museGatewayUnit.serviceConfig.UMask == "0077";
+          assert builtins.elem "d /home/alex/.local/state/grabowski/external-connectors 0700 alex users -" proof.systemd.tmpfiles.rules;
           assert builtins.hasAttr "grabowski-native-release" proof.systemd.generators;
           assert proof.systemd.services."grabowski-operator-release@".serviceConfig.User == "root";
           assert proof.systemd.services."grabowski-operator-release@".serviceConfig.Type == "oneshot";

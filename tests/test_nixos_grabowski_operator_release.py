@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import importlib.util
+import hashlib
 import json
 import os
 import stat
@@ -15,7 +16,10 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-SOURCE = Path(__file__).resolve().parents[1] / "nixos/system/modules/grabowski-operator-release.py"
+ROOT = Path(__file__).resolve().parents[1]
+SOURCE = ROOT / "nixos/system/modules/grabowski-operator-release.py"
+# Production imports the same helper from the root-owned immutable recipe.
+sys.path.insert(0, str(ROOT / "scripts"))
 spec = importlib.util.spec_from_file_location("native_operator_release", SOURCE)
 assert spec is not None and spec.loader is not None
 release = importlib.util.module_from_spec(spec)
@@ -23,9 +27,14 @@ spec.loader.exec_module(release)
 
 
 class NativeReleaseTests(unittest.TestCase):
-    def fixture_package(self, store, short, lock="a" * 64):
+    def fixture_package(self, store, short, lock="a" * 64, contract_data=None):
         revision = short + "0" * 32
-        contract = "b" * 64
+        if contract_data is None:
+            contract_data = {"schema_version": 4, "mode": "module", "module": "grabowski_operator",
+                             "source": "src/grabowski_runtime.py", "expected_tools": ["one"],
+                             "supporting_sources": [{"module": "grabowski_tasks", "source": "src/grabowski_tasks.py"}]}
+        raw = json.dumps(contract_data, sort_keys=True)
+        contract = hashlib.sha256(raw.encode()).hexdigest()
         package = store / ("0" * 32 + "-grabowski-operator-" + short)
         rid = f"{short}-nixos-lock{lock[:12]}-contract{contract[:12]}"
         meta = {"schema_version": 1, "source_revision": revision,
@@ -34,9 +43,11 @@ class NativeReleaseTests(unittest.TestCase):
                 "host": "127.0.0.1", "port": 18181}
         manifest = {"schema_version": 1, "kind": "grabowski-nixos-immutable-runtime-integrity",
                     "release_id": rid, "repo_head": revision,
-                    "runtime_lock_sha256": lock, "entrypoint_contract_sha256": contract}
+                    "runtime_lock_sha256": lock, "entrypoint_contract_sha256": contract,
+                    "entrypoint_contract": contract_data}
         for relative, content in ((release.MANIFEST, json.dumps(manifest)),
                                   (release.RELEASE, json.dumps(meta)),
+                                  (release.CONTRACT, raw),
                                   (release.SCHEMA, "schema = 1\n")):
             path = package / relative
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -212,6 +223,28 @@ class NativeReleaseTests(unittest.TestCase):
             (target / release.SCHEMA).write_text("schema = 2\n")
             with self.assertRaisesRegex(ValueError, "system-owned runtime ABI"):
                 release.compatible(target, base, store=store, uid=base.stat().st_uid)
+
+    def test_real_additive_contract_acceptance_preserves_exact_release_and_boot_guard(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = Path(directory)
+            base = self.fixture_package(store, "01234567")
+            contract = json.loads((base / release.CONTRACT).read_text())
+            contract["supporting_sources"].append({"module": "grabowski_chronik_outbox_release",
+                                                   "source": "src/grabowski_chronik_outbox_release.py"})
+            target = self.fixture_package(store, "89abcdef", contract_data=contract)
+            uid = base.stat().st_uid
+            identity = release.compatible(target, base, store=store, uid=uid)
+            self.assertNotEqual(identity["abi"][1], release.package_identity(base, store=store, uid=uid)["abi"][1])
+            self.assertEqual(identity["revision"], "89abcdef" + "0" * 32)
+            with self.assertRaisesRegex(ValueError, "system-owned runtime ABI"):
+                release.compatible(target, base, store=store, uid=uid, exact_contract=True)
+            contract["expected_tools"].append("new")
+            incompatible = self.fixture_package(store, "fedcba98", contract_data=contract)
+            with self.assertRaisesRegex(ValueError, "system-owned runtime ABI"):
+                release.compatible(incompatible, base, store=store, uid=uid)
+            (target / release.CONTRACT).write_text("{}")
+            with self.assertRaisesRegex(ValueError, "entrypoint contract binding"):
+                release.compatible(target, base, store=store, uid=uid)
 
     def test_profile_only_selects_owner_controlled_native_generations(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -433,6 +466,42 @@ class NativeReleaseTests(unittest.TestCase):
                 release.application_system()
             run.assert_not_called()
 
+    def test_only_shared_immutable_generator_permits_additive_comparison(self):
+        with tempfile.TemporaryDirectory() as temp:
+            store = Path(temp)
+            current, staged = store / "current", store / "staged"
+            system = {"boot_state": {"current": str(current), "profile": str(staged),
+                                     "approved": str(current)}}
+            fallback = Path("/nix/store/" + "2" * 32 + "-grabowski-operator-01234567")
+            unit = staged / "etc/systemd/system/grabowski-operator.service"
+            unit.parent.mkdir(parents=True)
+            unit.write_text(f"ExecStart={fallback}/bin/grabowski-operator\n")
+            name = "etc/systemd/system-generators/grabowski-native-release"
+            checker = store / ("a" * 32 + "-grabowski-native-release-generator")
+            checker.touch()
+            for closure in (current, staged):
+                (closure / name).parent.mkdir(parents=True)
+                (closure / name).symlink_to(checker)
+            candidate = store / "candidate"
+            with patch.object(release, "STORE", store), \
+                 patch.object(release, "trusted_regular", side_effect=lambda path: path.read_bytes()), \
+                 patch.object(release, "compatible") as compatible:
+                release.require_next_boot_compatibility(candidate, system)
+                compatible.assert_called_once_with(candidate, fallback, exact_contract=False)
+                compatible.reset_mock()
+                system["boot_state"].update(profile=str(current), approved=str(staged))
+                compatible.side_effect = ValueError("incompatible ABI")
+                with self.assertRaisesRegex(ValueError, "incompatible ABI"):
+                    release.require_next_boot_compatibility(candidate, system)
+                compatible.assert_called_once_with(candidate, fallback, exact_contract=False)
+                compatible.reset_mock(side_effect=True)
+                different = store / ("b" * 32 + "-grabowski-native-release-generator")
+                different.touch()
+                (staged / name).unlink()
+                (staged / name).symlink_to(different)
+                release.require_next_boot_compatibility(candidate, system)
+                compatible.assert_called_once_with(candidate, fallback, exact_contract=True)
+
     def test_staged_system_uses_immutable_fallback_for_abi_check(self):
         candidate = Path("/nix/store/" + "1" * 32 + "-grabowski-operator-89abcdef")
         fallback = Path("/nix/store/" + "2" * 32 + "-grabowski-operator-01234567")
@@ -449,13 +518,13 @@ class NativeReleaseTests(unittest.TestCase):
                  patch.object(release, "compatible") as compatible:
                 unit.write_text(valid)
                 release.require_next_boot_compatibility(candidate, system)
-                compatible.assert_called_once_with(candidate, fallback)
+                compatible.assert_called_once_with(candidate, fallback, exact_contract=True)
                 # After the OneShot is consumed, the other ABI belongs to the
                 # still-pinned Approved fallback, not the running testboot.
                 compatible.reset_mock()
                 system["boot_state"].update(profile="/nix/store/current", approved=str(staged))
                 release.require_next_boot_compatibility(candidate, system)
-                compatible.assert_called_once_with(candidate, fallback)
+                compatible.assert_called_once_with(candidate, fallback, exact_contract=True)
                 compatible.side_effect = ValueError("incompatible next boot ABI")
                 with self.assertRaisesRegex(ValueError, "incompatible next boot ABI"):
                     release.require_next_boot_compatibility(candidate, system)

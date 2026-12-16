@@ -619,7 +619,7 @@ class OperatorEntryTests(unittest.TestCase):
         )
 
         readme_route = readme.split(
-            "Für ChatGPT über Grabowski beginnt jede neue Operatorroute mit:", 1
+            "Für ChatGPT über Grabowski gelten je nach Aufgabe folgende Schritte.", 1
         )[1].split("\n## ", 1)[0]
         readme_steps = [
             line.strip() for line in readme_route.splitlines() if line.strip()[:1].isdigit()
@@ -647,6 +647,31 @@ class OperatorEntryTests(unittest.TestCase):
                 "7. danach die ausgewählte Authority samt Live-Policy und Readiness unmittelbar vor Ausführung erneut lesen; not-ready ist nicht not-found und erlaubt keinen parallelen Ersatz,",
             ],
         )
+
+    def test_selective_operator_entry_keeps_runtime_and_effect_checks(self) -> None:
+        import json
+        contract = json.loads((ROOT / "manifest/operator-entry.v1.json").read_text())
+        steps = {step["id"]: step for step in contract["entrySequence"]}
+        self.assertEqual(steps["runtime_identity"]["arguments"], {"view": "evidence"})
+        self.assertEqual(steps["execution_contract"]["operation"], "grabowski_agent_bootstrap")
+        self.assertEqual(steps["operator_context"]["onlyWhen"], "unresolved_context")
+        self.assertEqual(steps["operator_context"]["arguments"], {"profile": "concise"})
+        self.assertEqual(steps["local_entry"]["onlyWhen"], "local_locator_or_policy_needed")
+        for path in (installer.SOURCE_AGENT_POINTER, installer.SOURCE_REPOS_AGENT_POINTER, ROOT / "AGENTS.md"):
+            entry = path.read_text(encoding="utf-8")
+            self.assertIn("engste Primärquelle", entry)
+            self.assertIn("Vor Eingriffen", entry)
+            self.assertIn("nur bei offener Kontextfrage", entry)
+            self.assertIn("Release- oder Verbindungswechsel", entry)
+        self.assertIn("vor Mutation zusätzlich", (ROOT / "runtime/home-entry.md").read_text())
+
+    def test_agent_entries_point_to_existing_diagnostic_toolkit(self) -> None:
+        for path in (installer.SOURCE_AGENT_POINTER, installer.SOURCE_REPOS_AGENT_POINTER, ROOT / "AGENTS.md"):
+            with self.subTest(path=path.name):
+                entry = path.read_text(encoding="utf-8")
+                self.assertIn('grabowski_host_capability_resolve(intent="host.diagnostics")', entry)
+                self.assertIn("capabilityLocators.netdataDiagnostics", entry)
+                self.assertIn("diagnosticToolkit", entry)
 
     def test_diagnostic_toolkit_discovery_uses_existing_sources_and_native_probe(self) -> None:
         contract = json.loads(

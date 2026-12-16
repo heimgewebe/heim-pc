@@ -69,6 +69,19 @@ class RefreshTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await refresh.converge(session))[1], 1)
                 self.assertEqual(session.call_tool.await_count, 3)
 
+    async def test_postboot_promotion_is_not_application_success_or_replayed(self):
+        session = self.session(operation_result("day2_promotion_completed", effect_started=True))
+        result, code = await refresh.converge(session)
+        self.assertEqual((result["status"], code), ("day2_promotion_completed", 75))
+        self.assertEqual(session.call_tool.await_count, 3)
+        blocked = self.session(operation_result("day2_promotion_blocked", effect_started=None,
+            promotion={"status": "promotion_unconfirmed", "reconciliation_required": True}))
+        result, code = await refresh.converge(blocked)
+        self.assertEqual(code, 1)
+        self.assertEqual(result["promotion_status"], "promotion_unconfirmed")
+        self.assertTrue(result["reconciliation_required"])
+        self.assertEqual(blocked.call_tool.await_count, 3)
+
     async def test_older_fallback_does_not_dispatch(self):
         session = self.session(supported=False)
         self.assertEqual(await refresh.converge(session), ({"status": "unsupported"}, 75))
@@ -87,9 +100,24 @@ class RefreshTests(unittest.IsolatedAsyncioTestCase):
             response({"operations": {refresh.OPERATION: {"parameters": ["automatic (optional)"]}}}),
             response({"status": "blocked"}),
         ]))
-        with self.assertRaises(RuntimeError):
+        with self.assertRaises(refresh.RefreshError) as failure:
             await refresh.converge(session)
+        self.assertEqual(refresh.failure_label(failure.exception),
+                         "native release transport not admitted")
         self.assertEqual(session.call_tool.await_count, 2)
+
+    async def test_target_failure_does_not_log_provider_details_or_replay(self):
+        session = self.session()
+        calls = list(session.call_tool.side_effect)
+        calls[-1].structuredContent["output"]["target_result"] = {
+            "isError": True, "message": "private provider detail",
+        }
+        session.call_tool.side_effect = calls
+        with self.assertRaises(refresh.RefreshError) as failure:
+            await refresh.converge(session)
+        self.assertEqual(session.call_tool.await_count, 3)
+        self.assertEqual(refresh.failure_label(failure.exception), "native release target failed")
+        self.assertEqual(refresh.failure_label(RuntimeError("private provider detail")), "RuntimeError")
 
     async def test_lost_execute_response_never_retries(self):
         session = SimpleNamespace(call_tool=AsyncMock(side_effect=[
@@ -117,6 +145,36 @@ class RefreshTests(unittest.IsolatedAsyncioTestCase):
     async def test_missing_success_or_effect_observation_fails(self):
         session = self.session(operation_result("already_current", success=True))
         self.assertEqual((await refresh.converge(session))[1], 1)
+
+
+class SignedIngressTests(unittest.IsolatedAsyncioTestCase):
+    async def test_owner_identity_is_required_before_connecting(self):
+        import sys
+        from unittest.mock import Mock, patch
+
+        connect = Mock(side_effect=ConnectionRefusedError)
+        read = Mock(side_effect=[PermissionError, "test-capability"])
+        snapshot = SimpleNamespace(
+            AUTO_REFRESH_CONNECTOR_TOKEN_PATH=object(),
+            TRANSPORT_INGRESS_AUTH_HEADER="X-Grabowski-Ingress-Auth",
+            _SIGNED_SNAPSHOT_INGRESS_MCP_URL="http://127.0.0.1:18180/mcp",
+            _read_transport_connector_capability=read,
+        )
+        with patch.dict(sys.modules, {
+            "grabowski_client_snapshot": snapshot,
+            "mcp": SimpleNamespace(ClientSession=object),
+            "mcp.client.streamable_http": SimpleNamespace(streamablehttp_client=connect),
+        }):
+            with self.assertRaises(PermissionError):
+                await refresh.refresh()
+            connect.assert_not_called()
+            with self.assertRaises(ConnectionRefusedError):
+                await refresh.refresh()
+        self.assertEqual(read.call_args.args, (snapshot.AUTO_REFRESH_CONNECTOR_TOKEN_PATH,))
+        connect.assert_called_once()
+        self.assertEqual(connect.call_args.args, ("http://127.0.0.1:18180/mcp",))
+        self.assertEqual(connect.call_args.kwargs["headers"],
+                         {"X-Grabowski-Ingress-Auth": "test-capability"})
 
 
 if __name__ == "__main__":

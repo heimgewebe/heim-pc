@@ -2694,6 +2694,9 @@ NATIVE_NIX_PROFILE = "nixos-day2-native"
 NATIVE_NIX_REPOSITORY = "https://github.com/heimgewebe/heim-pc.git"
 NATIVE_NIX_TARGET = "nixosConfigurations.heim-pc-seagate-grabowski-headless-candidate.config.system.build.toplevel"
 NATIVE_OPERATOR_TARGET = "grabowski-operator-pinned"
+NATIVE_BROWSER_TARGET = "google-chrome"
+NATIVE_BROWSER_REPOSITORY = "https://github.com/NixOS/nixpkgs.git"
+NATIVE_BROWSER_PACKAGE_RE = re.compile(r"/nix/store/[0-9a-z]{32}-google-chrome-([0-9]+(?:\.[0-9]+){3})\Z")
 NATIVE_OPERATOR_REPOSITORY = "https://github.com/heimgewebe/grabowski.git"
 NATIVE_NIX_REVISION_RE = re.compile(r"[0-9a-f]{40}\Z")
 NATIVE_NIX_REF_RE = re.compile(r"refs/heads/(?:main|bureau/[A-Za-z0-9_-]+/[A-Za-z0-9_-]+)\Z")
@@ -2797,7 +2800,7 @@ def _native_operator_pin_module():
     return grabowski_source_pin
 
 
-def _native_operator_identity(source: dict[str, Any], home: Path) -> dict[str, str]:
+def _native_operator_revision(source: dict[str, Any], home: Path) -> str:
     if source["source_ref"] != "refs/heads/main":
         raise ManagedBuildError("operator build requires observed Heim-PC main")
     git = source["git_executable"]
@@ -2807,7 +2810,13 @@ def _native_operator_identity(source: dict[str, Any], home: Path) -> dict[str, s
     fields = raw.decode("ascii").strip().split("\t")
     if len(fields) != 2 or not NATIVE_NIX_REVISION_RE.fullmatch(fields[0]) or fields[1] != "refs/heads/main":
         raise ManagedBuildError("operator upstream main observation invalid")
-    revision = fields[0]
+    return fields[0]
+
+
+def _native_operator_identity(source: dict[str, Any], home: Path) -> dict[str, str]:
+    revision = _native_operator_revision(source, home)
+    git = source["git_executable"]
+    env = _native_environment(home)
     pin = _native_operator_pin_module()
     root = Path(source["repository_root"])
     raw = _native_read([git, "-C", str(root), "show",
@@ -2816,8 +2825,16 @@ def _native_operator_identity(source: dict[str, Any], home: Path) -> dict[str, s
     prefix = f"{old.revision[:8]}-nixos-lock{old.lock[:12]}-contract"
     if not old.release.startswith(prefix) or not re.fullmatch(r"[0-9a-f]{12}", old.release[len(prefix):]):
         raise ManagedBuildError("operator recipe release identity invalid")
-    return {"operator_revision": revision,
-            "operator_release_id": revision[:8] + old.release[8:],
+    # Planning binds the actual full target contract, including an internal
+    # module addition. The existing projection independently validates the
+    # old archive, additive compatibility and the exact pin before build.
+    target_release = old.release
+    if revision != old.revision:
+        lock, contract = pin.archive_identity(pin.download_archive(revision), revision)
+        if lock != old.lock:
+            raise ManagedBuildError("operator runtime lock changed; separate packaging required")
+        target_release = pin.release_id(revision, lock, contract)
+    return {"operator_revision": revision, "operator_release_id": target_release,
             "operator_lock_sha256": old.lock}
 
 
@@ -2854,14 +2871,11 @@ def _native_operator_projection(plan: dict[str, Any], home: Path, scratch: Path)
         (scratch / path).write_text(content, encoding="utf-8")
     # The source recipe was exported by exact commit, not local mutable files.
     # Do not silently build a now-superseded upstream main.
-    if _native_operator_identity(plan, home) != {
-            key: plan[key] for key in ("operator_revision", "operator_release_id", "operator_lock_sha256")}:
+    if _native_operator_revision(plan, home) != revision:
         raise ManagedBuildError("operator upstream main changed during projection")
 
 
-def native_nix_plan(policy: dict[str, Any], *, repo: Path, revision: str,
-                    ref: str, home: Path, operator: bool = False,
-                    expected_operator_package: str | None = None) -> dict[str, Any]:
+def _native_plan_limits(policy: dict[str, Any]) -> tuple[int, dict[str, int], dict[str, int]]:
     reserve = policy.get("native_nix_minimum_free_bytes")
     if type(reserve) is not int or reserve < 1024**3:
         raise ManagedBuildError("native Nix minimum free-space policy is missing or invalid")
@@ -2869,22 +2883,16 @@ def native_nix_plan(policy: dict[str, Any], *, repo: Path, revision: str,
     runtime = _require_nonnegative_budget(policy["nix_runtime_budget_seconds"], "nix_runtime_budget_seconds")
     if not 0 < budget["warning"] < budget["hard"] or runtime["hard"] <= 0:
         raise ManagedBuildError("native Nix budget is invalid")
-    source = _native_source(repo, revision, ref, home)
-    nix = _native_system_executable("nix")
-    identity = {"profile": NATIVE_NIX_PROFILE, **source,
-                "nix_executable": nix, "policy_sha256": _sha256_json(policy),
-                "target": NATIVE_OPERATOR_TARGET if operator else NATIVE_NIX_TARGET}
-    if operator:
-        identity.update(_native_operator_identity(source, home))
-    if expected_operator_package is not None:
-        if (not operator or not re.fullmatch(
-                r"/nix/store/[0-9a-z]{32}-grabowski-operator-"
-                + identity["operator_revision"][:8], expected_operator_package)):
-            raise ManagedBuildError("native desired operator package identity invalid")
+    return reserve, budget, runtime
+
+
+def _native_plan_common(policy: dict[str, Any], identity: dict[str, Any], home: Path,
+                        reserve: int, budget: dict[str, int], runtime: dict[str, int],
+                        **constraints: Any) -> dict[str, Any]:
     key = _sha256_json(identity)
     state = _expand_home(policy["state_root"], home) / "native-nix"
-    root = Path(source["repository_root"])
-    if state == root or root in state.parents:
+    root = Path(identity["repository_root"]) if "repository_root" in identity else None
+    if root is not None and (state == root or root in state.parents):
         raise ManagedBuildError("native Nix state must remain outside source repository")
     free = _native_free_bytes()
     # The daemon uses the shared system store. This is a conservative observed
@@ -2893,8 +2901,7 @@ def native_nix_plan(policy: dict[str, Any], *, repo: Path, revision: str,
             **identity, "identity_sha256": key, "state_root": str(state),
             # The expected output is a constraint on the same realization,
             # not a new build identity. Existing valid receipts remain reusable.
-            **({"expected_operator_package": expected_operator_package}
-               if expected_operator_package is not None else {}),
+            **constraints,
             "out_link": str(state / "roots" / key),
             "receipt": str(state / "receipts" / (key + ".json")),
             "active_fence": str(state / "active.json"),
@@ -2907,6 +2914,83 @@ def native_nix_plan(policy: dict[str, Any], *, repo: Path, revision: str,
                                    "per_build_store_quota", "daemon_cancellation_quiescence"]}
 
 
+
+def native_nix_plan(policy: dict[str, Any], *, repo: Path, revision: str,
+                    ref: str, home: Path, operator: bool = False,
+                    expected_operator_package: str | None = None) -> dict[str, Any]:
+    reserve, budget, runtime = _native_plan_limits(policy)
+    source = _native_source(repo, revision, ref, home)
+    nix = _native_system_executable("nix")
+    identity = {"profile": NATIVE_NIX_PROFILE, **source,
+                "nix_executable": nix, "policy_sha256": _sha256_json(policy),
+                "target": NATIVE_OPERATOR_TARGET if operator else NATIVE_NIX_TARGET}
+    if operator:
+        identity.update(_native_operator_identity(source, home))
+    if expected_operator_package is not None:
+        if (not operator or not re.fullmatch(
+                r"/nix/store/[0-9a-z]{32}-grabowski-operator-"
+                + identity["operator_revision"][:8], expected_operator_package)):
+            raise ManagedBuildError("native desired operator package identity invalid")
+    return _native_plan_common(policy, identity, home, reserve, budget, runtime,
+                               **({"expected_operator_package": expected_operator_package}
+                                  if expected_operator_package is not None else {}))
+
+
+def _native_browser_environment(home: Path) -> dict[str, str]:
+    return {**_native_environment(home), "NIXPKGS_ALLOW_UNFREE": "1"}
+
+
+def _native_browser_flake(revision: str) -> str:
+    if not NATIVE_NIX_REVISION_RE.fullmatch(revision):
+        raise ManagedBuildError("native browser revision invalid")
+    return "github:NixOS/nixpkgs/" + revision + "#" + NATIVE_BROWSER_TARGET
+
+
+def native_browser_plan(policy: dict[str, Any], *, release: str, home: Path) -> dict[str, Any]:
+    """Resolve the fixed stable Chrome target without realizing it."""
+    reserve, budget, runtime = _native_plan_limits(policy)
+    if not re.fullmatch(r"[0-9]{2}\.(?:05|11)", release):
+        raise ManagedBuildError("native browser requires a stable NixOS release")
+    ref = "refs/heads/nixos-" + release
+    git = _native_system_executable("git")
+    nix = _native_system_executable("nix")
+    env = _native_browser_environment(home)
+    raw = _native_read([git, "ls-remote", "--exit-code", "--refs",
+                        NATIVE_BROWSER_REPOSITORY, ref], cwd=Path("/"), env=env)
+    fields = raw.decode("ascii").strip().split("\t")
+    if len(fields) != 2 or fields[1] != ref or not NATIVE_NIX_REVISION_RE.fullmatch(fields[0]):
+        raise ManagedBuildError("native browser upstream revision invalid")
+    revision = fields[0]
+    candidate = _native_read([nix, "--store", "daemon", "eval", "--impure", "--raw",
+                              "--no-update-lock-file", "--no-write-lock-file",
+                              "--option", "accept-flake-config", "false",
+                              "--option", "allow-import-from-derivation", "false",
+                              _native_browser_flake(revision) + ".outPath"],
+                             cwd=Path("/"), env=env).decode("ascii").strip()
+    if not NATIVE_BROWSER_PACKAGE_RE.fullmatch(candidate):
+        raise ManagedBuildError("native desired browser package identity invalid")
+    identity = {"profile": NATIVE_NIX_PROFILE, "target": NATIVE_BROWSER_TARGET,
+                "source_revision": revision, "source_ref": ref,
+                "source_authority": "observed-nixpkgs-stable",
+                "git_executable": git, "nix_executable": nix,
+                "policy_sha256": _sha256_json(policy),
+                "browser_nixos_release": release, "expected_browser_package": candidate}
+    return _native_plan_common(policy, identity, home, reserve, budget, runtime)
+
+
+def native_browser_refresh(policy: dict[str, Any], plan: dict[str, Any], *, home: Path) -> dict[str, Any]:
+    """Reuse a valid existing realization; allocate only through the shared native lifecycle."""
+    candidate = plan["expected_browser_package"]
+    if Path(candidate).exists():
+        # A present path must be registered; do not treat an observation error as a build request.
+        _native_read([plan["nix_executable"], "--store", "daemon", "path-info",
+                      "--json", candidate], cwd=Path("/"), env=_native_browser_environment(home))
+        return {"kind": "heim_pc.native_nix_browser_observation", "status": "already_realized",
+                "package_path": candidate, "source_revision": plan["source_revision"],
+                "activation_authorized": False}
+    return execute_native_nix(policy, plan, home=home)
+
+
 def _native_build_argv(plan: dict[str, Any]) -> list[str]:
     # Fetch the exact revision from the fixed public origin. Local worktree
     # config, mutable branch resolution and local file overrides are not inputs.
@@ -2917,7 +3001,11 @@ def _native_build_argv(plan: dict[str, Any]) -> list[str]:
     if plan.get("target", NATIVE_NIX_TARGET) == NATIVE_OPERATOR_TARGET:
         # Relative to the private Git-export projection; stable across readback.
         source = "path:.#" + NATIVE_OPERATOR_TARGET
+    browser = plan.get("target") == NATIVE_BROWSER_TARGET
+    if browser:
+        source = _native_browser_flake(plan["source_revision"])
     return [plan["nix_executable"], "--store", "daemon", "build",
+            *(["--impure"] if browser else []),
             "--no-update-lock-file", "--no-write-lock-file",
             "--option", "accept-flake-config", "false",
             "--option", "allow-import-from-derivation", "false",
@@ -2952,8 +3040,14 @@ def _native_verify_closure(plan: dict[str, Any], home: Path) -> dict[str, Any]:
         raise ManagedBuildError("native Nix result GC link missing")
     closure = str(link.resolve(strict=True))
     package = plan["target"] == NATIVE_OPERATOR_TARGET
+    browser = plan["target"] == NATIVE_BROWSER_TARGET
     release = None
-    if package:
+    if browser:
+        match = NATIVE_BROWSER_PACKAGE_RE.fullmatch(closure)
+        if (match is None or closure != plan["expected_browser_package"]
+                or not os.access(Path(closure) / "bin/google-chrome-stable", os.X_OK)):
+            raise ManagedBuildError("native realized browser package identity mismatch")
+    elif package:
         if ("expected_operator_package" in plan
                 and closure != plan["expected_operator_package"]):
             raise ManagedBuildError("native realized operator package differs from desired package")
@@ -2994,6 +3088,8 @@ def _native_verify_closure(plan: dict[str, Any], home: Path) -> dict[str, Any]:
               "gc_root": str(link), "path_info_sha256": _sha256_json({"closure": closure, "narHash": nar_hash, "closureSize": closure_size})}
     if package:
         return {**result, "package_path": closure, "release": release}
+    if browser:
+        return {**result, "package_path": closure, "browser_version": match.group(1)}
     return {**result, "system_closure": closure}
 
 
@@ -3091,6 +3187,8 @@ def _native_build_inputs(plan: dict[str, Any], closure: dict[str, Any]) -> dict[
             )},
         },
         **({"operator_release": closure["release"]} if plan["target"] == NATIVE_OPERATOR_TARGET
+           else {"browser_package": closure["package_path"], "browser_version": closure["browser_version"]}
+           if plan["target"] == NATIVE_BROWSER_TARGET
            else {"day2_metadata": _native_closure_metadata(plan, closure["system_closure"])}),
     }
 
@@ -3150,9 +3248,11 @@ def execute_native_nix(policy: dict[str, Any], plan: dict[str, Any], *, home: Pa
     receipt_path = Path(plan["receipt"])
     scratch = None
     package = plan["target"] == NATIVE_OPERATOR_TARGET
+    browser = plan["target"] == NATIVE_BROWSER_TARGET
     receipt_kind = ("heim_pc.native_nix_operator_build_receipt" if package
+                    else "heim_pc.native_nix_browser_build_receipt" if browser
                     else "heim_pc.native_nix_build_receipt")
-    result_key = "package_path" if package else "system_closure"
+    result_key = "package_path" if package or browser else "system_closure"
     try:
         lock_info = os.fstat(fd)
         if not stat.S_ISREG(lock_info.st_mode) or lock_info.st_uid != os.getuid() or lock_info.st_mode & 0o077:
@@ -3161,11 +3261,13 @@ def execute_native_nix(policy: dict[str, Any], plan: dict[str, Any], *, home: Pa
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise ManagedBuildError("native Nix build lifecycle is busy") from exc
-        fresh = native_nix_plan(policy, repo=Path(plan["repository_root"]),
-                                revision=plan["source_revision"], ref=plan["source_ref"], home=home,
-                                **({"operator": True} if package else {}),
-                                **({"expected_operator_package": plan["expected_operator_package"]}
-                                   if "expected_operator_package" in plan else {}))
+        fresh = (native_browser_plan(policy, release=plan["browser_nixos_release"], home=home)
+                 if browser else native_nix_plan(
+                     policy, repo=Path(plan["repository_root"]),
+                     revision=plan["source_revision"], ref=plan["source_ref"], home=home,
+                     **({"operator": True} if package else {}),
+                     **({"expected_operator_package": plan["expected_operator_package"]}
+                        if "expected_operator_package" in plan else {})))
         if any(fresh[k] != plan[k] for k in fresh if k not in {"available_bytes", "blocked"}):
             raise ManagedBuildError("native Nix build identity drifted after planning")
         boot_id = _native_boot_id()
@@ -3179,14 +3281,18 @@ def execute_native_nix(policy: dict[str, Any], plan: dict[str, Any], *, home: Pa
                 raise ManagedBuildError("native Nix prior receipt is unsafe")
             prior = _read_reconciliation_file(receipt_path)["payload"]
             bound_keys = ("identity_sha256", "source_revision", "source_ref", "source_authority",
-                          "lock_sha256", "nix_executable", "policy_sha256", "target")
+                          "nix_executable", "policy_sha256", "target")
+            if browser:
+                bound_keys += ("browser_nixos_release", "expected_browser_package")
+            else:
+                bound_keys += ("lock_sha256",)
             if package:
                 bound_keys += ("operator_revision", "operator_release_id", "operator_lock_sha256")
             version = prior.get("schema_version")
             if (any(prior.get(key) != plan[key] for key in bound_keys)
                     or type(version) is not int or version not in (1, 2)
                     or prior.get("kind") != receipt_kind
-                    or (package and version != 2)
+                    or ((package or browser) and version != 2)
                     or prior.get("status") != "success"
                     or prior.get("activation_authorized") is not False
                     or prior.get("argv_sha256") != _sha256_json(_native_build_argv(plan))
@@ -3229,7 +3335,8 @@ def execute_native_nix(policy: dict[str, Any], plan: dict[str, Any], *, home: Pa
         argv = _native_build_argv(plan)
         try:
             with tempfile.TemporaryFile() as output:
-                process = subprocess.Popen(argv, cwd=cwd, env=_native_environment(home),
+                process = subprocess.Popen(argv, cwd=cwd,
+                                           env=_native_browser_environment(home) if browser else _native_environment(home),
                                            stdout=output, start_new_session=True)
                 deadline = time.monotonic() + plan["runtime_limit_seconds"]
                 while process.poll() is None:
@@ -3249,7 +3356,10 @@ def execute_native_nix(policy: dict[str, Any], plan: dict[str, Any], *, home: Pa
             result = {"schema_version": 2, "kind": receipt_kind,
                       "status": "success", "identity_sha256": plan["identity_sha256"],
                       "source_revision": plan["source_revision"], "source_ref": plan["source_ref"],
-                      "source_authority": plan["source_authority"], "lock_sha256": plan["lock_sha256"],
+                      "source_authority": plan["source_authority"],
+                      **({"browser_nixos_release": plan["browser_nixos_release"],
+                          "expected_browser_package": plan["expected_browser_package"]} if browser
+                         else {"lock_sha256": plan["lock_sha256"]}),
                       "nix_executable": plan["nix_executable"], "policy_sha256": plan["policy_sha256"],
                       "target": plan["target"], "argv_sha256": _sha256_json(argv),
                       "incarnation_id": incarnation, "started_at": started, "finished_at": _utc_now(),
@@ -3291,6 +3401,10 @@ def _parser() -> argparse.ArgumentParser:
     native.add_argument("--dry-run", action="store_true")
     native.add_argument("--operator", action="store_true", help="build only the independent operator package (repository entrypoint)")
     native.add_argument("--expected-operator-package", help="require the exact native desired store output before realization")
+
+    browser = subparsers.add_parser("native-nix-browser", help="realize the fixed stable Chrome target through the native lifecycle")
+    browser.add_argument("--release", required=True)
+    browser.add_argument("--dry-run", action="store_true")
 
     plan = subparsers.add_parser("plan", help="emit a read-only managed-build plan")
     plan.add_argument("--repo", type=Path, required=True)
@@ -3400,6 +3514,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                 result = execute_native_nix(policy, plan, home=home)
             except (OSError, ValueError) as exc:
                 raise ManagedBuildError("native Nix lifecycle or readback failed") from exc
+            print(json.dumps(result, indent=2, sort_keys=True))
+            return 0
+        if args.operation == "native-nix-browser":
+            plan = native_browser_plan(policy, release=args.release, home=home)
+            if args.dry_run:
+                print(json.dumps(plan, indent=2, sort_keys=True))
+                return 3 if plan["blocked"] else 0
+            try:
+                result = native_browser_refresh(policy, plan, home=home)
+            except (OSError, ValueError) as exc:
+                raise ManagedBuildError("native browser lifecycle or readback failed") from exc
             print(json.dumps(result, indent=2, sort_keys=True))
             return 0
         if args.operation == "reconcile-nix":

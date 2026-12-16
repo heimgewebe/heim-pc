@@ -516,13 +516,44 @@ class DeclarationTests(unittest.TestCase):
         source = SCRIPT.read_text()
         self.assertIn('"grabowski_recovery_server_probe"', source)
         self.assertIn('"grabowski_recovery_status"', source)
-        self.assertIn('127.0.0.1:18181/mcp', source)
+        self.assertNotIn('127.0.0.1:18181/mcp', source)
+        self.assertIn('_SIGNED_SNAPSHOT_INGRESS_MCP_URL', source)
         self.assertIn('"--timestamp=unix"', source)
         self.assertNotIn('shell=True', source)
         self.assertNotIn('sudo ', source)
         self.assertNotIn('restic restore', source)
         self.assertIn('all(v is True for v in after["checks"].values())', source)
         self.assertIn('while isinstance(exc, BaseExceptionGroup)', source)
+
+
+class SignedIngressTests(unittest.IsolatedAsyncioTestCase):
+    async def test_owner_identity_is_required_before_connecting(self):
+        import sys
+        from unittest.mock import Mock, patch
+
+        connect = Mock(side_effect=ConnectionRefusedError)
+        read = Mock(side_effect=[PermissionError, "test-capability"])
+        snapshot = SimpleNamespace(
+            AUTO_REFRESH_CONNECTOR_TOKEN_PATH=object(),
+            TRANSPORT_INGRESS_AUTH_HEADER="X-Grabowski-Ingress-Auth",
+            _SIGNED_SNAPSHOT_INGRESS_MCP_URL="http://127.0.0.1:18180/mcp",
+            _read_transport_connector_capability=read,
+        )
+        with patch.dict(sys.modules, {
+            "grabowski_client_snapshot": snapshot,
+            "mcp": SimpleNamespace(ClientSession=object),
+            "mcp.client.streamable_http": SimpleNamespace(streamablehttp_client=connect),
+        }):
+            with self.assertRaises(PermissionError):
+                await refresh.refresh()
+            connect.assert_not_called()
+            with self.assertRaises(ConnectionRefusedError):
+                await refresh.refresh()
+        self.assertEqual(read.call_args.args, (snapshot.AUTO_REFRESH_CONNECTOR_TOKEN_PATH,))
+        connect.assert_called_once()
+        self.assertEqual(connect.call_args.args, ("http://127.0.0.1:18180/mcp",))
+        self.assertEqual(connect.call_args.kwargs["headers"],
+                         {"X-Grabowski-Ingress-Auth": "test-capability"})
 
 
 if __name__ == "__main__":

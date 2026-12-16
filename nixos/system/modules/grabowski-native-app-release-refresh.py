@@ -12,7 +12,6 @@ import json
 import re
 import sys
 
-MCP_URL = "http://127.0.0.1:18181/mcp"
 OPERATION = "native-nix-app-release"
 TOOL = "grabowski_operation_run"
 TIMEOUT = timedelta(seconds=180)
@@ -20,6 +19,8 @@ DEFERRED = frozenset({
     "build_pending", "release_pending", "release_observation_required",
     "release_target_changed", "resources_busy", "approved_system_required",
     "staged_system_executor_required", "build_budget_blocked", "rollback_held",
+    "day2_promotion_completed", "day2_promotion_waiting",
+    "day2_owner_bootstrap_required", "day2_auto_promotion_disabled",
 })
 CONTEXT = {
     "reason": "Converge native Grabowski application release",
@@ -27,10 +28,20 @@ CONTEXT = {
 }
 
 
+class RefreshError(RuntimeError):
+    """Only locally defined messages may reach the timer journal."""
+
+
+def failure_label(exc):
+    if type(exc) is RefreshError:
+        return str(exc)
+    return type(exc).__name__
+
+
 def mapping(result):
     value = getattr(result, "structuredContent", None)
     if getattr(result, "isError", True) or not isinstance(value, dict):
-        raise RuntimeError("native operation response unavailable")
+        raise RefreshError("native operation response unavailable")
     return value
 
 
@@ -40,7 +51,7 @@ async def converge(session):
         "grabowski_operation_list", dict(CONTEXT), read_timeout_seconds=TIMEOUT
     )).get("operations")
     if not isinstance(available, dict):
-        raise RuntimeError("native operation inventory unavailable")
+        raise RefreshError("native operation inventory unavailable")
     operation = available.get(OPERATION)
     if not isinstance(operation, dict):
         return {"status": "unsupported"}, 75
@@ -54,8 +65,7 @@ async def converge(session):
     ):
         return {"status": "automatic_mode_unsupported"}, 75
 
-    # Fixed local loopback clients use the existing exact transport challenge;
-    # neither a new connector credential nor a privileged local command.
+    # Keep the existing single-use challenge bound to the exact operation.
     arguments = {"operation": OPERATION, "parameters": {"automatic": "true"}, **CONTEXT}
     binding = {"target_tool_name": TOOL, "target_arguments": arguments}
     envelope = {"name": "transport-roundtrip", "profile": "operator",
@@ -68,7 +78,7 @@ async def converge(session):
     challenge = output.get("challenge_receipt_sha256") if isinstance(output, dict) else None
     if (begun.get("status") != "passed" or not isinstance(challenge, str)
             or re.fullmatch(r"[0-9a-f]{64}", challenge) is None):
-        raise RuntimeError("native release transport not admitted")
+        raise RefreshError("native release transport not admitted")
     executed = mapping(await session.call_tool(
         "grip_run", {**envelope, "parameters": {
             "action": "execute", "challenge_receipt_sha256": challenge, **binding,
@@ -78,13 +88,13 @@ async def converge(session):
     if (executed.get("status") != "passed" or not isinstance(output, dict)
             or output.get("state") != "executed"
             or output.get("application_result_observed") is not True):
-        raise RuntimeError("native release outcome not observed")
+        raise RefreshError("native release outcome not observed")
     target = output.get("target_result")
     if not isinstance(target, dict) or target.get("isError") or target.get("is_error"):
-        raise RuntimeError("native release target failed")
+        raise RefreshError("native release target failed")
     result = target.get("structured_content", target.get("structuredContent", target))
     if not isinstance(result, dict):
-        raise RuntimeError("native release result unavailable")
+        raise RefreshError("native release result unavailable")
     return classify(result)
 
 
@@ -95,7 +105,7 @@ def classify(result):
             or re.fullmatch(r"[0-9a-f]{40}", revision) is None
             or result.get("reboot_requested") is not False
             or result.get("system_activation_requested") is not False):
-        raise RuntimeError("native release result identity invalid")
+        raise RefreshError("native release result identity invalid")
     status = result.get("status")
     if status == "already_current" and result.get("success") is True and result.get("effect_started") is False:
         return {"status": status, "operator_revision": revision}, 0
@@ -104,17 +114,38 @@ def classify(result):
     # Failed/reconciliation-required tasks are not retried by this client.
     # A later tick only invokes the same convergence operation without any
     # retry_reason; its existing task owner observes the prior effect.
-    if isinstance(status, str) and re.fullmatch(r"[a-z_]{1,80}", status):
-        return {"status": status, "operator_revision": revision}, 1
-    raise RuntimeError("native release status invalid")
+    if isinstance(status, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,79}", status):
+        summary = {"status": status, "operator_revision": revision}
+        if status == "day2_promotion_blocked":
+            promotion = result.get("promotion")
+            detail = promotion.get("status") if isinstance(promotion, dict) else None
+            if isinstance(detail, str) and re.fullmatch(r"[a-z_]{1,80}", detail):
+                summary["promotion_status"] = detail
+            # Unknown effect is intentionally not converted to failure-before-effect.
+            if isinstance(promotion, dict) and promotion.get("reconciliation_required") is True:
+                summary["reconciliation_required"] = True
+            elif result.get("reconciliation_required") is True:
+                summary["reconciliation_required"] = True
+        return summary, 1
+    raise RefreshError("native release status invalid")
 
 
 async def refresh():
     from mcp import ClientSession
     from mcp.client.streamable_http import streamablehttp_client
 
+    from grabowski_client_snapshot import (
+        AUTO_REFRESH_CONNECTOR_TOKEN_PATH, TRANSPORT_INGRESS_AUTH_HEADER,
+        _SIGNED_SNAPSHOT_INGRESS_MCP_URL, _read_transport_connector_capability,
+    )
+
+    # This fixed timer runs under the same UID as the snapshot client.
+    # Fail before connecting if its private identity cannot be verified.
+    credential = _read_transport_connector_capability(AUTO_REFRESH_CONNECTOR_TOKEN_PATH)
     async with streamablehttp_client(
-        MCP_URL, timeout=12, sse_read_timeout=TIMEOUT.total_seconds()
+        _SIGNED_SNAPSHOT_INGRESS_MCP_URL,
+        headers={TRANSPORT_INGRESS_AUTH_HEADER: credential},
+        timeout=12, sse_read_timeout=TIMEOUT.total_seconds()
     ) as (reader, writer, _):
         async with ClientSession(reader, writer, read_timeout_seconds=TIMEOUT) as session:
             await asyncio.wait_for(session.initialize(), timeout=30)
@@ -137,6 +168,6 @@ if __name__ == "__main__":
         # systemd tick starts with operation discovery and domain reconciliation.
         while isinstance(exc, BaseExceptionGroup) and exc.exceptions:
             exc = exc.exceptions[0]
-        print("native-app-release-refresh-failed: " + type(exc).__name__,
+        print("native-app-release-refresh-failed: " + failure_label(exc),
               file=sys.stderr, flush=True)
         sys.exit(1)

@@ -4568,6 +4568,114 @@ class NativeNixBuildTests(unittest.TestCase):
             self.policy, repo=self.repo, revision=self.rev, ref=self.ref, home=self.home,
             operator=True)
 
+    def _browser_plan(self):
+        candidate = "/nix/store/" + "a" * 32 + "-google-chrome-159.0.8154.58"
+        with patch.object(managed_build, "_native_read", side_effect=[
+                (self.rev + "\trefs/heads/nixos-26.11\n").encode(), candidate.encode()]) as read:
+            plan = managed_build.native_browser_plan(self.policy, release="26.11", home=self.home)
+        self.assertEqual(read.call_args_list[0].args[0][-2:],
+                         [managed_build.NATIVE_BROWSER_REPOSITORY, "refs/heads/nixos-26.11"])
+        self.assertEqual(read.call_args_list[1].args[0][-1],
+                         "github:NixOS/nixpkgs/" + self.rev + "#google-chrome.outPath")
+        self.assertEqual(read.call_args_list[1].kwargs["env"]["NIXPKGS_ALLOW_UNFREE"], "1")
+        self.assertEqual(plan["expected_browser_package"], candidate)
+        return plan
+
+    def test_browser_plan_fixed_stable_target_and_shared_lifecycle(self):
+        plan = self._browser_plan()
+        system = self.plan()
+        self.assertEqual(plan["state_root"], system["state_root"])
+        self.assertEqual(plan["active_fence"], system["active_fence"])
+        self.assertEqual(plan["minimum_free_bytes"], system["minimum_free_bytes"])
+        self.assertEqual(plan["runtime_limit_seconds"], system["runtime_limit_seconds"])
+        self.assertNotEqual(plan["receipt"], system["receipt"])
+        self.assertNotEqual(plan["out_link"], system["out_link"])
+        self.assertFalse(Path(plan["state_root"]).exists())
+        argv = managed_build._native_build_argv(plan)
+        self.assertEqual(argv[-1], "github:NixOS/nixpkgs/" + self.rev + "#google-chrome")
+        self.assertIn("--impure", argv)
+        self.assertIn("--no-write-lock-file", argv)
+        self.assertIn("allow-import-from-derivation", argv)
+        with patch.object(managed_build, "_native_read") as read:
+            with self.assertRaises(managed_build.ManagedBuildError):
+                managed_build.native_browser_plan(self.policy, release="unstable", home=self.home)
+            read.assert_not_called()
+
+    def test_browser_reuses_valid_realization_without_new_build(self):
+        plan = self._browser_plan()
+        with patch.object(managed_build.Path, "exists", return_value=True), \
+             patch.object(managed_build, "_native_read", return_value=b"{}") as read, \
+             patch.object(managed_build, "execute_native_nix") as build:
+            result = managed_build.native_browser_refresh(self.policy, plan, home=self.home)
+            self.assertEqual(result["status"], "already_realized")
+            self.assertEqual(result["package_path"], plan["expected_browser_package"])
+            self.assertFalse(result["activation_authorized"])
+            self.assertIn("path-info", read.call_args.args[0])
+            build.assert_not_called()
+            read.side_effect = managed_build.ManagedBuildError("observation failed")
+            with self.assertRaisesRegex(managed_build.ManagedBuildError, "observation failed"):
+                managed_build.native_browser_refresh(self.policy, plan, home=self.home)
+            build.assert_not_called()
+
+    def test_browser_realization_uses_native_receipt_and_replays_without_build(self):
+        plan = self._browser_plan()
+        candidate = plan["expected_browser_package"]
+        closure = {"package_path": candidate, "browser_version": "159.0.8154.58",
+                   "nar_hash": "sha256-" + "A" * 43 + "=",
+                   "closure_size_bytes": 100, "gc_root": plan["out_link"],
+                   "path_info_sha256": "b" * 64}
+        process = Mock(returncode=0)
+        process.poll.return_value = 0
+
+        def start(*args, **kwargs):
+            self.assertTrue(Path(plan["active_fence"]).exists())
+            self.assertEqual(kwargs["env"]["NIXPKGS_ALLOW_UNFREE"], "1")
+            kwargs["stdout"].write((candidate + "\n").encode())
+            return process
+
+        with patch.object(managed_build, "native_browser_plan", return_value=plan), \
+             patch.object(managed_build.subprocess, "Popen", side_effect=start) as popen, \
+             patch.object(managed_build, "_terminate_process_group"), \
+             patch.object(managed_build, "_native_verify_closure", return_value=closure), \
+             patch.object(managed_build, "_native_closure_metadata") as metadata:
+            result = managed_build.execute_native_nix(self.policy, plan, home=self.home)
+            self.assertEqual(result["kind"], "heim_pc.native_nix_browser_build_receipt")
+            self.assertEqual(result["expected_browser_package"], candidate)
+            self.assertEqual(result["closure"], closure)
+            self.assertEqual(result["native_build_inputs"]["browser_version"], "159.0.8154.58")
+            self.assertFalse(result["activation_authorized"])
+            self.assertNotIn("system_closure", result["closure"])
+            self.assertNotIn("day2_metadata", result["native_build_inputs"])
+            self.assertFalse(Path(plan["active_fence"]).exists())
+            replay = managed_build.execute_native_nix(self.policy, plan, home=self.home)
+            self.assertTrue(replay["idempotent_readback"])
+            popen.assert_called_once()
+            metadata.assert_not_called()
+
+    def test_browser_failure_retains_shared_fence_and_blocks_system(self):
+        plan = self._browser_plan()
+        process = Mock(returncode=1)
+        process.poll.return_value = 1
+        with patch.object(managed_build, "native_browser_plan", return_value=plan), \
+             patch.object(managed_build.subprocess, "Popen", return_value=process) as popen, \
+             patch.object(managed_build, "_terminate_process_group"):
+            with self.assertRaises(managed_build.ManagedBuildError):
+                managed_build.execute_native_nix(self.policy, plan, home=self.home)
+            self.assertTrue(Path(plan["active_fence"]).exists())
+            with self.assertRaisesRegex(managed_build.ManagedBuildError, "reconciliation"):
+                managed_build.execute_native_nix(self.policy, self.plan(), home=self.home)
+            popen.assert_called_once()
+
+    def test_browser_identity_drift_stops_before_daemon_effect(self):
+        plan = self._browser_plan()
+        with patch.object(managed_build, "native_browser_plan", return_value={
+                **plan, "source_revision": "f" * 40}), \
+             patch.object(managed_build.subprocess, "Popen") as popen:
+            with self.assertRaisesRegex(managed_build.ManagedBuildError, "identity drifted"):
+                managed_build.execute_native_nix(self.policy, plan, home=self.home)
+            popen.assert_not_called()
+            self.assertFalse(Path(plan["active_fence"]).exists())
+
     def test_operator_uses_same_fence_and_only_package_target(self):
         plan = self._operator_plan()
         system = self.plan()
@@ -4668,6 +4776,28 @@ class NativeNixBuildTests(unittest.TestCase):
             with self.assertRaisesRegex(managed_build.ManagedBuildError, "reconciliation"):
                 managed_build.execute_native_nix(self.policy, self.plan(), home=self.home)
             self.assertEqual(popen.call_count, 1)
+
+    def test_operator_plan_binds_new_full_contract_identity(self):
+        from types import SimpleNamespace
+        self.source.update(source_ref="refs/heads/main", source_authority="observed-main")
+        old_revision, target = "a" * 40, "c" * 40
+        lock, contract = "d" * 64, "f" * 64
+        old = SimpleNamespace(revision=old_revision, lock=lock,
+                              release=old_revision[:8] + "-nixos-lock" + lock[:12] + "-contract" + "e" * 12)
+        helper = Mock(OPERATOR="nixos/system/modules/grabowski-operator-package.nix")
+        helper.read_pin.return_value = old
+        helper.download_archive.return_value = b"exact target archive"
+        helper.archive_identity.return_value = (lock, contract)
+        helper.release_id.side_effect = lambda revision, lock, contract: (
+            revision[:8] + "-nixos-lock" + lock[:12] + "-contract" + contract[:12])
+        with patch.object(managed_build, "_native_operator_revision", return_value=target), \
+             patch.object(managed_build, "_native_operator_pin_module", return_value=helper), \
+             patch.object(managed_build, "_native_read", return_value=b"pinned recipe"):
+            result = managed_build._native_operator_identity(self.source, self.home)
+        self.assertEqual(result["operator_release_id"], "cccccccc-nixos-lock" + "d" * 12 + "-contract" + "f" * 12)
+        helper.download_archive.assert_called_once_with(target)
+        helper.archive_identity.assert_called_once_with(b"exact target archive", target)
+        self.assertEqual(result["operator_lock_sha256"], lock)
 
     def test_operator_requires_main_before_remote_access(self):
         with patch.object(managed_build, "_native_read") as read:

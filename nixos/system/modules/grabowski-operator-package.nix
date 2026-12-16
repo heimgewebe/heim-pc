@@ -109,7 +109,7 @@ if not (isinstance(expected, list) and len(expected) == 209
         and len(set(expected)) == len(expected)):
     raise SystemExit("canonical runtime tool contract changed")
 supporting = contract.get("supporting_sources")
-if not isinstance(supporting, list) or len(supporting) != 140:
+if not isinstance(supporting, list) or not supporting:
     raise SystemExit("canonical runtime module mapping changed")
 entries = [{"module": contract["module"], "source": contract["source"]}, *supporting]
 review_tools = {

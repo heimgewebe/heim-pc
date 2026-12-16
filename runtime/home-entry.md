@@ -71,7 +71,7 @@ Ohne ausdrücklichen Auftrag und Zweckprüfung dürfen nicht gelesen oder ausgeg
 ## Betriebslogik
 
 1. lokal über `/home/alex/AGENTS.md`, `/home/alex/repos/AGENTS.md` oder den installierten JSON-Vertrag landen,
-2. Grabowski-Laufzeit, Bootstrap und kompakten Operator-Kontext frisch prüfen,
+2. nach der Chronik bei klaren schreibfreien Fragen direkt die engste Primärquelle wählen. Vor Eingriffen, bei komplexer Arbeit, Unsicherheit, Transportproblemen und nach Release- oder Verbindungswechsel Laufzeit und Bootstrap frisch prüfen. Kompakten Kontext nur bei offener Kontextfrage lesen,
 3. Auftrag als Einzelrepo-, systemweiten, Host-, Task- oder Historienfall klassifizieren,
 4. zuerst eine passende bereits veröffentlichte native typed Grabowski-Oberfläche verwenden,
 5. nur bei einem host-local Intent ohne passende native Oberfläche `grabowski_host_capability_resolve` verwenden; `blocked` stoppt, nur explizites `not_found` erlaubt die bereits deklarierte Spezialroute, während non-host Intents nicht vom Host-Vertrag abhängen,

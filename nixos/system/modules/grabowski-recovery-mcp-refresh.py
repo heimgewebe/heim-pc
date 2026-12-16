@@ -15,7 +15,6 @@ import subprocess
 import sys
 import time
 
-MCP_URL = "http://127.0.0.1:18181/mcp"
 REFRESH_AFTER_SECONDS = 11 * 60 * 60
 TOOL_TIMEOUT = timedelta(minutes=90)
 BUSY_RETRY_INTERVAL_SECONDS = 60
@@ -300,8 +299,18 @@ async def refresh() -> None:
     from mcp import ClientSession
     from mcp.client.streamable_http import streamablehttp_client
 
+    from grabowski_client_snapshot import (
+        AUTO_REFRESH_CONNECTOR_TOKEN_PATH, TRANSPORT_INGRESS_AUTH_HEADER,
+        _SIGNED_SNAPSHOT_INGRESS_MCP_URL, _read_transport_connector_capability,
+    )
+
+    # This fixed timer runs under the same UID as the snapshot client.
+    # Fail before connecting if its private identity cannot be verified.
+    credential = _read_transport_connector_capability(AUTO_REFRESH_CONNECTOR_TOKEN_PATH)
     async with streamablehttp_client(
-        MCP_URL, timeout=12, sse_read_timeout=TOOL_TIMEOUT.total_seconds()
+        _SIGNED_SNAPSHOT_INGRESS_MCP_URL,
+        headers={TRANSPORT_INGRESS_AUTH_HEADER: credential},
+        timeout=12, sse_read_timeout=TOOL_TIMEOUT.total_seconds()
     ) as (reader, writer, _):
         async with ClientSession(
             reader, writer, read_timeout_seconds=TOOL_TIMEOUT
@@ -372,6 +381,6 @@ if __name__ == "__main__":
         # ExceptionGroups. Show the root cause in systemd's journal.
         while isinstance(exc, BaseExceptionGroup) and exc.exceptions:
             exc = exc.exceptions[0]
-        print("recovery-refresh-failed: " + type(exc).__name__ + ": " + str(exc)[:240],
+        print("recovery-refresh-failed: " + type(exc).__name__,
               file=sys.stderr, flush=True)
         sys.exit(1)

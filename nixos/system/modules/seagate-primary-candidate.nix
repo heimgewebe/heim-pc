@@ -34,6 +34,7 @@ in
     ./heim-pc-incident-recorder.nix
     ./day2-activation.nix
     ./grabowski-production.nix
+    ./muse-linux.nix
     ./grabowski-broker-package.nix
   ];
 

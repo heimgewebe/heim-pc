@@ -4,15 +4,21 @@ Diese Datei ist ein lokaler Pointer für Arbeiten unter `/home/alex/repos`. Repo
 
 ## Kanonischer Maschinenstart
 
-Lies zuerst den installierten Host-Vertrag unter `/home/alex/.config/heimgewebe/operator-entry.v1.json`. Seine versionierte Quelle liegt in `/home/alex/repos/heim-pc/manifest/operator-entry.v1.json`.
+Für lokale Regeln und Pfade lies den installierten Host-Vertrag unter `/home/alex/.config/heimgewebe/operator-entry.v1.json`. Seine versionierte Quelle liegt in `/home/alex/repos/heim-pc/manifest/operator-entry.v1.json`.
 
-Für ChatGPT über Grabowski beginnt der Live-Check mit `grabowski_status(view="evidence")`, `grabowski_agent_bootstrap()` und `grabowski_context(profile="concise")`. ChatGPT über Grabowski ist der Operator; der Mensch liefert Ziel, Bedeutung, Freigaben und Abbruchentscheidungen und soll nicht als Shell-Ausführer benutzt werden.
+Bei einer klaren, rein lesenden Frage zuerst die Chronik und dann direkt die engste Primärquelle prüfen. Vor Eingriffen sowie bei unklarer Identität, komplexen Aufgaben oder Transportproblemen zuerst `grabowski_status(view="evidence")` und `grabowski_agent_bootstrap()` frisch prüfen. `grabowski_context(profile="concise")` nur bei offener Kontextfrage. Nach Release- oder Verbindungswechsel neu prüfen. Schutzregeln gelten immer. ChatGPT über Grabowski ist der Operator; der Mensch liefert Ziel, Bedeutung, Freigaben und Abbruchentscheidungen und soll nicht als Shell-Ausführer benutzt werden.
 
 ## Chronik: Gedächtnis zuerst
 
 Chronik (`~/repos/chronik`) ist das append-only Gedächtnis: `agent.ledger` (Grabowski-Laufereignisse) und `knowledge.ledger` (bestätigte Ursachen, Reparaturen, Entscheidungen, Widerlegungen, offene Probleme). Vor nichttrivialer Heimgewebe-Arbeit, Statusfragen oder der Fortsetzung einer Diagnose zuerst gezielt dort nachschlagen (Grabowski: `grabowski_agent_bootstrap(repo=...)` liefert `chronik_first` inklusive `knowledge`; lokal: `tools/knowledge_ledger.py search` der installierten Release, siehe `appendOnlyHistory` im Host-Vertrag). Danach den Ist-Zustand frisch über Git, GitHub und Runtime prüfen; Historie ist keine Live-Wahrheit und keine Retry-Autorität.
 
 Dauerhafte, belegte Erkenntnisse am Ende einer Aufgabe über `tools/knowledge_ledger.py capture` erfassen (Vertrag: `~/repos/chronik/docs/chronik/knowledge-ledger-v1.md`). Keine Routine, keine Vermutungen ohne Beleg, keine Chats, Logs oder Geheimnisse; `implemented` ist nicht `production_verified`.
+
+## Diagnose bei Fehlern und Leistungsproblemen
+
+Bei Abstürzen, Hängern, Regressionen oder auffälligem Ressourcenverbrauch vor einer Änderung die Ursache mit einer passenden Messung eingrenzen. Vorhandene aktuelle Messwerte, Logs oder CI-Belege zuerst auswerten. Version, Zeitraum und betroffenen Prozess prüfen.
+
+Für lokale Lücken auf dem Heim-PC nach den nativen Lesewerkzeugen über `grabowski_host_capability_resolve(intent="host.diagnostics")` oder lokal im installierten Operator-Entry unter `capabilityLocators.netdataDiagnostics` nachsehen. `diagnosticToolkit` führt zu Recordern, Inventar und Profiling. Nur fehlende Daten gezielt erheben, Berechtigungsgrenzen beachten. Befund und offene Fragen benennen. Nach einer Korrektur denselben Nutzerweg erneut prüfen.
 
 ## Vorhandene Heim-PC-Programme
 
