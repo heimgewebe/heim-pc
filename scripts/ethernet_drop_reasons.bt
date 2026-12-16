@@ -166,7 +166,7 @@ END {
   // bpftrace normally prints maps on exit. Never retain frame identities.
   // A missed return or unclosed frame cannot establish complete coverage.
   $open = len(@depth);
-  if ($open != 0) { @unsafe[10] = sum((int64)$open); }
+  if ($open != 0) { @unsafe[10] = sum($open); }
   clear(@depth);
   clear(@kind);
   clear(@packet);

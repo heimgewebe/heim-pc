@@ -203,6 +203,21 @@ class EthernetDropTests(unittest.TestCase):
         with self.assertRaisesRegex(observer.ObservationError, "trace_event_or_loss"):
             parse(events)
 
+    def test_warning_on_stderr_still_disqualifies_successful_trace(self):
+        def warn(*args, stderr, **kwargs):
+            stderr.write(b"WARNING: Unnecessary cast\n")
+            stderr.flush()
+            return SimpleNamespace(wait=lambda timeout: 0)
+
+        with patch.object(observer, "immutable_path", side_effect=lambda path: path), \
+                patch.object(observer.subprocess, "Popen", side_effect=warn):
+            with self.assertRaisesRegex(observer.ObservationError, "trace_diagnostics_or_loss"):
+                observer.run_trace(
+                    Path("bpftrace"), Path("probe.bt"),
+                    {"ifindex": 2, "host_netns": 1},
+                    {"rx_dropped_offset": 0, "reason_max": 129},
+                )
+
     def test_fixed_on_demand_unit_source(self):
         module = (ROOT / "nixos/system/modules/networking.nix").read_text()
         start = module.index("systemd.services.heim-pc-ethernet-drop-reasons")
@@ -226,7 +241,7 @@ class EthernetDropTests(unittest.TestCase):
         probe = (ROOT / "scripts/ethernet_drop_reasons.bt").read_text()
         self.assertEqual(probe.count("if (!delete("), 12)
         self.assertIn("$open = len(@depth)", probe)
-        self.assertIn("@unsafe[10] = sum((int64)$open)", probe)
+        self.assertIn("@unsafe[10] = sum($open)", probe)
         self.assertIn("kprobe:__netif_receive_skb_core.constprop.0+384", module)
         self.assertIn("@rx_control[3] = sum((int64)1)", module)
         self.assertNotIn("--unsafe", module)
