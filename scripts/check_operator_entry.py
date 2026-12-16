@@ -412,6 +412,11 @@ def check(*, home: Path, require_installed: bool) -> dict[str, Any]:
         errors.append("managedBuilds.environmentResolver.identityAuthority must preserve the T002 identity algorithm")
     if resolver.get("interactiveShellBehavior") != "unchanged":
         errors.append("managedBuilds.environmentResolver.interactiveShellBehavior must remain unchanged")
+    if managed_builds.get("day2Build") != {
+        "tool": "grabowski_operation_run",
+        "operation": "native-nix-build-receipt",
+    }:
+        errors.append("managedBuilds.day2Build must use the native Day2 build receipt operation")
     if managed_builds.get("automationRule") != "operator_managed_builds_use_entry":
         errors.append("managedBuilds.automationRule must require the canonical entry")
     if managed_builds.get("interactiveShellBehavior") != "unchanged":

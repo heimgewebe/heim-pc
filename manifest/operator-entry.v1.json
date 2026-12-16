@@ -251,6 +251,10 @@
     }
   },
   "managedBuilds": {
+    "day2Build": {
+      "tool": "grabowski_operation_run",
+      "operation": "native-nix-build-receipt"
+    },
     "policy": "${HOME}/repos/heim-pc/config/managed-build.v1.json",
     "entryArgv": [
       "python3",
