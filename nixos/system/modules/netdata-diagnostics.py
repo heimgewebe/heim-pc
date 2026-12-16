@@ -208,11 +208,20 @@ def read_conditions():
         errors.append("cpu_tctl_missing")
     else:
         try:
-            labels, rows = history(tctl, 5, 30)
-            values = [r[1] for r in rows if len(r) > 1 and finite(r[1])]
+            # Netdata rounds 30 buckets to 12 s on a 6 s sensor, reaching
+            # into the previous minute. Keep native samples inside the
+            # five-minute window, with the same 80% coverage and 24-point floor.
+            interval = charts[tctl]["update_every"]
+            if not isinstance(interval, int) or isinstance(interval, bool) or interval < 1:
+                raise ValueError("invalid Tctl interval")
+            _, rows = history(tctl, 5, 300)
+            now = time.time()
+            values = [r[1] for r in rows if len(r) > 1 and finite(r[0])
+                      and now - 300 < r[0] <= now and finite(r[1])]
+            minimum = max(24, math.ceil(240 / interval))
             # None is also the normal hysteresis band. Explicit errors
             # distinguish it from unavailable measurements.
-            if (len(values) < 24 or not fresh_row(rows, time.time())
+            if (len(values) < minimum or not fresh_row(rows, now)
                     or len(rows[-1]) < 2 or not finite(rows[-1][1])):
                 errors.append("cpu_tctl_incomplete_or_stale")
             elif sum(v >= 89 for v in values) >= 0.8 * len(values):
