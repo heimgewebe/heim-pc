@@ -31,7 +31,7 @@ def counter_key():
 class WatchTelemetryTests(unittest.TestCase):
     def setUp(self):
         self.charts = {
-            CPU: {"context": "system.hw.sensor.temperature.input"},
+            CPU: {"context": "system.hw.sensor.temperature.input", "update_every": 10},
             DISK: {"context": "btrfs.device_errors"},
         }
         self.temp = 90
@@ -66,7 +66,7 @@ class WatchTelemetryTests(unittest.TestCase):
         self.temp = 87
         self.assertEqual(monitor.poll(s, 2), [])
         self.assertIn("cpu_thermal", s["active"])
-        del self.charts[CPU]
+        cpu = self.charts.pop(CPU)
         self.counter = 335
         for i in range(3, 6):
             self.assertEqual(monitor.poll(s, i), ["cpu_tctl_missing"])
@@ -75,11 +75,37 @@ class WatchTelemetryTests(unittest.TestCase):
         self.assertEqual(s["counters"][counter_key()], 335)
         self.assertEqual(sum(e["key"] == "netdata_unavailable" for e in s["pending"]), 1)
         self.assertTrue(any(e["key"] == "btrfs:" + counter_key() for e in s["pending"]))
-        self.charts[CPU] = {"context": "system.hw.sensor.temperature.input"}
+        self.charts[CPU] = cpu
         self.temp = 80
         self.assertEqual(monitor.poll(s, 6), [])
         self.assertEqual(s["failures"], 0)
         self.assertNotIn("cpu_thermal", s["active"])
+
+    def test_six_second_tctl_keeps_five_minute_coverage(self):
+        s = state()
+        self.assertEqual(monitor.poll(s, 0), [])
+        self.assertIn("cpu_thermal", s["active"])
+        self.charts[CPU]["update_every"] = 6
+        # Four missed samples at startup; older heat must not affect recovery.
+        rows = [[NOW - 6 * i, 90 if i >= 50 else None if i >= 46 else 80]
+                for i in reversed(range(70))]
+
+        def history(chart, *args, **kwargs):
+            if chart == CPU:
+                self.assertEqual(args, (5, 300))
+                return ["time", "input"], rows
+            return self.history(chart, *args, **kwargs)
+
+        with patch.object(monitor, "history", history):
+            self.assertEqual(monitor.poll(s, 1), [])
+            self.assertNotIn("cpu_thermal", s["active"])
+            rows[:] = [[NOW - 6 * i, 90] for i in reversed(range(40))]
+            self.assertEqual(monitor.poll(s, 2), [])
+            self.assertIn("cpu_thermal", s["active"])
+            rows.pop(0)
+            rows.insert(0, [NOW - 300, 80])
+            self.assertEqual(monitor.poll(s, 3), ["cpu_tctl_incomplete_or_stale"])
+            self.assertIn("cpu_thermal", s["active"])
 
     def test_missing_btrfs_does_not_hide_heat(self):
         s = state()
