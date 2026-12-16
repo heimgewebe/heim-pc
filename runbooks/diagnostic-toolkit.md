@@ -77,6 +77,20 @@ sudo rule, user-selectable privileged arguments or extra broker is required.
 If the current operator context does not admit the fixed start, report the
 actual authority gap; do not loosen tracefs or launch a generic root probe.
 
+On the audited x86_64 build with GNU build ID
+`1d8c58eb83e1d8a999f9ac020ad9291a9100b0b1` and the matching live BTF,
+the RX frame closes at the common epilogue of the optimized function
+(offset 384). Other builds keep the typed entry and return probes. Compare
+`rx_entries_all_interfaces` and `rx_exits_all_interfaces` with the optional
+`legacy_returns_all_interfaces`. A shortfall only in the legacy count
+is evidence of a return observation gap during this window. It does not
+identify a particular dropped packet or distinguish attach timing from
+missed probes. True nesting, other frame types and map failures remain
+separate possibilities. Open keys now count distinct thread/CPU pairs,
+whereas reports before this change recorded only presence. An entry/exit
+imbalance, a frame error, or unequal link, core and paired counts prevents
+complete attribution. Never raise the depth limit to hide imbalance.
+
 The immutable wrapper binds the physical interface, host network namespace,
 PCI device, boot, kernel and system closure before and after the sample.
 It resolves counter offsets and symbolic reason values from live BTF. The

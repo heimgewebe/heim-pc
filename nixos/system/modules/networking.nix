@@ -14,11 +14,20 @@ let
   ethernetDropProbe = ../../../scripts/ethernet_drop_reasons.bt;
   # One source, two immutable entry/exit bindings. The wrapper selects the
   # register ABI only for the exact audited running kernel ELF and BTF.
+  # Kernel 1d8c58eb: +384 is the common epilogue after the canary check,
+  # before the stack is restored. The legacy return probe is a control
+  # counter only. Never let a missing return poison the next RX frame.
   ethernetDropOptimizedProbe = pkgs.writeText "ethernet_drop_reasons-x86_64-constprop.bt" (
     builtins.replaceStrings
       [ "kfunc:__netif_receive_skb_core\n" "kretfunc:__netif_receive_skb_core\n" "$s = *args.pskb;" ]
-      [ "kprobe:__netif_receive_skb_core.constprop.0\n" "kretprobe:__netif_receive_skb_core.constprop.0\n" "$s = *(struct sk_buff **)arg0;" ]
+      [ "kprobe:__netif_receive_skb_core.constprop.0\n" "kprobe:__netif_receive_skb_core.constprop.0+384\n" "$s = *(struct sk_buff **)arg0;" ]
       (builtins.readFile ethernetDropProbe)
+    + ''
+      kretprobe:__netif_receive_skb_core.constprop.0
+      {
+        @rx_control[3] = sum((int64)1);
+      }
+    ''
   );
   networkDiagnostics = pkgs.writeShellApplication {
     name = "heim-pc-network-link-diagnostics";

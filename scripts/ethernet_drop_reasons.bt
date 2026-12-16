@@ -7,6 +7,11 @@
 BEGIN {
   // Explicit zero aggregates distinguish an empty sample from a missing map.
   @core = sum((int64)0);
+  // All RX calls before interface selection. Key 3 is the optional
+  // independent legacy return counter on the pinned optimized build.
+  @rx_control[1] = sum((int64)0);
+  @rx_control[2] = sum((int64)0);
+  @rx_control[3] = sum((int64)0);
   @unbound = sum((int64)0);
   // Fixed reason keys: 0 is an explicit zero sentinel, 1..10 are faults.
   @unsafe[0] = sum((int64)0);
@@ -16,6 +21,7 @@ BEGIN {
 kfunc:__netif_receive_skb_core
 
 {
+  @rx_control[1] = sum((int64)1);
   $d = @depth[tid, cpu] + 1;
   @depth[tid, cpu] = $d;
   if ($d <= 4) {
@@ -88,6 +94,7 @@ tracepoint:skb:kfree_skb
 kretfunc:__netif_receive_skb_core
 
 {
+  @rx_control[2] = sum((int64)1);
   $d = @depth[tid, cpu];
   if ($d > 0) {
     if ($d <= 4) {
@@ -158,17 +165,20 @@ interval:s:20 { exit(); }
 END {
   // bpftrace normally prints maps on exit. Never retain frame identities.
   // A missed return or unclosed frame cannot establish complete coverage.
-  if (len(@depth) != 0) { @unsafe[10] = sum((int64)1); }
+  $open = len(@depth);
+  if ($open != 0) { @unsafe[10] = sum((int64)$open); }
   clear(@depth);
   clear(@kind);
   clear(@packet);
   clear(@increments);
   clear(@frees);
   clear(@reason);
+  print(@rx_control);
   print(@core);
   print(@paired);
   print(@unbound);
   print(@unsafe);
+  clear(@rx_control);
   clear(@core);
   clear(@paired);
   clear(@unbound);
