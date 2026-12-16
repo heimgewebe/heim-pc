@@ -379,6 +379,27 @@ class OperatorEntryTests(unittest.TestCase):
         self.assertTrue(receipt["valid"], receipt["errors"])
         self.assertFalse(receipt["projection"]["contract"]["exists"])
 
+    def test_day2_build_rejects_missing_raw_or_activating_routes(self) -> None:
+        key = "managedBuilds.day2Build must use the native Day2 build receipt operation"
+        with tempfile.TemporaryDirectory() as directory:
+            tmp_path = Path(directory)
+            path = tmp_path / "operator-entry.v1.json"
+            contract = json.loads((ROOT / "manifest/operator-entry.v1.json").read_text(encoding="utf-8"))
+            managed = contract["managedBuilds"]
+            original = managed.pop("day2Build")
+            for route in (
+                None,
+                {"tool": "grabowski_task_start", "operation": "native-nix"},
+                {**original, "operation": "native-nix-day2-stage"},
+                {**original, "activation_authorized": True},
+            ):
+                with self.subTest(route=route), patch.object(checker, "CONTRACT_PATH", path):
+                    if route is not None:
+                        managed["day2Build"] = route
+                    path.write_text(json.dumps(contract), encoding="utf-8")
+                    result = checker.check(home=tmp_path, require_installed=False)
+                    self.assertIn(key, result["errors"])
+
     def test_checker_rejects_managed_build_cleanup_authority(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             tmp_path = Path(directory)
