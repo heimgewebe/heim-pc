@@ -21,6 +21,7 @@ def trace(core=0, paired=None, unbound=0, unsafe=0):
     return [
         {"type": "printf", "data": "heim-pc-drop-observation-begin\n"},
         {"type": "map", "data": {"@core": core}},
+        {"type": "map", "data": {"@rx_control": {"1": core, "2": core, "3": 0}}},
         {"type": "map", "data": {"@paired": paired or {}}},
         {"type": "map", "data": {"@unbound": unbound}},
         {"type": "map", "data": {"@unsafe": {"0": 0, "3": unsafe} if isinstance(unsafe, int) else unsafe}},
@@ -146,6 +147,21 @@ class EthernetDropTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(observer.ObservationError):
                 parse(trace(unsafe=value))
 
+    def test_control_counters_are_independent_of_drop_attribution(self):
+        events = trace(1, {"1, 74": 1})
+        control = events[2]["data"]["@rx_control"]
+        control.update({"1": 700, "2": 700, "3": 696})
+        self.assertTrue(self.assess(events, 1)["coverage"]["complete"])
+        control["2"] = 699
+        self.assertEqual(self.assess(events, 1)["status"], "partial")
+        control["2"] = 700
+        self.assertEqual(self.assess(events, 2)["status"], "partial")
+        del control["3"]
+        with self.assertRaisesRegex(observer.ObservationError, "trace_rx_control"):
+            parse(events)
+        with self.assertRaisesRegex(observer.ObservationError, "trace_not_completed"):
+            parse(events[:2] + events[3:])
+
     def test_inconsistent_aggregate_rejected(self):
         with self.assertRaisesRegex(observer.ObservationError, "inconsistent"):
             self.assess(trace(1, {"1, 74": 2}), 1)
@@ -209,7 +225,12 @@ class EthernetDropTests(unittest.TestCase):
         self.assertIn("kretprobe:__netif_receive_skb_core.constprop.0", module)
         probe = (ROOT / "scripts/ethernet_drop_reasons.bt").read_text()
         self.assertEqual(probe.count("if (!delete("), 12)
-        self.assertIn("if (len(@depth) != 0)", probe)
+        self.assertIn("$open = len(@depth)", probe)
+        self.assertIn("@unsafe[10] = sum((int64)$open)", probe)
+        self.assertIn("kprobe:__netif_receive_skb_core.constprop.0+384", module)
+        self.assertIn("@rx_control[3] = sum((int64)1)", module)
+        self.assertNotIn("--unsafe", module)
+        self.assertEqual(probe.count("if ($d <= 4)"), 4)
         self.assertNotIn("@unsafe =", probe)
         for key in range(11):
             self.assertIn(f"@unsafe[{key}]", probe)

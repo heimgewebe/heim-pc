@@ -275,7 +275,7 @@ def parse_trace(raw: bytes) -> dict[str, Any]:
     """Accept only the bounded aggregate output and explicit END marker."""
     if len(raw) > MAX_OUTPUT:
         raise ObservationError("trace_output_limit")
-    aggregate = {"core": 0, "unbound": 0, "unsafe": 0, "paired": {}}
+    aggregate = {"core": 0, "unbound": 0, "unsafe": 0, "paired": {}, "rx_control": {}}
     unsafe_reasons: dict[str, int] = {}
     seen: set[str] = set()
     begin = end = False
@@ -314,7 +314,11 @@ def parse_trace(raw: bytes) -> dict[str, Any]:
                     continue
                 raise ObservationError("duplicate_trace_map")
             seen.add(name)
-            if name == "paired":
+            if name == "rx_control":
+                if not isinstance(value, dict) or set(value) != {"1", "2", "3"}:
+                    raise ObservationError("trace_rx_control")
+                aggregate[name] = {key: _number(n) for key, n in value.items()}
+            elif name == "paired":
                 if not isinstance(value, dict) or len(value) > 1024:
                     raise ObservationError("trace_reason_bound")
                 for pair, count in value.items():
@@ -344,7 +348,7 @@ def parse_trace(raw: bytes) -> dict[str, Any]:
                     raise ObservationError("trace_count")
             else:
                 aggregate[name] = _number(value)
-    if not begin or not end or not {"core", "unbound", "unsafe"} <= seen:
+    if not begin or not end or not {"core", "unbound", "unsafe", "rx_control"} <= seen:
         raise ObservationError("trace_not_completed")
     aggregate["unsafe_reasons"] = {name: unsafe_reasons.get(name, 0) for name in UNSAFE_REASONS.values()}
     return aggregate
@@ -416,8 +420,11 @@ def assess(before: dict, after: dict, aggregate: dict, contract: dict) -> dict:
     core = aggregate["core"]
     if paired + unknown + aggregate["unbound"] > core:
         raise ObservationError("inconsistent_trace_counts")
+    entries = aggregate["rx_control"]["1"]
+    exits = aggregate["rx_control"]["2"]
     complete = (
-        delta["rx_dropped"] == core == paired
+        entries == exits
+        and delta["rx_dropped"] == core == paired
         and not unknown and not aggregate["unbound"] and not aggregate["unsafe"]
     )
     status = (
@@ -429,6 +436,8 @@ def assess(before: dict, after: dict, aggregate: dict, contract: dict) -> dict:
         "link_delta": delta, "softnet_delta_global": softnet, "reason_counts": reasons,
         "coverage": {
             "complete": complete, "core_increments": core, "paired_increments": paired,
+            "rx_entries_all_interfaces": entries,
+            "rx_exits_all_interfaces": exits,
             "unbound_increments": aggregate["unbound"], "unknown_reason_increments": unknown,
             "unsafe_frames": aggregate["unsafe"],
             "unsafe_reasons": aggregate["unsafe_reasons"],
@@ -474,19 +483,23 @@ def main() -> int:
                                "all_driver_or_hardware_drop_causes"],
     }
     try:
-        before = snapshot()
-        report["identity"] = before["identity"]
         contract = btf_contract(bounded_read(BTF, MAX_BTF))
         report["kernel_type_sha256"] = contract["sha256"]
         probe, binding = select_rx_probe(args.probe, args.probe_optimized, contract)
         report["rx_probe_binding"] = binding
         if binding == "verified_x86_64_constprop":
             report["kernel_build_id"] = OPTIMIZED_RX_BUILD_ID
+        # Resolve BTF and immutable probe identity outside the counter interval.
+        before = snapshot()
+        report["identity"] = before["identity"]
         aggregate = run_trace(args.bpftrace, probe, before["identity"], contract)
         after = snapshot()
         if time.monotonic() - start > MAX_SECONDS:
             raise ObservationError("observation_time_limit")
         report.update(assess(before, after, aggregate, contract))
+        if binding == "verified_x86_64_constprop":
+            report["rx_exit_binding"] = "verified_common_epilogue_0x180"
+            report["coverage"]["legacy_returns_all_interfaces"] = aggregate["rx_control"]["3"]
     except (OSError, ValueError, TypeError, KeyError, struct.error,
             subprocess.SubprocessError, ObservationError) as exc:
         # Even compiler failures may contain kernel addresses. Do not copy them.
