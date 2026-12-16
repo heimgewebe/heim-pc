@@ -32,10 +32,39 @@ class RefreshError(RuntimeError):
     """Only locally defined messages may reach the timer journal."""
 
 
+# Last step entered in this tick, and the classified result if convergence
+# finished before the transport was torn down. Both are local, fixed values.
+PROGRESS = {"stage": "start", "result": None}
+
+
 def failure_label(exc):
     if type(exc) is RefreshError:
         return str(exc)
     return type(exc).__name__
+
+
+def leaf_exceptions(exc):
+    if isinstance(exc, BaseExceptionGroup) and exc.exceptions:
+        for inner in exc.exceptions:
+            yield from leaf_exceptions(inner)
+    else:
+        yield exc
+
+
+def failure_line(exc):
+    """One journal line naming what failed, where, without provider text."""
+    leaves = list(leaf_exceptions(exc))[:8]
+    # A teardown error of the transport can sit beside the real cause in the
+    # same group; a locally raised RefreshError is the more precise label.
+    primary = next((leaf for leaf in leaves if type(leaf) is RefreshError), leaves[0])
+    line = "native-app-release-refresh-failed: " + failure_label(primary)
+    line += " stage=" + PROGRESS["stage"]
+    if len(leaves) > 1:
+        line += " exceptions=" + ",".join(type(leaf).__name__ for leaf in leaves)
+    result = PROGRESS["result"]
+    if isinstance(result, dict) and isinstance(result.get("status"), str):
+        line += " result_before_failure=" + result["status"]
+    return line
 
 
 def mapping(result):
@@ -47,6 +76,7 @@ def mapping(result):
 
 async def converge(session):
     # A compatible system fallback can predate the native application operation.
+    PROGRESS["stage"] = "operation_list"
     available = mapping(await session.call_tool(
         "grabowski_operation_list", dict(CONTEXT), read_timeout_seconds=TIMEOUT
     )).get("operations")
@@ -70,6 +100,7 @@ async def converge(session):
     binding = {"target_tool_name": TOOL, "target_arguments": arguments}
     envelope = {"name": "transport-roundtrip", "profile": "operator",
                 "allow_mutation": True, **CONTEXT}
+    PROGRESS["stage"] = "transport_begin"
     begun = mapping(await session.call_tool(
         "grip_run", {**envelope, "parameters": {"action": "begin", **binding}},
         read_timeout_seconds=TIMEOUT,
@@ -79,6 +110,7 @@ async def converge(session):
     if (begun.get("status") != "passed" or not isinstance(challenge, str)
             or re.fullmatch(r"[0-9a-f]{64}", challenge) is None):
         raise RefreshError("native release transport not admitted")
+    PROGRESS["stage"] = "transport_execute"
     executed = mapping(await session.call_tool(
         "grip_run", {**envelope, "parameters": {
             "action": "execute", "challenge_receipt_sha256": challenge, **binding,
@@ -95,6 +127,7 @@ async def converge(session):
     result = target.get("structured_content", target.get("structuredContent", target))
     if not isinstance(result, dict):
         raise RefreshError("native release result unavailable")
+    PROGRESS["stage"] = "classify"
     return classify(result)
 
 
@@ -141,15 +174,21 @@ async def refresh():
 
     # This fixed timer runs under the same UID as the snapshot client.
     # Fail before connecting if its private identity cannot be verified.
+    PROGRESS["stage"] = "credential"
     credential = _read_transport_connector_capability(AUTO_REFRESH_CONNECTOR_TOKEN_PATH)
+    PROGRESS["stage"] = "connect"
     async with streamablehttp_client(
         _SIGNED_SNAPSHOT_INGRESS_MCP_URL,
         headers={TRANSPORT_INGRESS_AUTH_HEADER: credential},
         timeout=12, sse_read_timeout=TIMEOUT.total_seconds()
     ) as (reader, writer, _):
         async with ClientSession(reader, writer, read_timeout_seconds=TIMEOUT) as session:
+            PROGRESS["stage"] = "initialize"
             await asyncio.wait_for(session.initialize(), timeout=30)
-            return await converge(session)
+            outcome = await converge(session)
+            PROGRESS["result"] = outcome[0]
+            PROGRESS["stage"] = "teardown"
+            return outcome
 
 
 def main():
@@ -166,8 +205,5 @@ if __name__ == "__main__":
     except Exception as exc:
         # Never replay a transport execute inside this invocation. The next
         # systemd tick starts with operation discovery and domain reconciliation.
-        while isinstance(exc, BaseExceptionGroup) and exc.exceptions:
-            exc = exc.exceptions[0]
-        print("native-app-release-refresh-failed: " + failure_label(exc),
-              file=sys.stderr, flush=True)
+        print(failure_line(exc), file=sys.stderr, flush=True)
         sys.exit(1)

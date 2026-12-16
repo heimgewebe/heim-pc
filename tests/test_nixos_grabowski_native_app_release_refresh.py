@@ -133,6 +133,42 @@ class RefreshTests(unittest.IsolatedAsyncioTestCase):
         next_session = self.session(operation_result("already_current", success=True, effect_started=False))
         self.assertEqual((await refresh.converge(next_session))[1], 0)
 
+    async def test_failure_line_names_stage_without_provider_text(self):
+        refresh.PROGRESS.update(stage="start", result=None)
+        session = SimpleNamespace(call_tool=AsyncMock(side_effect=[
+            response({"operations": {refresh.OPERATION: {"parameters": ["automatic (optional)"]}}}),
+            response({"status": "passed", "output": {"challenge_receipt_sha256": "b" * 64}}),
+            RuntimeError("private provider detail"),
+        ]))
+        with self.assertRaises(RuntimeError) as failure:
+            await refresh.converge(session)
+        line = refresh.failure_line(failure.exception)
+        self.assertEqual(line, "native-app-release-refresh-failed: RuntimeError stage=transport_execute")
+        self.assertNotIn("private", line)
+
+    def test_failure_line_prefers_local_cause_over_transport_teardown(self):
+        refresh.PROGRESS.update(stage="transport_execute", result=None)
+        group = ExceptionGroup("tg", [
+            RuntimeError("cancel scope private"),
+            ExceptionGroup("inner", [refresh.RefreshError("native release target failed")]),
+        ])
+        self.assertEqual(
+            refresh.failure_line(group),
+            "native-app-release-refresh-failed: native release target failed "
+            "stage=transport_execute exceptions=RuntimeError,RefreshError",
+        )
+
+    def test_failure_line_keeps_result_lost_in_teardown(self):
+        refresh.PROGRESS.update(stage="teardown", result={"status": "build_pending"})
+        try:
+            self.assertEqual(
+                refresh.failure_line(RuntimeError("x")),
+                "native-app-release-refresh-failed: RuntimeError stage=teardown "
+                "result_before_failure=build_pending",
+            )
+        finally:
+            refresh.PROGRESS.update(stage="start", result=None)
+
     async def test_wrong_operation_or_system_effect_is_rejected(self):
         for key, value in (("operator_revision", "invalid"), ("operation", "other"),
                            ("system_activation_requested", True), ("reboot_requested", True)):
