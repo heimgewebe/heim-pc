@@ -181,6 +181,17 @@ def check(*, home: Path, require_installed: bool) -> dict[str, Any]:
             or advice.get("readinessOperation") != "doctor"
             or advice.get("intents") != ["provider.text_advice", "heimgewebe.text_advice"]):
         errors.append("textAdvice must use the isolated host adapter without billing authority")
+    assist = _require_object(capability_locators.get("assist"), "assist", errors)
+    if (assist.get("entryArgvPrefix") != [
+            "python3", "-I", "${HOME}/repos/heim-pc/scripts/heimgewebe_assist.py"]
+            or assist.get("cloudOrMeteredUseAuthorizedByLocator") is not False
+            or assist.get("intents") != ["provider.assist", "heimgewebe.assist"]
+            or assist.get("defaultOperation") != "auto"
+            or assist.get("readinessOperation") != "doctor"
+            or assist.get("modeDiscovery") != "modes"
+            or assist.get("candidateOperation") != "build"
+            or assist.get("maxTextSteps") != 3):
+        errors.append("assist must use the isolated host adapter without billing authority")
     seen_capability_intents: dict[str, str] = {}
     for locator_id, locator_value in capability_locators.items():
         if not isinstance(locator_id, str) or not locator_id.strip():
