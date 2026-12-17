@@ -169,6 +169,37 @@
         "cloud_or_metered_cost_authorization"
       ]
     },
+    "assist": {
+      "schemaVersion": 1,
+      "purpose": "Chain public advice modes and verify single-function Python candidates against caller-owned examples. Grabowski remains the integrating writer.",
+      "intents": [
+        "provider.assist",
+        "heimgewebe.assist"
+      ],
+      "authority": "heim_pc_assist",
+      "authorityKind": "capability_locator_only",
+      "repository": "${HOME}/repos/heim-pc",
+      "policy": "${HOME}/.config/heimgewebe/operator-entry.v1.json",
+      "entryKind": "argv",
+      "entryArgvPrefix": [
+        "python3",
+        "-I",
+        "${HOME}/repos/heim-pc/scripts/heimgewebe_assist.py"
+      ],
+      "defaultOperation": "auto",
+      "readinessOperation": "doctor",
+      "modeDiscovery": "modes",
+      "candidateOperation": "build",
+      "maxTextSteps": 3,
+      "policyResolution": "read_at_execution_time",
+      "cloudOrMeteredUseAuthorizedByLocator": false,
+      "doesNotEstablish": [
+        "billing_state",
+        "private_input_clearance",
+        "writer_authority",
+        "test_completeness"
+      ]
+    },
     "textAdvice": {
       "schemaVersion": 1,
       "purpose": "Text advice for approved public inputs only. Use included Responses credits only with verified no-paid-billing status, otherwise use the existing subscription.",
