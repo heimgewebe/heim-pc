@@ -173,6 +173,14 @@ def check(*, home: Path, require_installed: bool) -> dict[str, Any]:
     capability_locators = _require_object(
         contract.get("capabilityLocators"), "capabilityLocators", errors
     )
+    advice = _require_object(capability_locators.get("textAdvice"), "textAdvice", errors)
+    if (advice.get("entryArgvPrefix") != [
+            "python3", "-I", "${HOME}/repos/heim-pc/scripts/heimgewebe_openai.py"]
+            or advice.get("cloudOrMeteredUseAuthorizedByLocator") is not False
+            or advice.get("defaultOperation") != "advise"
+            or advice.get("readinessOperation") != "doctor"
+            or advice.get("intents") != ["provider.text_advice", "heimgewebe.text_advice"]):
+        errors.append("textAdvice must use the isolated host adapter without billing authority")
     seen_capability_intents: dict[str, str] = {}
     for locator_id, locator_value in capability_locators.items():
         if not isinstance(locator_id, str) or not locator_id.strip():

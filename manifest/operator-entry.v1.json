@@ -168,6 +168,34 @@
         "automatic_remediation_authority",
         "cloud_or_metered_cost_authorization"
       ]
+    },
+    "textAdvice": {
+      "schemaVersion": 1,
+      "purpose": "Text advice for approved public inputs only. Use included Responses credits only with verified no-paid-billing status, otherwise use the existing subscription.",
+      "intents": [
+        "provider.text_advice",
+        "heimgewebe.text_advice"
+      ],
+      "authority": "heim_pc_text_advice",
+      "authorityKind": "capability_locator_only",
+      "repository": "${HOME}/repos/heim-pc",
+      "policy": "${HOME}/.config/heimgewebe/operator-entry.v1.json",
+      "entryKind": "argv",
+      "entryArgvPrefix": [
+        "python3",
+        "-I",
+        "${HOME}/repos/heim-pc/scripts/heimgewebe_openai.py"
+      ],
+      "defaultOperation": "advise",
+      "readinessOperation": "doctor",
+      "policyResolution": "read_at_execution_time",
+      "cloudOrMeteredUseAuthorizedByLocator": false,
+      "doesNotEstablish": [
+        "billing_state",
+        "purchase_authority",
+        "private_input_clearance",
+        "writer_authority"
+      ]
     }
   },
   "transferPolicy": {
