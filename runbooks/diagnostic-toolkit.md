@@ -64,6 +64,47 @@ runtime accessibility.
 
 The additional baseline programs are executable-only; they introduce no new daemon or permission grant. `glxinfo` is provided by `mesa-demos` in the locked package set, not the removed `glxinfo` alias. `jq` is already supplied by the existing system profiles. The NVIDIA `nvtop` variant in the locked package set depends on `cuda-merged`, which is not allowed by the system's existing license predicate. Do not expand that predicate or install a CUDA toolkit merely for monitoring: use the already available `nvidia-smi` and Netdata until a lightweight compatible build is demonstrated. Hardware error logging (`rasdaemon`) and heavyweight profiling remain separate, demand-driven decisions. Verify the actual operator context after the coordinated rollout; package evaluation does not establish access to a display, device, registry or container.
 
+### First failure and recovery
+
+Use these commands from the Heim-PC repository in the regular operator context.
+Start with the failed task ID. Read task status and the original receipt before
+repeating any effect. Resolve the exact attempt and authoritative unit. For a
+missing cwd check its bound worktree, never substitute another checkout.
+For a disconnected client with a running worker, observe the same task.
+For a terminal failure compare the unit result, exit status, runtime limit
+and first failing step. A lost response alone never justifies a second write.
+
+- Use `audit_trace` with `anchor_kind=task_id` and external evidence enabled.
+  A verified task record may exist even with zero audit seeds. For Bureau,
+  check the original run, current holder and release event. Match exact IDs
+  or digests before comparing UTC times. Separate worker exit from later
+  receipt collection. For CI, bind queue, job, step and artifact to the same SHA.
+- Run `python3 -B scripts/incident_series.py --limit 8` or add
+  `--unit EXACT.service` from task status. Start at `first_id` in the
+  [incident recorder](incident-recorder.md). Check boot, scope, scan gaps
+  and evictions. The default 120-second gap groups adjacent failures, not
+  causes. Kernel victims stay separate. A missing retained row is inconclusive.
+- For Commonthing check the listener and browser launch first. Use the existing
+  Playwright test with `--trace retain-on-failure --retries=0` for one isolated
+  case. Never replay a personal action for evidence. For an independent check
+  run `python3 -B scripts/commonthing_trace_probe.py` on demand. This is a
+  guest GET against the public map, with one intentional script reset in
+  Chromium and a direct asset control. It checks the client and trace against
+  the same URL on a stable revision. A successful control says nothing about
+  authenticated rendering. Trace snapshots enable network evidence and stay
+  in container tmpfs. The host needs the pinned local image and browser wheel
+  cache referenced in the script. Missing inputs or changed assets require
+  revalidation, never an automatic download or a weakened check.
+
+For remote incidents check the actual fleet transport and target OS first.
+An SSH timeout precedes command execution. On commonserver use the independent
+read-only view to separate host, tunnel and service reachability. Compare a
+local listener with the intended external response. On Heimberry prefer
+memory and device counters. On Fotolabor use Windows storage and USB metadata
+only after transport succeeds. For Weltgewebe check the public read path and
+use its separate authority for backend evidence. Treat planned shutdown as
+expected. Keep the first evidence reference and stop if a bounded repair fails.
+
 ## On-demand Ethernet RX drop observation
 
 The physical NixOS host provides `heim-pc-ethernet-drop-reasons.service`
