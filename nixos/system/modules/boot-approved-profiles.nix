@@ -17,13 +17,26 @@ let
         local name="$1"
         local link="/nix/var/nix/profiles/system-profiles/$name"
         local ref generation closure entry entry_file candidate entry_digest actual_digest options token title expected_closure="''${2-}" matches=0 seen=0
+        local retained="" kind asset extra linux_count=0 initrd_count=0
+        # The previous Approved generation is already a native GC root.
+        # Resolve only the exact generation bound by Day2, never current - 1.
+        if [[ "$name" =~ ^heim-pc-approved@([1-9][0-9]*)$ ]]; then
+          retained="''${BASH_REMATCH[1]}"
+          [[ -n "$expected_closure" ]] || fail "retained entry requires exact target closure"
+          name=heim-pc-approved
+          link="/nix/var/nix/profiles/system-profiles/$name-$retained-link"
+        fi
         case "$name" in
           heim-pc-approved|heim-pc-recovery) title="NixOS [$name]" ;;
           system) link="/nix/var/nix/profiles/system"; title="NixOS" ;;
           *) fail "unsupported boot profile $name" ;;
         esac
         [[ -L "$link" ]] || fail "missing pinned boot profile $name"
-        ref="$(readlink -- "$link")"
+        if [[ -n "$retained" ]]; then
+          ref="$name-$retained-link"
+        else
+          ref="$(readlink -- "$link")"
+        fi
         [[ "$ref" =~ ^$name-([1-9][0-9]*)-link$ ]] || fail "invalid pinned profile generation $name"
         generation="''${BASH_REMATCH[1]}"
         closure="$(readlink -f -- "$link")"
@@ -75,6 +88,23 @@ let
           fi
         done
         [[ "$seen" == 1 ]] || fail "missing pinned init in $entry"
+        if [[ -n "$retained" ]]; then
+          if [[ "$entry_file" =~ \+0+(-[0-9]+)?\.conf$ ]]; then
+            fail "retained boot attempts exhausted"
+          fi
+          # BLS data can be intact even when a file on the ESP is missing.
+          while read -r kind asset extra || [[ -n "$kind" ]]; do
+            case "$kind" in
+              linux) linux_count=$((linux_count + 1)) ;;
+              initrd) initrd_count=$((initrd_count + 1)) ;;
+              *) continue ;;
+            esac
+            [[ -z "$extra" && "$asset" =~ ^/EFI/nixos/[a-zA-Z0-9._+-]+$ &&
+               -f "/boot$asset" && -s "/boot$asset" && ! -L "/boot$asset" ]] ||
+              fail "unavailable retained boot asset"
+          done < "$entry_file"
+          [[ "$linux_count" == 1 && "$initrd_count" -ge 1 ]] || fail "incomplete retained boot assets"
+        fi
         printf '%s\n' "$entry"
       }
 

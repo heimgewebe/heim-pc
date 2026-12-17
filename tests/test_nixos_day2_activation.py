@@ -1000,6 +1000,7 @@ def test_application_release_observes_consumed_native_testboot_without_promoting
 
 @pytest.fixture
 def approved_promotion_runtime(boot_runtime, monkeypatch):
+    boot_runtime[1]["recovery"] = "/nix/store/" + "3" * 32 + "-nixos-system-heim-pc-reserve"
     state, boot, calls, candidate, staged, observe = _postboot_fixture(
         boot_runtime, monkeypatch,
     )
@@ -1035,6 +1036,13 @@ def approved_promotion_runtime(boot_runtime, monkeypatch):
         if profile == "system":
             assert expected == state["profile"]
             return candidate
+        if profile == "heim-pc-approved@9":
+            assert expected == PRIOR
+            if options["failure"] == "missing" or (
+                options["failure"] == "lost" and boot["approved"] == CLOSURE
+            ):
+                return new_entry
+            return old_entry
         if profile == "heim-pc-approved":
             assert expected == boot["approved"]
             return new_entry if expected == CLOSURE else old_entry
@@ -1172,7 +1180,31 @@ def test_promotion_receipt_publication_failure_never_repeats_effect(
         executor.read_promotion_receipt(**_promotion_readback_args(args))
 
 
-@pytest.mark.parametrize("failure,expected_commands", [("set", 2), ("boot", 4)])
+def test_missing_rolling_recovery_stops_before_profile_write(approved_promotion_runtime):
+    state, boot, calls, generation, options, before, args = approved_promotion_runtime
+    options["failure"] = "missing"
+    with pytest.raises(executor.RuntimeExecutorError, match="rolling recovery entry drifted"):
+        executor.execute_persistent_promotion(**args)
+    assert not calls and generation["value"] == 9
+    assert dict(boot, **state) == before["boot_state"]
+
+
+def test_readback_requires_retained_boot_entry(approved_promotion_runtime):
+    state, boot, calls, generation, options, before, args = approved_promotion_runtime
+    receipt = executor.execute_persistent_promotion(**args)
+    options["failure"] = "lost"
+    with pytest.raises(executor.RuntimeExecutorError, match="rolling recovery entry drifted"):
+        executor.observe_approved_promotion(
+            request_id="promotion-independent-readback",
+            promotion_receipt=receipt,
+            expected_promotion_receipt_sha256=managed_nix.sha256_json(receipt),
+            expected_plan_sha256=receipt["plan_sha256"],
+            expected_target=TARGET,
+        )
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize("failure,expected_commands", [("set", 2), ("boot", 4), ("lost", 4)])
 def test_boot_critical_promotion_failure_restores_exact_approved_generation(
     approved_promotion_runtime, failure, expected_commands,
 ):

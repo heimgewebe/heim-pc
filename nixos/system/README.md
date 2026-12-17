@@ -77,6 +77,31 @@ Approved-Profil-Hook bis zu einer ausdrücklich definierten Migration.
 Eine bloße `nix build`-, `switch`- oder Systemprofil-Aktualisierung
 promotet **keine** neue Bootgeneration.
 
+### Rotierende Recovery im Day2-Ablauf
+
+Der zuletzt abgelöste Approved-Stand dient als manueller Rückfall im
+systemd-boot-Menü. Day2 übernimmt seine genaue Generation aus
+`prior_approved_generation` der letzten erfolgreichen Promotion und die
+Eintrags-ID aus `boot_state_before.approved_entry`. Die Nummer des
+Systemprofils kann abweichen. Beispielsweise entspricht System 157 dem
+Menüeintrag **NixOS [heim-pc-approved] – Generation 56**. Nach der nächsten
+erfolgreichen Promotion rückt der bisherige Approved-Stand nach.
+Eine bloße Vormerkung ändert diese Zuordnung nicht.
+
+Vor der Promotion, nach dem Bootloader-Update und beim unabhängigen
+Readback prüft Day2 den Nix-Link, die bisherige Eintrags-ID, das Init-Ziel
+sowie die Kernel- und Initrd-Dateien auf der EFI-Partition. Bei Verlust
+während der Installation greift die vorhandene Rücknahme der Promotion.
+Der Installer behält nur eine begrenzte Anzahl alter Generationen je Profil.
+Die vorherige Approved-Generation muss deshalb erhalten bleiben.
+Weder ein separates Register noch ein zusätzlicher EFI-Standard ist nötig.
+
+Im Störfall beim regulären Start den belegten Approved-Vorgänger im
+Bootmenü wählen. Der feste Eintrag **NixOS [heim-pc-recovery]** bleibt als
+unabhängiger SysFail erhalten. Beide Einträge einzeln prüfen. Eine
+Dateiprüfung ersetzt keinen tatsächlichen Start und keine Prüfung des
+administrativen Zugangs. Datenwiederherstellung weiterhin über das Backup.
+
 **Historische Erstmigration (Stand 03.11.2026):** Die damals einmalig
 verwendeten `nix-env --set`-Befehle für Gen38 waren nur zur Einrichtung
 beider benannter Profile bestimmt. Sie sind **keine** wiederholbaren

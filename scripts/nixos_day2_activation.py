@@ -2313,6 +2313,19 @@ def _require_approved_generation(generation: int, expected: str) -> None:
     )
 
 
+def _require_rolling_recovery(
+    target: str, generation: int, before: Mapping[str, Any],
+) -> None:
+    """Rotate with Approved, keeping the independently pinned SysFail intact."""
+    prior = before["approved"]
+    if prior in (target, before["recovery"]):
+        raise RuntimeExecutorError("rolling recovery is not independent")
+    _require_approved_generation(generation, prior)
+    retained = _resolve_boot_entry(target, f"heim-pc-approved@{generation}", prior)
+    if retained != before["approved_entry"]:
+        raise RuntimeExecutorError("rolling recovery entry drifted")
+
+
 def _read_approved_generation(expected: str) -> int:
     path = BOOT_PROFILE_ROOT / "heim-pc-approved"
     try:
@@ -2444,6 +2457,7 @@ def _execute_approved_promotion(
     proof, plan = observe_and_authorize()
     baseline = proof["boot_state"]
     prior_generation = _read_approved_generation(prior)
+    _require_rolling_recovery(target, prior_generation, baseline)
     set_argv = _approved_profile_argv(target, target=target)
     boot_argv = _switch_argv(target, "boot")
     _approved_profile_argv(target, generation=prior_generation)
@@ -2492,7 +2506,7 @@ def _execute_approved_promotion(
                 if post != expected or post["approved_entry"] == baseline["approved_entry"]:
                     raise RuntimeExecutorError("Approved promotion did not establish exact boot default")
                 _require_approved_defaults(post)
-                _require_approved_generation(prior_generation, prior)
+                _require_rolling_recovery(target, prior_generation, baseline)
                 if _read_approved_generation(target) != promoted_generation:
                     raise RuntimeExecutorError("Approved generation drifted after boot installation")
                 _require_promotion_boot_identity(proof)
@@ -2706,7 +2720,7 @@ def observe_approved_promotion(
                 raise RuntimeExecutorError("promoted boot state does not match receipt")
             if _read_approved_generation(target) != new_generation:
                 raise RuntimeExecutorError("promoted Approved generation drifted")
-            _require_approved_generation(old_generation, prior)
+            _require_rolling_recovery(target, old_generation, before)
             selected = _read_efi_entry("LoaderEntrySelected")
             if selected != _resolve_boot_entry(target, "system", target):
                 raise RuntimeExecutorError("promotion readback selected entry mismatch")

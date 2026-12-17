@@ -109,6 +109,8 @@ class PinnedBootProfilesTest(unittest.TestCase):
         version: str = "Generation 2 NixOS test",
         init_suffix: str = "",
         profile: str = "heim-pc-approved",
+        retained: bool = False,
+        omit_initrd: bool = False,
         target_matches: bool = True,
         target_supplied: bool = True,
     ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
@@ -126,6 +128,14 @@ class PinnedBootProfilesTest(unittest.TestCase):
             (closure / "init").chmod(0o755)
             (profiles / f"{profile}-2-link").symlink_to(closure)
             (profiles / profile).symlink_to(f"{profile}-2-link")
+            if retained:
+                (profiles / profile).unlink()
+                (profiles / profile).symlink_to(f"{profile}-5-link")
+                assets = root / "boot/EFI/nixos"
+                assets.mkdir(parents=True)
+                (assets / "kernel.efi").write_bytes(b"kernel")
+                if not omit_initrd:
+                    (assets / "initrd.efi").write_bytes(b"initrd")
             if title is None:
                 title = "NixOS" if profile == "system" else f"NixOS [{profile}]"
             filenames = []
@@ -138,6 +148,8 @@ class PinnedBootProfilesTest(unittest.TestCase):
                     f"version {version}\n"
                     f"options init={closure}/init{init_suffix} root=fstab"
                 )
+                if retained:
+                    contents += "\nlinux /EFI/nixos/kernel.efi\ninitrd /EFI/nixos/initrd.efi"
                 if index:
                     contents += f"\n# alternate entry {index}"
                 digest = hashlib.sha256(contents.encode("utf-8")).hexdigest()
@@ -148,6 +160,8 @@ class PinnedBootProfilesTest(unittest.TestCase):
                     filename = f"nixos-{digest}.conf"
                 elif variant == "counted":
                     filename = f"nixos-{digest}+3-0.conf"
+                elif variant == "exhausted":
+                    filename = f"nixos-{digest}+0-3.conf"
                 elif variant == "bad-hash":
                     filename = "nixos-" + "a" * 64 + ".conf"
                 elif variant == "untrusted":
@@ -171,8 +185,9 @@ class PinnedBootProfilesTest(unittest.TestCase):
             ).replace(
                 "/boot/loader/entries", str(entries)
             )
-            call = f"pinned_entry {profile}"
-            if profile == "system" and target_supplied:
+            function = function.replace("/boot$asset", str(root / "boot") + "$asset")
+            call = f"pinned_entry {profile}" + ("@2" if retained else "")
+            if (profile == "system" or retained) and target_supplied:
                 call += f" {closure if target_matches else str(closure) + '-wrong'}"
             result = subprocess.run(
                 ["bash", "-c",
@@ -206,6 +221,19 @@ class PinnedBootProfilesTest(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(error, result.stderr)
 
+
+    def test_retained_generation_is_exact_and_requires_esp_assets(self) -> None:
+        for variant in ("legacy", "hash", "counted"):
+            result, names = self._resolve_fixture([variant], retained=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), names[0].replace("+3-0.conf", ".conf"))
+        result, _ = self._resolve_fixture(["exhausted"], retained=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("attempts exhausted", result.stderr)
+        for kwargs in ({"omit_initrd": True}, {"target_matches": False},
+                       {"target_supplied": False}, {"version": "Generation 5 newer"}):
+            result, _ = self._resolve_fixture(["hash"], retained=True, **kwargs)
+            self.assertNotEqual(result.returncode, 0, kwargs)
 
     def test_exact_system_entry_supports_both_nixos_naming_schemes(self) -> None:
         for variant in ("legacy", "hash", "counted"):
