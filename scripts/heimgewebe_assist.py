@@ -148,17 +148,37 @@ def build(task, data, dry):
     raise SystemExit("Keine Freigabe. Prüfungen: " + ", ".join(checks))
 
 
+def automatic_step(need):
+    # Agents judge usefulness. Dispatch is local and never requires a model.
+    contract = Path(__file__).resolve().parents[1] / "manifest/operator-entry.v1.json"
+    policy = json.loads(contract.read_bytes())["capabilityLocators"]["assist"]["automaticUse"]
+    if policy["maxCalls"] != 1 or need in policy["skip"]:
+        return None
+    step = policy["routes"].get(need)
+    return step if step in MODES and step != "auto" else None
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description="Nur öffentliche Daten. Kontext via stdin. "
         "build erwartet JSON mit cases (args, expected) und optional source.")
     p.add_argument("mode", choices=[*MODES, "doctor", "modes", "build"])
     p.add_argument("auftrag", nargs="?", default="")
     p.add_argument("--cases-json", help="Öffentliche Testfälle für build ohne stdin")
+    p.add_argument("--need", help="Bedarf aus assist.automaticUse für auto, höchstens ein Schritt")
     p.add_argument("--public", action="store_true", help="Freigabe für öffentliche Eingaben")
     p.add_argument("--json", action="store_true")
     p.add_argument("--then", choices=list(MODES), action="append", default=[])
     p.add_argument("--dry-run", action="store_true")
     args = p.parse_args(argv)
+    selected = args.mode
+    if args.need is not None:
+        if args.mode != "auto" or args.then:
+            p.error("--need ist nur für auto ohne Folgeschritte vorgesehen")
+        selected = automatic_step(args.need)
+        if selected is None or not (args.public or args.dry_run):
+            print(json.dumps({"mode": "auto", "steps": [], "sent": False,
+                              "applied": False, "decision": "local"}))
+            return 0
     if args.then and (args.mode not in MODES or len(args.then) > 2):
         p.error("Höchstens drei Textschritte pro Auftrag")
     if args.mode == "doctor":
@@ -178,7 +198,7 @@ def main(argv=None):
     check(args.auftrag + "\n" + data)
     if not (args.auftrag.strip() or data.strip()):
         p.error("Auftrag oder Eingabe fehlt")
-    steps = [args.mode, *args.then]
+    steps = [selected, *args.then]
     if args.mode == "build":
         report = build(args.auftrag, data, args.dry_run)
     else:
@@ -201,5 +221,5 @@ def main(argv=None):
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except (OSError, ValueError, RecursionError, RuntimeError, subprocess.SubprocessError):
+    except (OSError, ValueError, KeyError, TypeError, RecursionError, RuntimeError, subprocess.SubprocessError):
         sys.exit("Abbruch. Eingabe, Kostenfreigabe, Provider oder isolierte Prüfung fehlgeschlagen.")
