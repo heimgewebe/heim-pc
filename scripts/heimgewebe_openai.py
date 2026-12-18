@@ -4,12 +4,19 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import sys
 
 # Private transport contains host-specific routing IDs. It exports functions
 # only. The installed command is a symlink to this single decision point.
 CLIENT_HASH = "05b9e77777162bf5d0860b8399086cdd81dfc3c5f0408900f6d0b86afff5c883"
+
+# This entry point also ships standalone. Tests pin parity with Assist.
+SECRET = re.compile(
+    r"sk-[\w-]{15,}|gh[pousr]_\w{15,}|github_pat_|-----BEGIN [\w ]*PRIVATE KEY|"
+    r"authorization\s*:\s*bearer|(?:password|passwd|secret|api[_-]?key|token)['\"]?\s*[:=]\s*\S|"
+    r"://[^/\s]+:[^/\s]+@|\x00", re.I)
 
 
 def check(home):
@@ -56,6 +63,8 @@ def main(args):
     prompt = sys.stdin.read(16001)
     if not prompt.strip() or len(prompt) > 16000:
         raise SystemExit("Expected 1–16000 characters")
+    if len(prompt.encode()) > 32768 or SECRET.search(prompt):
+        raise SystemExit("Input too large, binary or potentially confidential")
     # The pinned transport already handles credit_balance_exhausted. Never
     # retry ambiguous failures or issue an extra request to check the balance.
     source, direct = check(home)

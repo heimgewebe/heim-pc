@@ -54,6 +54,20 @@ class AdviceTests(unittest.TestCase):
             with self.subTest(value=value):
                 self.assertEqual(self.advice(), "abo:ok\n")
 
+    def test_reject_sensitive_input_before_transport_selection(self):
+        assist = runpy.run_path(str(ROOT / "scripts/heimgewebe_assist.py"))
+        direct = self.main.__globals__["SECRET"]
+        self.assertEqual((direct.pattern, direct.flags),
+                         (assist["SECRET"].pattern, assist["SECRET"].flags))
+        with patch.dict(self.main.__globals__, check=unittest.mock.Mock()) as env:
+            for value in ("password=demo", '{"token":"demo"}', "authorization: Bearer demo",
+                          "https://user:demo@example.org", "x\x00y", "界" * 11000):
+                with self.subTest(value=value), self.assertRaises(SystemExit):
+                    self.advice(value)
+            env["check"].assert_not_called()
+        self.assertEqual(self.advice("How do I reset my password?"),
+                         "api:How do I reset my password?\n")
+
     def test_no_payment_or_command_arguments(self):
         for args in (["purchase"], ["auto_top_up"], ["advise", "--url"]):
             with self.assertRaises(SystemExit):
