@@ -77,13 +77,18 @@ def verify_session(semantic, worker):
             raise ValueError("unverified browser response")
         return page
 
-    def read():
+    def read(await_label=None):
         page = call("observe", observation_filter={"role": "text", "expected_origin": ORIGIN})
         coverage = page["text_coverage"]
         if (page["ready_state"] != "complete" or coverage["truncated"] is not False
                 or coverage["unverified"] != 0 or not coverage["inspected"]):
             raise ValueError("incomplete billing view")
         labels = [el["name"] for el in page["elements"] if el["role"] == "text"]
+        # SPA data can arrive after document.readyState is complete. Allow
+        # one deferred read of this navigation, never repeat the action.
+        if await_label and await_label not in labels:
+            time.sleep(4)
+            return read()
         if labels.count("Personal") != 1 or "Billing" not in labels:
             raise ValueError("wrong organization or page")
         return page["snapshot_id"], labels
@@ -97,24 +102,52 @@ def verify_session(semantic, worker):
     link, = [el for el in page["elements"] if el["role"] == "link" and el["name"] == PAYMENTS]
     call("act", snapshot_id=page["snapshot_id"], action_kind="activate", element_id=link["element_id"])
     time.sleep(1)  # One render interval after each full navigation, no polling.
-    methods_id, methods = read()
+    methods_id, methods = read("You have not started a billing plan yet")
     # Full navigation forces a new document instead of reusing SPA state.
     page = call("observe")
     call("act", snapshot_id=page["snapshot_id"], action_kind="navigate", navigation_target=OVERVIEW)
     time.sleep(1)
-    overview_id, overview = read()
+    overview_id, overview = read("API credit balance")
     return (methods_id != overview_id and "Payment methods" in methods
             and methods.count("You have not started a billing plan yet") == 1
             and free_overview(overview))
 
 
-# The active Nix package owns the audited browser interface. Its child receives
-# neither the advice prompt nor credentials. Only the decision leaves the child.
+# A personal tab belongs to the consenting operator process. Address its
+# audited gateway, never a new worker registry in the helper. No credentials
+# or billing text cross back into the provider client.
 PROBE = """
-import runpy, sys
-from grabowski_workers import grabowski_browser_worker_semantic
-verify = runpy.run_path(sys.argv[1])["verify_session"]
-if verify(grabowski_browser_worker_semantic, sys.argv[2]) is True:
+import anyio, httpx, runpy, sys
+import grabowski_client_snapshot as connector
+from mcp import ClientSession
+from mcp.client.streamable_http import streamablehttp_client
+
+
+def local_client(**kwargs):
+    return httpx.AsyncClient(**kwargs, trust_env=False, follow_redirects=False)
+
+
+async def main():
+    verify = runpy.run_path(sys.argv[1])["verify_session"]
+    headers = {connector.TRANSPORT_INGRESS_AUTH_HEADER:
+               connector._read_transport_connector_capability(connector.AUTO_REFRESH_CONNECTOR_TOKEN_PATH)}
+    async with streamablehttp_client("http://127.0.0.1:18180/mcp", headers=headers,
+                                     httpx_client_factory=local_client) as (reader, writer, _):
+        async with ClientSession(reader, writer) as session:
+            await session.initialize()
+
+            def semantic(**args):
+                args.update(reason="Verify free Personal billing for this request",
+                            user_intent="Use included credits only without extra cost")
+                result = anyio.from_thread.run(session.call_tool, "grabowski_browser_worker_semantic", args)
+                if result.isError or not isinstance(result.structuredContent, dict):
+                    raise ValueError("browser verification unavailable")
+                return result.structuredContent
+
+            return await anyio.to_thread.run_sync(verify, semantic, sys.argv[2])
+
+
+if anyio.run(main) is True:
     print("verified")
 """
 

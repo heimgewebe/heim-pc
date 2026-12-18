@@ -148,12 +148,19 @@ class AdviceTests(unittest.TestCase):
         methods = ["Personal", "Billing", "Payment methods", "You have not started a billing plan yet"]
         link = dict(role="link", name=module["PAYMENTS"], element_id="methods")
 
-        def verify(final=overview, payment=methods, change=None, links=None):
+        def verify(final=overview, payment=methods, change=None, links=None, loading=False):
             calls = []
+            deferred = set()
 
             def semantic(**kwargs):
                 index = len(calls)
-                calls.append(kwargs)
+                pending = (index == 3 and (loading or methods[-1] not in payment)
+                           or index == 6 and "API credit balance" not in final)
+                waiting = pending and index not in deferred
+                if waiting:
+                    deferred.add(index)
+                else:
+                    calls.append(kwargs)
                 self.assertEqual(kwargs["worker_id"], worker)
                 page = dict(worker_id=worker, observed_at_unix=100000, ready_state="complete",
                             snapshot_id="bsid2_" + str(index) * 64, elements=[])
@@ -161,6 +168,8 @@ class AdviceTests(unittest.TestCase):
                     self.assertEqual(kwargs["observation_filter"],
                                      {"role": "text", "expected_origin": self.proof["origin"]})
                     labels = {0: overview, 3: payment, 6: final}[index]
+                    if waiting:
+                        labels = ["Loading"]
                     page.update(elements=[dict(role="text", name=s) for s in labels],
                                 text_coverage=dict(inspected=len(labels), truncated=False, unverified=0))
                 if index == 1:
@@ -180,6 +189,7 @@ class AdviceTests(unittest.TestCase):
                 return module["verify_session"](semantic, worker)
 
         self.assertTrue(verify())
+        self.assertTrue(verify(loading=True))
         for label in overview:
             with self.subTest(label=label):
                 try:
@@ -197,6 +207,8 @@ class AdviceTests(unittest.TestCase):
                        dict(text_coverage=dict(truncated=True, inspected=4, unverified=0))):
             with self.assertRaises(ValueError):
                 verify(change=change)
+        with self.assertRaises(ValueError):
+            verify(change={"text_coverage": dict(inspected=0, truncated=False, unverified=0)})
         with self.assertRaises(ValueError):
             verify(links=[link, link])
 
