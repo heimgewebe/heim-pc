@@ -227,6 +227,9 @@ class OperatorEntryTests(unittest.TestCase):
         self.assertTrue(cost["requireHardBudget"])
         self.assertTrue(cost["billingStateMustBeVerifiedBeforeInference"])
         self.assertEqual(cost["unknownBillingState"], "block")
+        self.assertEqual(cost["billingVerificationExceptions"], {
+            "openaiPersonalResponses": "provider_quota_then_subscription"
+        })
         self.assertFalse(cost["priorBudgetAuthorizationsCarryForward"])
         self.assertTrue(cost["humanAuthorizationRequiredForAnyNonzeroIncrementalCost"])
         self.assertIn("pay_as_you_go", cost["forbidden"])
@@ -780,6 +783,7 @@ class OperatorEntryTests(unittest.TestCase):
             contract["costPolicy"]["defaultBudgetUsd"] = 1
             contract["costPolicy"]["requireHardBudget"] = False
             contract["costPolicy"]["unknownBillingState"] = "allow"
+            contract["costPolicy"]["billingVerificationExceptions"]["all"] = "allow"
             contract["costPolicy"]["priorBudgetAuthorizationsCarryForward"] = True
             contract_path = tmp_path / "operator-entry.v1.json"
             contract_path.write_text(json.dumps(contract), encoding="utf-8")
@@ -793,6 +797,8 @@ class OperatorEntryTests(unittest.TestCase):
             self.assertIn("costPolicy.defaultBudgetUsd must be the integer 0", receipt["errors"])
             self.assertIn("costPolicy.requireHardBudget must be true", receipt["errors"])
             self.assertIn("costPolicy.unknownBillingState must be block", receipt["errors"])
+            self.assertIn("costPolicy.billingVerificationExceptions must only allow Personal Responses",
+                          receipt["errors"])
             self.assertIn(
                 "costPolicy.priorBudgetAuthorizationsCarryForward must be false",
                 receipt["errors"],
