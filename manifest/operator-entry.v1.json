@@ -221,7 +221,7 @@
     },
     "textAdvice": {
       "schemaVersion": 1,
-      "purpose": "Text advice for approved public inputs only. Use included Responses credits only after live verification per request via the delegated HEIMGEWEBE_BILLING_WORKER (Personal billing overview, no paid plan), otherwise use the existing subscription.",
+      "purpose": "Approved public text only. Use Personal Responses credits directly for eligible requests and fall back to the existing subscription on quota exhaustion. Keep Personal without a paid plan. No billing probes, purchases or top-ups.",
       "intents": [
         "provider.text_advice",
         "heimgewebe.text_advice"
@@ -396,6 +396,9 @@
     "requireHardBudget": true,
     "billingStateMustBeVerifiedBeforeInference": true,
     "unknownBillingState": "block",
+    "billingVerificationExceptions": {
+      "openaiPersonalResponses": "provider_quota_then_subscription"
+    },
     "priorBudgetAuthorizationsCarryForward": false,
     "humanAuthorizationRequiredForAnyNonzeroIncrementalCost": true,
     "doesNotEstablish": [
