@@ -221,7 +221,7 @@
     },
     "textAdvice": {
       "schemaVersion": 1,
-      "purpose": "Text advice for approved public inputs only. Use included Responses credits only with verified no-paid-billing status, otherwise use the existing subscription.",
+      "purpose": "Text advice for approved public inputs only. Use included Responses credits only after live verification per request via the delegated HEIMGEWEBE_BILLING_WORKER (Personal billing overview, no paid plan), otherwise use the existing subscription.",
       "intents": [
         "provider.text_advice",
         "heimgewebe.text_advice"
