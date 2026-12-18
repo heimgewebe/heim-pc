@@ -74,6 +74,15 @@ let
   nativeReleaseGenerator = pkgs.writeShellScript "grabowski-native-release-generator" ''
     exec ${nativeReleaseRunner} generator "$@"
   '';
+  # Override only ExecStart of existing private units. Keep their routing,
+  # enrollment and lifecycle separate from the operator activation transaction.
+  ingressDropIn = principal: {
+    overrideStrategy = "asDropin";
+    serviceConfig.ExecStart = [
+      ""
+      "${nativeReleaseRunner} active ingress-${principal}"
+    ];
+  };
   # Muse follows the same root-controlled native application profile as the
   # operator. Unit installation is separate from credential enrollment and
   # explicit activation; the profile must exist (no alternate interpreter).
@@ -690,6 +699,11 @@ in
         Unit = "grabowski-running-task-reconcile.service";
       };
     };
+
+    systemd.user.services."grabowski-transport-ingress" =
+      lib.mkIf admit (ingressDropIn "primary");
+    systemd.user.services."grabowski-transport-ingress-maulwurf-x" =
+      lib.mkIf admit (ingressDropIn "maulwurf-x");
 
     # Installed but deliberately not enabled or started at activation/boot.
     # Only the separately enrolled Muse principal can use these loopback
