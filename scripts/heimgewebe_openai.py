@@ -1,6 +1,8 @@
 #!/usr/bin/env -S python3 -I
 """Read-only text advice via the installed Heimgewebe client. No billing operations."""
+import fcntl
 import hashlib
+import subprocess
 import json
 import os
 from pathlib import Path
@@ -39,39 +41,108 @@ def check(home):
     return source
 
 
-def has_sources(evidence):
-    refs = evidence.get("source")
-    worker = evidence.get("worker_id")
-    return (isinstance(worker, str) and re.fullmatch(r"[a-f0-9]{20}", worker) is not None
-            and isinstance(refs, list) and len(refs) == 2 and refs[0] != refs[1]
-            and all(isinstance(ref, str) and re.fullmatch(r"bsid2_[a-f0-9]{64}", ref)
-                    for ref in refs))
+ORIGIN = "https://platform.openai.com"
+OVERVIEW = ORIGIN + "/settings/organization/billing/overview"
+PAYMENTS = "Payment methods Add or change payment method"
+LINKED = "Diese Organisation ist mit „Personal account“ auf ChatGPT verknüpft."
+NO_PAYMENT = "Füge Zahlungsdaten hinzu, um die Abrechnung einzurichten, bevor du Credits kaufst."
 
 
-def recent_free_plan(home):
-    # This is bounded operator evidence, never authority to manage billing.
-    path = home / ".local/state/heimgewebe/personal-billing.json"
+def free_overview(labels):
+    required = ("Free trial", "API credit balance", "Add payment details",
+                "ChatGPT subscription linked", NO_PAYMENT)
+    if (not all(labels.count(label) == 1 for label in required)
+            or sum(label.startswith(LINKED) for label in labels) != 1
+            or any(re.search(r"auto.?recharge|auto.?top.?up|pay.?as.?you.?go|"
+                             r"automatische.? aufladung|paid plan|buy credits", label, re.I)
+                   for label in labels)):
+        return False
+    offset = labels.index("API credit balance") + 1
+    amount = labels[offset] if offset < len(labels) else ""
+    return bool(amount and re.fullmatch(r"(?:[0-9]+,[0-9]{2}\s*\$|\$[0-9]+\.[0-9]{2})", amount)
+                and re.search("[1-9]", amount))
+
+
+def verify_session(semantic, worker):
+    """One foreground proof. No persisted observation or caller-supplied verdict."""
+    def call(operation, **kwargs):
+        start = int(time.time())
+        result = semantic(worker_id=worker, operation=operation, timeout_seconds=6, **kwargs)
+        page = result["observation"]
+        if (result["ok"] is not True or result["worker_id"] != worker
+                or page["worker_id"] != worker
+                or not re.fullmatch(r"bsid2_[a-f0-9]{64}", page["snapshot_id"])
+                or type(page["observed_at_unix"]) is not int
+                or not start <= page["observed_at_unix"] <= time.time()):
+            raise ValueError("unverified browser response")
+        return page
+
+    def read():
+        page = call("observe", observation_filter={"role": "text", "expected_origin": ORIGIN})
+        coverage = page["text_coverage"]
+        if (page["ready_state"] != "complete" or coverage["truncated"] is not False
+                or coverage["unverified"] != 0 or not coverage["inspected"]):
+            raise ValueError("incomplete billing view")
+        labels = [el["name"] for el in page["elements"] if el["role"] == "text"]
+        if labels.count("Personal") != 1 or "Billing" not in labels:
+            raise ValueError("wrong organization or page")
+        return page["snapshot_id"], labels
+
+    # Start on the explicitly delegated Personal overview only. Never authorize
+    # inference from the already-open document, even if it looks current.
+    _, initial = read()
+    if initial.count("API credit balance") != 1:
+        return False
+    page = call("observe")
+    link, = [el for el in page["elements"] if el["role"] == "link" and el["name"] == PAYMENTS]
+    call("act", snapshot_id=page["snapshot_id"], action_kind="activate", element_id=link["element_id"])
+    time.sleep(1)  # One render interval after each full navigation, no polling.
+    methods_id, methods = read()
+    # Full navigation forces a new document instead of reusing SPA state.
+    page = call("observe")
+    call("act", snapshot_id=page["snapshot_id"], action_kind="navigate", navigation_target=OVERVIEW)
+    time.sleep(1)
+    overview_id, overview = read()
+    return (methods_id != overview_id and "Payment methods" in methods
+            and methods.count("You have not started a billing plan yet") == 1
+            and free_overview(overview))
+
+
+# The active Nix package owns the audited browser interface. Its child receives
+# neither the advice prompt nor credentials. Only the decision leaves the child.
+PROBE = """
+import runpy, sys
+from grabowski_workers import grabowski_browser_worker_semantic
+verify = runpy.run_path(sys.argv[1])["verify_session"]
+if verify(grabowski_browser_worker_semantic, sys.argv[2]) is True:
+    print("verified")
+"""
+
+
+def on_demand():
+    worker = os.environ.get("HEIMGEWEBE_BILLING_WORKER", "")
+    if not re.fullmatch("[a-f0-9]{20}", worker):
+        return False
+    env = {"HOME": str(Path.home()), "PATH": "/run/current-system/sw/bin:/usr/bin:/bin",
+           "LANG": "C.UTF-8"}
+    options = dict(stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                   stderr=subprocess.DEVNULL, env=env, check=True)
     try:
-        if path.resolve() != path or path.parent.stat().st_mode & 0o022:
-            return False
-        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)) as src:
-            info = os.fstat(src.fileno())
-            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-                    or info.st_mode & 0o077 or info.st_size > 4096):
+        # Parallel requests must not interleave browser actions.
+        with open(__file__, "rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            unit = subprocess.run(["/run/current-system/sw/bin/systemctl", "show",
+                                   "grabowski-operator.service", "--property=ExecStart",
+                                   "--value", "--no-pager"], timeout=3, **options)
+            package = re.fullmatch(
+                r"\{ path=(/nix/store/[a-z0-9]{32}-grabowski-operator-[A-Za-z0-9._+-]+)"
+                r"/bin/grabowski-operator ; argv\[\]=[^\n]+", unit.stdout.decode().strip())
+            if not package:
                 return False
-            evidence = json.load(src)
-        if not isinstance(evidence, dict):
-            return False
-        seen = evidence.get("observed_at_unix")
-        return (type(seen) is int and 0 <= time.time() - seen < 86400
-                and has_sources(evidence)
-                and evidence.get("client_sha256") == CLIENT_HASH
-                and evidence.get("organization") == "Personal"
-                and evidence.get("plan") == "Free trial"
-                and evidence.get("subscription_linked") is True
-                and evidence.get("payment_plan") is False
-                and evidence.get("origin") == "https://platform.openai.com")
-    except (OSError, ValueError, RecursionError):
+            result = subprocess.run([package[1] + "/bin/python3", "-I", "-B", "-c", PROBE,
+                                     str(Path(__file__).resolve()), worker], timeout=90, **options)
+            return result.stdout == b"verified\n"
+    except (OSError, ValueError, subprocess.SubprocessError):
         return False
 
 
@@ -81,17 +152,18 @@ def main(args):
     home = Path.home()
     if args == ["doctor"]:
         check(home)
-        print(json.dumps({"client_verified": True, "recent_free_plan": recent_free_plan(home)}))
+        print(json.dumps({"client_verified": True, "billing_verification": "on_demand"}))
         return 0
     prompt = sys.stdin.read(16001)
     if not prompt.strip() or len(prompt) > 16000:
         raise SystemExit("Expected 1–16000 characters")
-    # stdin may have blocked for hours. Verify policy and execute only the
-    # bytes we just verified, without a second path lookup.
+    # Validate after stdin, then recheck after browser I/O. Execute exactly
+    # the bytes verified by the final check.
+    check(home)
+    eligible = on_demand()
     source = check(home)
     client = {"__name__": "heimgewebe_transport"}
     exec(compile(source, "<verified transport>", "exec"), client)
-    eligible = recent_free_plan(home)
     reply = client["answer" if eligible else "subscription"](prompt)
     if not isinstance(reply, str) or not reply.strip():
         raise SystemExit("No provider answer")

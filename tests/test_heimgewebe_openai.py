@@ -17,6 +17,9 @@ class AdviceTests(unittest.TestCase):
     def setUp(self):
         module = runpy.run_path(str(ROOT / "scripts/heimgewebe_openai.py"))
         self.main = module["main"]
+        worker = patch.dict(os.environ, HEIMGEWEBE_BILLING_WORKER="")
+        worker.start()
+        self.addCleanup(worker.stop)
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         home = Path(temp.name).resolve()
@@ -61,46 +64,141 @@ class AdviceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.main(["doctor"])
 
-    def test_billing_routes(self):
-        file = self.home / ".local/state/heimgewebe/personal-billing.json"
-        file.parent.mkdir(parents=True)
-        cases = [
-            ({}, "api"), ({"payment_plan": True}, "abo"), ({"payment_plan": 0}, "abo"),
-            ({"organization": "other"}, "abo"), ({"subscription_linked": False}, "abo"),
-            ({"observed_at_unix": 100001}, "abo"), ({"observed_at_unix": 13600}, "abo"),
-            ({"worker_id": ""}, "abo"), ({"source": None}, "abo"),
-            ({"source": ["bsid2_" + "a" * 64] * 2}, "abo"), ({"source": [0, 1]}, "abo"),
-            ({"client_sha256": "wrong"}, "abo"), ({"plan": "Paid"}, "abo"),
-        ]
-        for change, expected in cases:
-            with self.subTest(change=change), patch("time.time", return_value=100000):
-                file.write_text(json.dumps({**self.proof, **change}))
-                file.chmod(0o600)
-                with patch("sys.stdin", io.StringIO("ok")), contextlib.redirect_stdout(io.StringIO()) as out:
-                    self.assertEqual(self.main(["advise"]), 0)
-                    self.assertEqual(out.getvalue(), expected + ":ok\n")
-        file.write_text(json.dumps(self.proof))
-        with patch("time.time", return_value=100000):
-            for value, mode in (("bad", 0o600), (json.dumps(self.proof), 0o644)):
-                file.write_text(value)
-                file.chmod(mode)
-                self.assertFalse(self.main.__globals__["recent_free_plan"](self.home))
+    def advice(self, prompt="ok"):
+        with patch("sys.stdin", io.StringIO(prompt)), contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(self.main(["advise"]), 0)
+            return out.getvalue()
 
-    def test_waiting_for_stdin_cannot_extend_free_plan(self):
-        class Delayed(io.StringIO):
-            def read(self, size):
-                clock.return_value += 86400
-                return super().read(size)
-
+    def test_even_current_file_never_authorizes_or_changes(self):
         file = self.home / ".local/state/heimgewebe/personal-billing.json"
         file.parent.mkdir(parents=True)
         file.write_text(json.dumps(self.proof))
         file.chmod(0o600)
-        with patch("time.time", return_value=100000) as clock, patch("sys.stdin", Delayed("ok")):
-            self.assertTrue(self.main.__globals__["recent_free_plan"](self.home))
+        stamp = file.stat().st_mtime_ns
+        with patch("time.time", return_value=100000), patch("subprocess.run") as run:
+            self.assertEqual(self.advice(), "abo:ok\n")
+            run.assert_not_called()
+        self.assertEqual(file.read_text(), json.dumps(self.proof))
+        self.assertEqual(file.stat().st_mtime_ns, stamp)
+
+    def test_only_after_valid_demand_and_never_reuse(self):
+        events = []
+
+        class Delayed(io.StringIO):
+            def read(self, size):
+                events.append("input")
+                return super().read(size)
+
+        def probe():
+            events.append("check")
+            return events.count("check") == 1
+
+        with patch.dict(self.main.__globals__, on_demand=probe):
             with contextlib.redirect_stdout(io.StringIO()) as out:
-                self.assertEqual(self.main(["advise"]), 0)
-                self.assertEqual(out.getvalue(), "abo:ok\n")
+                self.main(["doctor"])
+                self.assertEqual(json.loads(out.getvalue())["billing_verification"], "on_demand")
+            with self.assertRaises(SystemExit):
+                self.advice(" ")
+            self.assertFalse(events)
+            with patch("sys.stdin", Delayed("ok")), contextlib.redirect_stdout(io.StringIO()) as out:
+                self.main(["advise"])
+                self.assertEqual(out.getvalue(), "api:ok\n")
+            self.assertEqual(self.advice(), "abo:ok\n")
+            self.assertEqual(events, ["input", "check", "check"])
+
+    def test_policy_rechecked_after_verification(self):
+        def changed():
+            self.client.write_text("raise AssertionError()")
+            return True
+
+        with patch.dict(self.main.__globals__, on_demand=changed), self.assertRaises(ValueError):
+            self.advice()
+
+    def test_bounded_probe_isolated_and_fails_closed(self):
+        worker = self.proof["worker_id"]
+        package = "/nix/store/" + "a" * 32 + "-grabowski-operator-12345678"
+        unit = ("{ path=" + package + "/bin/grabowski-operator ; argv[]=operator ; }").encode()
+
+        def output(data):
+            return subprocess.CompletedProcess([], 0, stdout=data)
+
+        with patch.dict(os.environ, HEIMGEWEBE_BILLING_WORKER=worker, OPENAI_API_KEY="excluded"):
+            for value, expected in [(output(b"verified\n"), "api"), (output(b"yes"), "abo"),
+                                    (subprocess.TimeoutExpired("probe", 90), "abo"),
+                                    (subprocess.CalledProcessError(1, "probe"), "abo")]:
+                with patch("subprocess.run", side_effect=[output(unit), value]) as run:
+                    self.assertEqual(self.advice("confidential"), expected + ":confidential\n")
+                    args, kwargs = run.call_args
+                    self.assertEqual(args[0][:4], [package + "/bin/python3", "-I", "-B", "-c"])
+                    self.assertEqual(args[0][-1], worker)
+                    self.assertNotIn("confidential", repr(run.call_args))
+                    self.assertNotIn("OPENAI_API_KEY", kwargs["env"])
+                    self.assertEqual(kwargs["stdin"], subprocess.DEVNULL)
+                    self.assertTrue(kwargs["check"])
+            with patch("subprocess.run", return_value=output(b"{ path=/tmp/untrusted ; }")) as run:
+                self.assertEqual(self.advice(), "abo:ok\n")
+                run.assert_called_once()
+
+    def test_browser_contract(self):
+        module = self.main.__globals__
+        worker = self.proof["worker_id"]
+        overview = ["Personal", "Billing", "Free trial", "API credit balance", "72,00 $",
+                    "Add payment details", module["NO_PAYMENT"], "ChatGPT subscription linked",
+                    module["LINKED"]]
+        methods = ["Personal", "Billing", "Payment methods", "You have not started a billing plan yet"]
+        link = dict(role="link", name=module["PAYMENTS"], element_id="methods")
+
+        def verify(final=overview, payment=methods, change=None, links=None):
+            calls = []
+
+            def semantic(**kwargs):
+                index = len(calls)
+                calls.append(kwargs)
+                self.assertEqual(kwargs["worker_id"], worker)
+                page = dict(worker_id=worker, observed_at_unix=100000, ready_state="complete",
+                            snapshot_id="bsid2_" + str(index) * 64, elements=[])
+                if index in (0, 3, 6):
+                    self.assertEqual(kwargs["observation_filter"],
+                                     {"role": "text", "expected_origin": self.proof["origin"]})
+                    labels = {0: overview, 3: payment, 6: final}[index]
+                    page.update(elements=[dict(role="text", name=s) for s in labels],
+                                text_coverage=dict(inspected=len(labels), truncated=False, unverified=0))
+                if index == 1:
+                    page["elements"] = [link] if links is None else links
+                if index == 2:
+                    self.assertEqual(kwargs["action_kind"], "activate")
+                    self.assertEqual(kwargs["element_id"], "methods")
+                if index == 5:
+                    self.assertEqual(kwargs["action_kind"], "navigate")
+                    self.assertEqual(kwargs["navigation_target"], self.proof["origin"] +
+                                     "/settings/organization/billing/overview")
+                if index == 6 and change:
+                    page.update(change)
+                return dict(ok=True, worker_id=worker, observation=page)
+
+            with patch("time.time", return_value=100000), patch("time.sleep"):
+                return module["verify_session"](semantic, worker)
+
+        self.assertTrue(verify())
+        for label in overview:
+            with self.subTest(label=label):
+                try:
+                    self.assertFalse(verify(final=[s for s in overview if s != label]))
+                except ValueError:
+                    self.assertIn(label, ("Personal", "Billing"))
+        for amount in ("0,00 $", "$0.00", "-1,00 $", "unknown"):
+            self.assertFalse(verify(final=[amount if s == "72,00 $" else s for s in overview]))
+        self.assertFalse(verify(payment=methods[:-1]))
+        self.assertFalse(verify(final=overview + ["Auto recharge"]))
+        self.assertFalse(verify(final=overview + ["API credit balance"]))
+        self.assertFalse(verify(change={"snapshot_id": "bsid2_" + "3" * 64}))
+        for change in (dict(worker_id="d" * 20), dict(observed_at_unix=99999),
+                       dict(observed_at_unix=100001), dict(ready_state="loading"),
+                       dict(text_coverage=dict(truncated=True, inspected=4, unverified=0))):
+            with self.assertRaises(ValueError):
+                verify(change=change)
+        with self.assertRaises(ValueError):
+            verify(links=[link, link])
 
     def test_no_executable_transport_or_symlink(self):
         self.client.chmod(0o700)
