@@ -799,6 +799,9 @@ def generator(config: dict, normal: Path) -> None:
     print("Grabowski native application profile overrides the system fallback", file=sys.stderr)
     write_dropin(normal / (UNIT + ".d") / "50-native-release.conf",
                  dropin(package, Path(config["rebind"])))
+    # Same root-owned generator output, discarded on every daemon-reload.
+    # User units cannot distinguish UID 0 from other unmapped owners.
+    (normal / (UNIT + ".d") / "ingress-python").symlink_to(package / "bin/python3")
 
 
 def active_command(config: dict, operation: str) -> None:
@@ -822,10 +825,6 @@ def active_command(config: dict, operation: str) -> None:
     meta = compatible(package, Path(config["base"]))
     maintain = str(package / "share/grabowski/tools/maintain_runtime_state.py")
 
-    # Ingress must start even during a trial or an operator outage. Route
-    # selection stays with the existing selector, independent of this binary.
-    ingresses = {"ingress-primary": (18180, "primary"),
-                 "ingress-maulwurf-x": (18183, "maulwurf-x")}
     commands = {
         "snapshot": [config["snapshot"], "--expected-release-id", meta["release_id"],
                      "--runtime-manifest", str(package / MANIFEST)],
@@ -840,15 +839,6 @@ def active_command(config: dict, operation: str) -> None:
         "recovery": [config["recovery"]],
         "app-release": [config["appReleaseRefresh"]],
     }
-    if operation in ingresses:
-        port, principal = ingresses[operation]
-        transport = Path.home() / ".local/state/grabowski/transport-connectors"
-        commands[operation] = [
-            "-m", "grabowski_transport_ingress", "--host", "127.0.0.1",
-            "--port", str(port),
-            "--selector-file", str(transport / "operator-routing-selector.json"),
-            "--token-file", str(transport / f"{principal}.token"),
-        ]
     if operation not in commands:
         raise ValueError("unknown application job")
     executable = str(package / "bin/python3")

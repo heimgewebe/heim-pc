@@ -74,13 +74,24 @@ let
   nativeReleaseGenerator = pkgs.writeShellScript "grabowski-native-release-generator" ''
     exec ${nativeReleaseRunner} generator "$@"
   '';
+  # User-unit filesystem protection implicitly unshares the UID namespace.
+  # Consume PID 1's existing validated selection, never an overflow UID.
+  ingressPython = pkgs.writeShellScript "grabowski-ingress-python" ''
+    selected=/run/systemd/generator/grabowski-operator.service.d/ingress-python
+    if python=$(${pkgs.coreutils}/bin/readlink "$selected") && [[ -x "$python" ]]; then
+      exec "$python" -I -B -m grabowski_transport_ingress "$@"
+    fi
+    exec ${cfg.operatorPackage}/bin/python3 -I -B -m grabowski_transport_ingress "$@"
+  '';
+  ingressTransport = "%h/.local/state/grabowski/transport-connectors";
+  ingressPorts = { primary = 18180; maulwurf-x = 18183; };
   # Override only ExecStart of existing private units. Keep their routing,
   # enrollment and lifecycle separate from the operator activation transaction.
   ingressDropIn = principal: {
     overrideStrategy = "asDropin";
     serviceConfig.ExecStart = [
       ""
-      "${nativeReleaseRunner} active ingress-${principal}"
+      "${ingressPython} --host 127.0.0.1 --port ${toString ingressPorts.${principal}} --selector-file ${ingressTransport}/operator-routing-selector.json --token-file ${ingressTransport}/${principal}.token"
     ];
   };
   # Muse follows the same root-controlled native application profile as the

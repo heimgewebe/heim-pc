@@ -5,6 +5,7 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 
@@ -48,7 +49,11 @@ class ProductionSourceTests(unittest.TestCase):
         )[0]
         self.assertIn('overrideStrategy = "asDropin";', block)
         self.assertIn('serviceConfig.ExecStart = [\n      ""', block)
-        self.assertIn('"${nativeReleaseRunner} active ingress-${principal}"', block)
+        self.assertNotIn("nativeReleaseRunner", block)
+        self.assertIn('"${ingressPython} --host 127.0.0.1 --port ${toString ingressPorts.${principal}}', block)
+        self.assertIn("primary = 18180; maulwurf-x = 18183;", source)
+        self.assertIn("--token-file ${ingressTransport}/${principal}.token", block)
+        self.assertIn("--selector-file ${ingressTransport}/operator-routing-selector.json", block)
         self.assertNotIn("wantedBy", block)
         self.assertNotIn("unitConfig", block)
         for suffix, principal in (("", "primary"), ("-maulwurf-x", "maulwurf-x")):
@@ -59,6 +64,33 @@ class ProductionSourceTests(unittest.TestCase):
             )
         candidate = (MODULES / "seagate-primary-candidate.nix").read_text()
         self.assertNotIn("ingressDropIn", candidate)
+
+    def test_ingress_launcher_uses_only_generator_or_immutable_fallback(self):
+        source = PRODUCTION.read_text()
+        body = source.split('ingressPython = pkgs.writeShellScript "grabowski-ingress-python"', 1)[1]
+        script = body.split("''", 2)[1]
+        link = "/run/systemd/generator/grabowski-operator.service.d/ingress-python"
+        self.assertIn(link, script)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "bin").mkdir()
+            selected = root / "ingress-python"
+            for exe in (root / "bin/python3", root / "committed"):
+                exe.write_text('#!/bin/sh\nprintf "%s\\n" "$0" "$@"\n')
+                exe.chmod(0o755)
+            script = (script.replace(link, str(selected)).replace("${cfg.operatorPackage}", tmp)
+                      .replace("${pkgs.coreutils}/bin/readlink", "readlink"))
+            for target in (None, "committed", "gone"):
+                if target:
+                    selected.unlink(missing_ok=True)
+                    selected.symlink_to(root / target)
+                result = subprocess.check_output(
+                    ["bash", "-ec", script, "launcher", "--port", "18180"], text=True
+                )
+                expected = root / ("committed" if target == "committed" else "bin/python3")
+                self.assertEqual(result.splitlines(), [
+                    str(expected), "-I", "-B", "-m", "grabowski_transport_ingress", "--port", "18180",
+                ])
 
 
 class RebindTests(unittest.TestCase):
