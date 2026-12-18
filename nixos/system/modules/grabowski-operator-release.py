@@ -821,6 +821,11 @@ def active_command(config: dict, operation: str) -> None:
         raise SystemExit(75)
     meta = compatible(package, Path(config["base"]))
     maintain = str(package / "share/grabowski/tools/maintain_runtime_state.py")
+
+    # Ingress must start even during a trial or an operator outage. Route
+    # selection stays with the existing selector, independent of this binary.
+    ingresses = {"ingress-primary": (18180, "primary"),
+                 "ingress-maulwurf-x": (18183, "maulwurf-x")}
     commands = {
         "snapshot": [config["snapshot"], "--expected-release-id", meta["release_id"],
                      "--runtime-manifest", str(package / MANIFEST)],
@@ -835,6 +840,15 @@ def active_command(config: dict, operation: str) -> None:
         "recovery": [config["recovery"]],
         "app-release": [config["appReleaseRefresh"]],
     }
+    if operation in ingresses:
+        port, principal = ingresses[operation]
+        transport = Path.home() / ".local/state/grabowski/transport-connectors"
+        commands[operation] = [
+            "-m", "grabowski_transport_ingress", "--host", "127.0.0.1",
+            "--port", str(port),
+            "--selector-file", str(transport / "operator-routing-selector.json"),
+            "--token-file", str(transport / f"{principal}.token"),
+        ]
     if operation not in commands:
         raise ValueError("unknown application job")
     executable = str(package / "bin/python3")
