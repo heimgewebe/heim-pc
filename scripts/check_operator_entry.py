@@ -192,6 +192,16 @@ def check(*, home: Path, require_installed: bool) -> dict[str, Any]:
             or assist.get("candidateOperation") != "build"
             or assist.get("maxTextSteps") != 3):
         errors.append("assist must use the isolated host adapter without billing authority")
+    selection = _require_object(assist.get("automaticUse"), "assist.automaticUse", errors)
+    routes = _require_object(selection.get("routes"), "assist.automaticUse.routes", errors)
+    skip = selection.get("skip")
+    if (type(selection.get("maxCalls")) is not int or selection["maxCalls"] != 1
+            or not isinstance(skip, list) or not all(isinstance(s, str) for s in skip)
+            or not {"routine", "status", "covered", "deterministic", "unclear"}.issubset(skip)
+            or set(skip).intersection(routes) or not routes
+            or any(v not in ("review", "debug", "test", "design", "code", "summary", "extract")
+                   for v in routes.values())):
+        errors.append("assist.automaticUse must keep local exclusions and a single advice step")
     seen_capability_intents: dict[str, str] = {}
     for locator_id, locator_value in capability_locators.items():
         if not isinstance(locator_id, str) or not locator_id.strip():

@@ -191,6 +191,25 @@
       "modeDiscovery": "modes",
       "candidateOperation": "build",
       "maxTextSteps": 3,
+      "automaticUse": {
+        "routes": {
+          "risk": "review",
+          "fault": "debug",
+          "edge": "test",
+          "tradeoff": "design",
+          "alternative": "code",
+          "synthesis": "summary",
+          "structured": "extract"
+        },
+        "skip": [
+          "routine",
+          "status",
+          "covered",
+          "deterministic",
+          "unclear"
+        ],
+        "maxCalls": 1
+      },
       "policyResolution": "read_at_execution_time",
       "cloudOrMeteredUseAuthorizedByLocator": false,
       "doesNotEstablish": [

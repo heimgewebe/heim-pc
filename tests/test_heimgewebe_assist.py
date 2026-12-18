@@ -29,6 +29,32 @@ class AssistTest(unittest.TestCase):
                 self.assertFalse(self.invoke([name, "test", "--dry-run"])["sent"])
             client.assert_not_called()
 
+    def test_need_selects_one_step(self):
+        for need, step in {"risk":"review","fault":"debug","edge":"test","tradeoff":"design","alternative":"code","synthesis":"summary","structured":"extract"}.items():
+            with self.subTest(need=need), patch.object(assist, "ask", return_value='{"ok": true}') as ask:
+                report = self.invoke(["auto", "example", "--need", need, "--public", "--json"])
+                self.assertEqual(report["steps"], [step])
+                ask.assert_called_once_with(step, "example", "")
+
+    def test_local_or_unapproved_never_calls_client(self):
+        with patch.object(assist.subprocess, "run") as client:
+            for need in ("routine", "status", "covered", "deterministic", "unclear", "unknown"):
+                report = self.invoke(["auto", "--need", need, "--public", "--json"])
+                self.assertEqual(report["decision"], "local")
+                self.assertFalse(report["sent"])
+            report = self.invoke(["auto", "--need", "fault", "--json"], "private")
+            self.assertFalse(report["sent"])
+            client.assert_not_called()
+
+    def test_no_chain_or_sensitive_context_for_automatic_requests(self):
+        with patch.object(assist.subprocess, "run") as client, contextlib.redirect_stderr(io.StringIO()):
+            for args in (["review"], ["auto", "--then", "test"]):
+                with self.assertRaises(SystemExit):
+                    self.invoke(args + ["--need", "risk", "--public"], "data")
+            with self.assertRaises(ValueError):
+                self.invoke(["auto", "--need", "risk", "--public"], "token=example")
+            client.assert_not_called()
+
     def test_public_and_bounds(self):
         with patch.object(assist.subprocess, "run") as client, contextlib.redirect_stderr(io.StringIO()):
             with self.assertRaises(SystemExit):
