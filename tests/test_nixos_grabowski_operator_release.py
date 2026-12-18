@@ -760,38 +760,27 @@ class NativeReleaseTests(unittest.TestCase):
                     self.assertEqual(result.exception.code, 75)
             execute.assert_not_called()
 
-    def test_ingress_uses_committed_profile_or_system_fallback_without_operator(self):
-        base, package = Path("/nix/store/base"), Path("/nix/store/committed")
-        config = {"base": str(base), "snapshot": "snapshot", "hygiene": "hygiene",
-                  "recovery": "recovery", "appReleaseRefresh": "app-refresh"}
-        root = Path.home() / ".local/state/grabowski/transport-connectors"
-        for profile, valid, expected in (((2, package), True, package),
-                                         ((2, package), False, base), (None, True, base)):
-            def check(candidate, fallback):
-                self.assertEqual(fallback, base)
-                if candidate == package and not valid:
-                    raise ValueError("incompatible ABI")
-                return {"release_id": "test"}
-
-            with patch.object(release.os, "geteuid", return_value=1000), \
+    def test_generator_projects_only_committed_compatible_ingress_interpreter(self):
+        base = Path("/nix/store/" + "a" * 32 + "-grabowski-operator-11111111")
+        package = Path("/nix/store/" + "b" * 32 + "-grabowski-operator-22222222")
+        config = {"base": str(base), "rebind": "/nix/store/test-rebind"}
+        for profile, valid in (((2, package), True), ((2, package), False), (None, True)):
+            with self.subTest(profile=profile, valid=valid), tempfile.TemporaryDirectory() as tmp, \
                  patch.object(release, "profile_state", return_value=profile), \
-                 patch.object(release, "compatible", side_effect=check), \
-                 patch.object(release, "trial_dropin_pending", return_value=True), \
-                 patch.object(release, "assert_serving") as serving, \
-                 patch.object(release.os, "execve") as execute:
-                for name, port in (("primary", "18180"), ("maulwurf-x", "18183")):
-                    with self.subTest(profile=profile, valid=valid, name=name):
-                        release.active_command(config, "ingress-" + name)
-                        exe = str(expected / "bin/python3")
-                        self.assertEqual(execute.call_args.args[:2], (exe, [
-                            exe, "-I", "-B", "-m", "grabowski_transport_ingress",
-                            "--host", "127.0.0.1", "--port", port,
-                            "--selector-file", str(root / "operator-routing-selector.json"),
-                            "--token-file", str(root / f"{name}.token"),
-                        ]))
-                with self.assertRaisesRegex(ValueError, "unknown application job"):
-                    release.active_command(config, "ingress-muse-operator")
-                self.assertEqual(execute.call_count, 2)
+                 patch.object(release, "compatible", side_effect=None if valid else ValueError("ABI")), \
+                 patch.object(release, "write_dropin") as write, \
+                 patch.object(release, "assert_serving") as serving:
+                normal = Path(tmp)
+                directory = normal / (release.UNIT + ".d")
+                directory.mkdir()
+                release.generator(config, normal)
+                link = directory / "ingress-python"
+                if profile and valid:
+                    self.assertEqual(link.readlink(), package / "bin/python3")
+                    self.assertIn(str(package / "bin/grabowski-operator"), write.call_args.args[1])
+                else:
+                    self.assertFalse(link.is_symlink())
+                    write.assert_not_called()
                 serving.assert_not_called()
 
     def test_offline_ntfy_uses_committed_package_during_outage_or_trial(self):
