@@ -182,7 +182,7 @@ ordinary link receipt. The router is the default gateway of the wired
 interface; nothing is configured per host. The probe only reads and never
 changes router settings. Every SOAP action has a 4-second timeout and is
 reported as `ok`, `unauthenticated`, `not_authorized`, `timeout`,
-`http_error`, `unreachable` or `unsupported_action`. A router failure never
+`http_error`, `protocol_error`, `unreachable` or `unsupported_action`. A router failure never
 changes the exit code of the link check.
 
 Two tiers exist (AVM TR-064 rights model, FRITZ!OS 8.25 on a 7530 AX):

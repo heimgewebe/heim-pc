@@ -312,18 +312,28 @@ class RouterError(RuntimeError):
 
 
 def default_gateway(route_data: str, interface: str) -> str:
+    """Return the gateway of the lowest-metric active default route on interface.
+
+    Uses the same ordering as default_route_interface(), so router evidence
+    always describes the gateway that carries default traffic.
+    """
+    candidates: list[tuple[int, int]] = []
     for line in route_data.splitlines()[1:]:
         fields = line.split()
-        if len(fields) < 8 or fields[0] != interface or fields[1] != "00000000":
+        if len(fields) < 8 or fields[0] != interface or fields[1] != "00000000" or fields[7] != "00000000":
             continue
         try:
             flags = int(fields[3], 16)
             raw = int(fields[2], 16)
+            metric = int(fields[6])
         except ValueError as exc:
             raise DiagnosticError("route table contains invalid gateway fields") from exc
         if flags & 0x1 and flags & 0x2 and raw:
-            return ".".join(str((raw >> shift) & 0xFF) for shift in (0, 8, 16, 24))
-    raise DiagnosticError(f"no IPv4 default gateway on {interface}")
+            candidates.append((metric, raw))
+    if not candidates:
+        raise DiagnosticError(f"no IPv4 default gateway on {interface}")
+    raw = min(candidates)[1]
+    return ".".join(str((raw >> shift) & 0xFF) for shift in (0, 8, 16, 24))
 
 
 def interface_ipv4(interface: str) -> str | None:
@@ -391,6 +401,7 @@ def parse_soap_fault(payload: bytes) -> int | None:
 
 
 def _http_post(url: str, data: bytes, headers: dict[str, str], credential: dict[str, str] | None, timeout: float) -> bytes:
+    import http.client
     import urllib.error
     import urllib.request
 
@@ -428,6 +439,11 @@ def _http_post(url: str, data: bytes, headers: dict[str, str], credential: dict[
         if upnp is not None:
             raise RouterError("upnp_error", f"UPnP {upnp}", upnp_error=upnp) from None
         raise RouterError("http_error", f"HTTP {exc.code}") from None
+    except http.client.HTTPException as exc:
+        # Truncated chunked bodies, bad status lines and similar protocol
+        # faults must degrade to unavailable router evidence, never abort
+        # the link receipt.
+        raise RouterError("protocol_error", type(exc).__name__) from None
     except (TimeoutError, OSError) as exc:
         reason = getattr(exc, "reason", exc)
         if isinstance(reason, TimeoutError) or "timed out" in str(reason):

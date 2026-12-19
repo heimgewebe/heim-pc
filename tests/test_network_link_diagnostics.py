@@ -230,6 +230,13 @@ class RouterProbeTests(unittest.TestCase):
         with self.assertRaisesRegex(diagnostics.DiagnosticError, "no IPv4 default gateway"):
             diagnostics.default_gateway(ROUTE_WITH_GATEWAY, "wlan0")
 
+    def test_gateway_uses_the_lowest_metric_default_route(self) -> None:
+        route_data = """Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT
+enp7s0 00000000 FEB2A8C0 0003 0 0 500 00000000 0 0 0
+enp7s0 00000000 01B2A8C0 0003 0 0 100 00000000 0 0 0
+"""
+        self.assertEqual(diagnostics.default_gateway(route_data, "enp7s0"), "192.168.178.1")
+
     def test_credential_free_probe_reads_wan_and_host_without_auth(self) -> None:
         post, calls = fake_post()
         router = self.collect(post)
@@ -390,6 +397,14 @@ class RouterHttpTransportTests(unittest.TestCase):
                 if self.path == "/missing":
                     self.reply(404, b"")
                     return
+                if self.path == "/truncated":
+                    self.send_response(200)
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.end_headers()
+                    self.wfile.write(b"40\r\n<?xml")
+                    self.wfile.flush()
+                    self.close_connection = True
+                    return
                 header = self.headers.get("Authorization", "")
                 if not header.startswith("Digest "):
                     self.reply(
@@ -460,6 +475,11 @@ class RouterHttpTransportTests(unittest.TestCase):
         with self.assertRaises(diagnostics.RouterError) as caught:
             self.client(timeout=0.2).call(("urn:x", "/slow"), "GetInfo")
         self.assertEqual(caught.exception.failure, "timeout")
+
+    def test_truncated_chunked_response_is_a_protocol_error(self) -> None:
+        with self.assertRaises(diagnostics.RouterError) as caught:
+            self.client().call(("urn:x", "/truncated"), "GetInfo")
+        self.assertEqual(caught.exception.failure, "protocol_error")
 
 
 if __name__ == "__main__":
