@@ -146,17 +146,20 @@ def wait_dispatch(
     sleep: Callable[[float], None],
     clock: Callable[[], float],
     poll_seconds: float = 15.0,
+    interrupted: Callable[[], bool] = lambda: False,
 ) -> dict[str, Any]:
     start = clock()
     while True:
         messages = read()
         forwarded = sum(1 for message in messages if message == FORWARDED)
         errors = sum(1 for message in messages if message.startswith(UPSTREAM_ERROR))
-        if forwarded or clock() - start >= deadline_seconds:
+        restarted = not forwarded and interrupted()
+        if forwarded or restarted or clock() - start >= deadline_seconds:
             return {
                 "forwarded_commands": forwarded,
                 "upstream_errors": errors,
                 "first_dispatch_within_seconds": round(clock() - start, 3) if forwarded else None,
+                "interrupted_by_ingress_restart": restarted,
             }
         sleep(poll_seconds)
 
@@ -194,7 +197,9 @@ def assess(
         reasons.append("tunnel_not_older_than_ingress")
     if not reachability.get("reachable"):
         reasons.append("ingress_unreachable")
-    if not dispatch.get("forwarded_commands"):
+    if dispatch.get("interrupted_by_ingress_restart"):
+        reasons.append("ingress_restarted_during_observation")
+    elif not dispatch.get("forwarded_commands"):
         reasons.append("no_dispatch_observed")
     return {
         "qualifying_natural_restart": not reasons,
@@ -234,8 +239,15 @@ def capture(
     # Count only tunnel messages after this ingress invocation became active.
     enter_mono = ingress.get("active_enter_monotonic_us") or 0
     since_realtime_us = int(now() * 1_000_000 - (clock() * 1_000_000 - enter_mono)) if enter_mono else int(now() * 1_000_000)
+    invocation = ingress.get("invocation_id")
     dispatch = wait_dispatch(
-        deadline_seconds=dispatch_deadline, read=lambda: messages(since_realtime_us), sleep=sleep, clock=clock
+        deadline_seconds=dispatch_deadline,
+        read=lambda: messages(since_realtime_us),
+        sleep=sleep,
+        clock=clock,
+        # A newer ingress invocation ends this record early; run() then
+        # records the new invocation, so no restart is swallowed.
+        interrupted=lambda: (properties(INGRESS).get("InvocationID") or invocation) != invocation,
     )
     tunnel_after = unit_identity(properties(TUNNEL))
     current_boot = boot()
@@ -275,6 +287,23 @@ def capture(
     return record
 
 
+def run(*, max_records: int = 6, properties: Callable[[str], dict[str, str]] = unit_properties, **kwargs: Any) -> list[dict[str, Any]]:
+    """Record the current ingress invocation and every newer one seen meanwhile.
+
+    systemd only starts this unit when the ingress starts; a restart while
+    the observer is still running does not start a second instance. Looping
+    until the observed invocation is stable closes that gap.
+    """
+    records: list[dict[str, Any]] = []
+    for _ in range(max_records):
+        record = capture(properties=properties, **kwargs)
+        records.append(record)
+        current = properties(INGRESS).get("InvocationID") or None
+        if current is None or current == record["ingress"]["invocation_id"]:
+            break
+    return records
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--state-dir", type=Path, default=DEFAULT_STATE)
@@ -282,13 +311,22 @@ def main() -> int:
     parser.add_argument("--reach-deadline", type=float, default=30.0)
     parser.add_argument("--dispatch-deadline", type=float, default=900.0)
     args = parser.parse_args()
-    record = capture(
+    for record in run(
         state_dir=args.state_dir,
         port=args.port,
         reach_deadline=args.reach_deadline,
         dispatch_deadline=args.dispatch_deadline,
-    )
-    print(json.dumps({"assessment": record["assessment"], "record_sha256": record["record_sha256"]}, sort_keys=True))
+    ):
+        print(
+            json.dumps(
+                {
+                    "ingress_invocation_id": record["ingress"]["invocation_id"],
+                    "assessment": record["assessment"],
+                    "record_sha256": record["record_sha256"],
+                },
+                sort_keys=True,
+            )
+        )
     return 0
 
 

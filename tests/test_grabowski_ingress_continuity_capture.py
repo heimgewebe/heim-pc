@@ -129,6 +129,52 @@ class IngressContinuityCaptureTests(unittest.TestCase):
         record = self.run_capture(ingress=unit("ing-2", 30, 50_000_000), tunnel_before=unit("tun-1", 20, 12_000_000))
         self.assertIn("ingress_not_restarted", record["assessment"]["reasons"])
 
+    def test_restart_during_observation_is_recorded_not_swallowed(self) -> None:
+        clock = Clock()
+        tunnel = unit("tun-1", 20, 12_000_000)
+        # ingress reads: capture#1 start, poll (still ing-1), poll (now ing-2),
+        # run() check (ing-2), capture#2 start, run() check (ing-2).
+        ingress_reads = [
+            unit("ing-1", 10, 9_000_000),
+            unit("ing-1", 10, 9_000_000),
+            unit("ing-2", 30, 50_000_000),
+            unit("ing-2", 30, 50_000_000),
+            unit("ing-2", 30, 50_000_000),
+            unit("ing-2", 30, 50_000_000),
+        ]
+        reads = {"count": 0}
+
+        def properties(name: str) -> dict[str, str]:
+            if name == capture_module.INGRESS:
+                return ingress_reads.pop(0) if len(ingress_reads) > 1 else ingress_reads[0]
+            return tunnel
+
+        def messages(_since: int) -> list[str]:
+            reads["count"] += 1
+            # No dispatch while the boot record waits; the restarted ingress
+            # dispatches at once.
+            return [capture_module.FORWARDED] if reads["count"] > 2 else []
+
+        records = capture_module.run(
+            state_dir=self.state,
+            port=18180,
+            reach_deadline=3,
+            dispatch_deadline=900,
+            properties=properties,
+            probe=lambda _port: 404,
+            messages=messages,
+            sleep=clock.sleep,
+            clock=clock,
+            boot=lambda: BOOT,
+            now=lambda: 2_000_000.0,
+        )
+        self.assertEqual([r["ingress"]["invocation_id"] for r in records], ["ing-1", "ing-2"])
+        self.assertTrue(records[0]["dispatch"]["interrupted_by_ingress_restart"])
+        self.assertIn("ingress_restarted_during_observation", records[0]["assessment"]["reasons"])
+        self.assertTrue(records[1]["assessment"]["qualifying_natural_restart"], records[1]["assessment"])
+        self.assertLess(clock.value - 1000.0, 120)
+        self.assertEqual(len((self.state / "records.jsonl").read_text().splitlines()), 2)
+
     def test_loopback_probe_reads_only_the_status_line(self) -> None:
         import http.server
         import threading

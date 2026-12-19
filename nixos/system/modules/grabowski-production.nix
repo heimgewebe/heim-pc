@@ -719,7 +719,9 @@ in
     # grabowski#1624 production acceptance without a forced restart: every
     # natural start of the primary ingress (activation, release refresh,
     # Restart=on-failure) records tunnel identity, loopback reachability and
-    # the first tunnel dispatch. Observation only; Type=exec so no start or
+    # the first tunnel dispatch. A restart during an observation is recorded
+    # by the running observer (systemd does not start a second instance).
+    # Observation only; Type=exec so no start or
     # restart transaction ever waits for it, and a failure cannot affect the
     # ingress (Wants, not Requires/PartOf).
     systemd.user.services."grabowski-ingress-continuity-capture" = lib.mkIf admit {
@@ -731,7 +733,9 @@ in
       serviceConfig = {
         Type = "exec";
         ExecStart = "${pkgs.python3}/bin/python3 -I -B ${./grabowski-ingress-continuity-capture.py}";
-        RuntimeMaxSec = "20min";
+        # Up to six sequential records (one per ingress invocation seen while
+        # observing), each bounded to ~16 minutes.
+        RuntimeMaxSec = "2h";
         Nice = 10;
         UMask = "0077";
         NoNewPrivileges = true;
