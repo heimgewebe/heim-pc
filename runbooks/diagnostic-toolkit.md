@@ -175,6 +175,58 @@ No artificial packets or link reconfiguration to force a successful sample.
 If the kernel does not expose the necessary attach targets, retain unknown
 and investigate that concrete gap within this existing diagnostic task.
 
+## Router evidence (FRITZ!Box, read only)
+
+`heim-pc-network-link-diagnostics --router` adds the router's view to the
+ordinary link receipt. The router is the default gateway of the wired
+interface; nothing is configured per host. The probe only reads and never
+changes router settings. Every SOAP action has a 4-second timeout and is
+reported as `ok`, `unauthenticated`, `not_authorized`, `timeout`,
+`http_error`, `protocol_error`, `unreachable` or `unsupported_action`. A router failure never
+changes the exit code of the link check.
+
+Two tiers exist (AVM TR-064 rights model, FRITZ!OS 8.25 on a 7530 AX):
+
+- **Without credentials** (works out of the box): IGD WAN link and
+  connection status, connection uptime, last connection error, byte
+  counters and rates, plus the TR-064 host entry of this machine (active,
+  interface type, DHCP source, IPv4 match). DNS servers, external address
+  and host names are deliberately not copied into the receipt.
+- **With a read-only app account** (optional): the router-side LAN port
+  and negotiated speed of this host (`router_port`,
+  `router_reported_speed_mbps`). A mismatch with the local negotiated speed
+  is reported as `router_speed_differs_from_local`.
+
+LAN port statistics, the device log and router uptime need the full
+configuration right (AVM "C"). AVM never grants that to app accounts, and
+FRITZ!OS has no read-only variant of it. They appear as `not_authorized`
+and stay out of scope instead of reusing an administrator login.
+
+The credential is a JSON file of kind `heim_pc_fritzbox_tr064_credential`
+at `~/.config/grabowski/secrets/fritzbox-tr064.json` (override with
+`--router-credential` or `HEIM_PC_FRITZBOX_CREDENTIAL`). It is used only if
+it is a regular file owned by the caller with mode 0600; otherwise
+`credential_state` says why it was ignored. Values never appear in output.
+
+### One-time owner step for the optional app account
+
+Only the owner can create the account, because AVM requires a box user to
+call `RegisterApp` from the home network. In a local terminal on heim-pc:
+
+```sh
+heim-pc-network-link-diagnostics --register-router-app
+```
+
+The command asks for the FRITZ!Box user name and password without echo. It
+uses the password for this one call and does not store it. It generates a
+random app user and password and registers them with `AppRight=RO` and no
+NAS, phone, smart-home or internet rights. If FRITZ!OS asks for a second
+factor, the command says so: press a button on the box, or dial the shown
+code on a connected phone, within two minutes. Only the app credential is
+written (0600), and a read test confirms it. `--replace` rotates it. To
+revoke the account, delete the app in the FRITZ!Box user interface and
+remove the local file.
+
 ## Native SMART health export
 
 The existing smartd 7.5 already monitors both internal NVMe devices. Its
