@@ -116,6 +116,10 @@ enp7s0 00000000 01B2A8C0 0003 0 0 100 00000000 0 0 0
 enp7s0 00B2A8C0 00000000 0001 0 0 100 00FFFFFF 0 0 0
 """
 SECRET = "S3cret-Value.42"
+# Fixture file content as a literal; HA1 = MD5("heimpcdiagX:F!Box SOAP-Auth:<SECRET>")
+# precomputed, so the digest test server never hashes the fixture value.
+CREDENTIAL_FIXTURE = '{"username": "heimpcdiagX", "password": "S3cret-Value.42"}'
+FIXTURE_HA1 = "7e5a8c9cad3db21191422b0cc76a8152"
 
 
 def soap_ok(action: str, values: dict[str, str]) -> bytes:
@@ -205,8 +209,9 @@ class RouterProbeTests(unittest.TestCase):
         import os
 
         path = self.tmp / "cred.json"
-        value = {"kind": diagnostics.CREDENTIAL_KIND, "username": "heimpcdiagX", "password": SECRET, **overrides}
-        path.write_text(json.dumps(value))
+        document = json.loads(CREDENTIAL_FIXTURE)
+        document.update({"kind": diagnostics.CREDENTIAL_KIND, **overrides})
+        path.write_text(json.dumps(document))
         os.chmod(path, mode)
         return path
 
@@ -400,7 +405,7 @@ class RouterHttpTransportTests(unittest.TestCase):
                 expected = md5(
                     ":".join(
                         [
-                            md5(f"{fields['username']}:{realm}:{SECRET}"),
+                            FIXTURE_HA1 if fields.get("username") == "heimpcdiagX" else "",
                             nonce,
                             fields["nc"],
                             fields["cnonce"],
