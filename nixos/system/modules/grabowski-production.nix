@@ -716,6 +716,32 @@ in
     systemd.user.services."grabowski-transport-ingress-maulwurf-x" =
       lib.mkIf admit (ingressDropIn "maulwurf-x");
 
+    # grabowski#1624 production acceptance without a forced restart: every
+    # natural start of the primary ingress (activation, release refresh,
+    # Restart=on-failure) records tunnel identity, loopback reachability and
+    # the first tunnel dispatch. A restart during an observation is recorded
+    # by the running observer (systemd does not start a second instance).
+    # Observation only; Type=exec so no start or
+    # restart transaction ever waits for it, and a failure cannot affect the
+    # ingress (Wants, not Requires/PartOf).
+    systemd.user.services."grabowski-ingress-continuity-capture" = lib.mkIf admit {
+      description = "Record tunnel continuity across a natural Grabowski ingress start";
+      after = [ "grabowski-transport-ingress.service" ];
+      wantedBy = [ "grabowski-transport-ingress.service" ];
+      path = [ pkgs.systemd ];
+      unitConfig.ConditionUser = "alex";
+      serviceConfig = {
+        Type = "exec";
+        ExecStart = "${pkgs.python3}/bin/python3 -I -B ${./grabowski-ingress-continuity-capture.py}";
+        # Up to six sequential records (one per ingress invocation seen while
+        # observing), each bounded to ~16 minutes.
+        RuntimeMaxSec = "2h";
+        Nice = 10;
+        UMask = "0077";
+        NoNewPrivileges = true;
+      };
+    };
+
     # Installed but deliberately not enabled or started at activation/boot.
     # Only the separately enrolled Muse principal can use these loopback
     # listeners. No public route, tunnel or primary credential is provisioned.
