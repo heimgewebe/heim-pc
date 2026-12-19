@@ -153,7 +153,9 @@ def wait_dispatch(
         messages = read()
         forwarded = sum(1 for message in messages if message == FORWARDED)
         errors = sum(1 for message in messages if message.startswith(UPSTREAM_ERROR))
-        restarted = not forwarded and interrupted()
+        # Check identity on every poll, also when a dispatch is present: a
+        # dispatch from a replacement invocation must not be credited here.
+        restarted = interrupted()
         if forwarded or restarted or clock() - start >= deadline_seconds:
             return {
                 "forwarded_commands": forwarded,
@@ -240,16 +242,22 @@ def capture(
     enter_mono = ingress.get("active_enter_monotonic_us") or 0
     since_realtime_us = int(now() * 1_000_000 - (clock() * 1_000_000 - enter_mono)) if enter_mono else int(now() * 1_000_000)
     invocation = ingress.get("invocation_id")
+
+    def ingress_replaced() -> bool:
+        return (properties(INGRESS).get("InvocationID") or invocation) != invocation
+
+    # A newer ingress invocation ends this record early and disqualifies it;
+    # run() then records the new invocation, so no restart is swallowed.
     dispatch = wait_dispatch(
         deadline_seconds=dispatch_deadline,
         read=lambda: messages(since_realtime_us),
         sleep=sleep,
         clock=clock,
-        # A newer ingress invocation ends this record early; run() then
-        # records the new invocation, so no restart is swallowed.
-        interrupted=lambda: (properties(INGRESS).get("InvocationID") or invocation) != invocation,
+        interrupted=ingress_replaced,
     )
     tunnel_after = unit_identity(properties(TUNNEL))
+    if not dispatch["interrupted_by_ingress_restart"] and ingress_replaced():
+        dispatch["interrupted_by_ingress_restart"] = True
     current_boot = boot()
     record: dict[str, Any] = {
         "schema_version": 1,

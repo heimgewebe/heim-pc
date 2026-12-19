@@ -175,6 +175,36 @@ class IngressContinuityCaptureTests(unittest.TestCase):
         self.assertLess(clock.value - 1000.0, 120)
         self.assertEqual(len((self.state / "records.jsonl").read_text().splitlines()), 2)
 
+    def test_dispatch_from_a_replacement_ingress_is_not_credited(self) -> None:
+        clock = Clock()
+        tunnel = unit("tun-1", 20, 12_000_000)
+        # capture#1 start sees ing-2; by the first poll ing-3 has replaced it
+        # and already dispatched.
+        ingress_reads = [unit("ing-2", 30, 50_000_000)] + [unit("ing-3", 31, 70_000_000)] * 10
+
+        def properties(name: str) -> dict[str, str]:
+            if name == capture_module.INGRESS:
+                return ingress_reads.pop(0) if len(ingress_reads) > 1 else ingress_reads[0]
+            return tunnel
+
+        records = capture_module.run(
+            state_dir=self.state,
+            port=18180,
+            reach_deadline=3,
+            dispatch_deadline=900,
+            properties=properties,
+            probe=lambda _port: 404,
+            messages=lambda _since: [capture_module.FORWARDED],
+            sleep=clock.sleep,
+            clock=clock,
+            boot=lambda: BOOT,
+            now=lambda: 2_000_000.0,
+        )
+        self.assertEqual([r["ingress"]["invocation_id"] for r in records], ["ing-2", "ing-3"])
+        self.assertFalse(records[0]["assessment"]["qualifying_natural_restart"])
+        self.assertIn("ingress_restarted_during_observation", records[0]["assessment"]["reasons"])
+        self.assertTrue(records[1]["assessment"]["qualifying_natural_restart"], records[1]["assessment"])
+
     def test_loopback_probe_reads_only_the_status_line(self) -> None:
         import http.server
         import threading
