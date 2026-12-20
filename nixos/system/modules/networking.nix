@@ -39,6 +39,7 @@ let
   };
 in
 {
+  imports = [ ./diagnostic-boot.nix ];
   networking.networkmanager.enable = true;
   environment.systemPackages = lib.mkIf physicalHost [ networkDiagnostics ];
 
