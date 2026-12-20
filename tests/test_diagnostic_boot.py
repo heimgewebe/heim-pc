@@ -66,6 +66,18 @@ class RouterBoot(unittest.TestCase):
         self.link.side_effect = [PIN, None]
         self.assertEqual(self.check(), "link-changed")
 
+    def test_nullable_wan_keeps_host_evidence(self):
+        for wan, expected in ((None, None), ({}, None), ({"connection_status": "Disconnected"}, False),
+                              ({"connection_status": "Connected"}, True)):
+            with self.subTest(wan=wan):
+                self.data["router"]["wan"] = wan
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    self.assertIsNone(self.check())
+                receipt = json.loads(output.getvalue())
+                self.assertIs(receipt["authenticated_host_read"], True)
+                self.assertIs(receipt["wan_connected"], expected)
+
     def test_late_link_then_one_read(self):
         self.link.side_effect = [None, PIN, PIN]
         output = io.StringIO()

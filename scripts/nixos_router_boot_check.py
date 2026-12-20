@@ -62,10 +62,11 @@ def check():
         return 'local-host-mismatch'
     if current_link() != expected_link:
         return 'link-changed'
+    wan_status = (router.get('wan') or {}).get('connection_status')
     print(json.dumps({'generation': Path('/run/current-system').resolve().name[:8],
                       'boot': Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
                       'authenticated_host_read': True,
-                      'wan_connected': router.get('wan', {}).get('connection_status') == 'Connected',
+                      'wan_connected': (wan_status == 'Connected') if wan_status else None,
                       'speed_matches': host.get('router_reported_speed_mbps') is not None and
                       host.get('router_reported_speed_mbps') == data['evidence'].get('negotiated_speed_mbps'),
                       'receipt_sha256': data.get('receipt_sha256')}))
