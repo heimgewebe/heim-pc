@@ -105,6 +105,47 @@
         "cloud_or_metered_cost_authorization"
       ]
     },
+    "plasmaOutputs": {
+      "schemaVersion": 1,
+      "purpose": "Read KDE screen layout, modes and scaling in the current Plasma Wayland session",
+      "intents": [
+        "display.outputs",
+        "kscreen-doctor",
+        "kde.displays"
+      ],
+      "authority": "heim_pc_plasma_outputs",
+      "authorityKind": "capability_locator_only",
+      "repository": "${HOME}/repos/heim-pc",
+      "runbook": "${HOME}/repos/heim-pc/runbooks/diagnostic-toolkit.md",
+      "entryKind": "argv",
+      "entryArgvPrefix": [
+        "/run/current-system/sw/bin/systemd-run",
+        "--user",
+        "--pipe",
+        "--wait",
+        "--collect",
+        "--quiet",
+        "--property=RuntimeMaxSec=12s",
+        "--property=TimeoutStopSec=2s",
+        "/run/current-system/sw/bin/python3",
+        "-I",
+        "-B",
+        "${HOME}/repos/heim-pc/scripts/diagnose_plasma_outputs.py"
+      ],
+      "defaultOperation": "outputs",
+      "readinessOperation": "doctor",
+      "readOnlyOperations": [
+        "doctor",
+        "outputs"
+      ],
+      "policyResolution": "read_at_execution_time",
+      "cloudOrMeteredUseAuthorizedByLocator": false,
+      "doesNotEstablish": [
+        "display_change_authority",
+        "remote_client_visibility",
+        "future_session_availability"
+      ]
+    },
     "netdataDiagnostics": {
       "schemaVersion": 1,
       "purpose": "Bounded host-local Netdata history, native MCP, actionable alert status and current rootless Podman statistics",

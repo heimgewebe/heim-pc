@@ -22,6 +22,20 @@ The baseline package addition introduces no listener or daemon. The existing
 passive memory-pressure recorder is also wired into the production profile
 as described below; it does not restart or kill any process.
 
+## Plasma monitor layout
+
+Resolve `display.outputs` with `grabowski_host_capability_resolve`. For a live
+read, pass the resolved `entryArgvPrefix` plus `outputs` as one argv array to
+`grabowski_task_start` on heim-pc. Use the existing task ID to read its result.
+The user manager supplies the current Plasma environment. A direct operator
+call to `kscreen-doctor -o` can abort without a display.
+
+`doctor` checks the current user's Wayland socket and tool availability without
+launching Qt. `outputs` reports only layout fields. A null value means unknown.
+If the session is unavailable, wait for an active Plasma session. Never guess a
+socket, change global display variables or retry a failed query as a layout edit.
+The installed operator entry locates the versioned helper in the Heim-PC checkout.
+
 ## Operator workflow
 
 Start with the existing `host.diagnostics` capability (Netdata snapshot/history).
