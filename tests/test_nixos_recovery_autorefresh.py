@@ -526,6 +526,140 @@ class DeclarationTests(unittest.TestCase):
         self.assertIn('while isinstance(exc, BaseExceptionGroup)', source)
 
 
+class ContinuationTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.before = current_status()
+        self.before["resume_root_sha256_supported"] = True
+        self.before["server_recovery"]["generated_at_unix"] = NOW - 200
+        self.after = current_status()
+        self.after["server_recovery"].update(root_proof_sha256="b"*64,
+            target="disk", configured_target="disk", source_record_sha256="d"*64)
+        self.after["server_recovery_source"] = dict(valid=True, target="disk",
+            target_matches_configured=True, snapshot_id="deadbeef", source_record_sha256="d"*64)
+        self.proof = PublishedProofTests.valid()
+        self.proof["root_proof"]["mode"] = "reuse"
+        self.proof["snapshot_id"] = self.proof["canonical_recovery"]["snapshot_id"] = "deadbeef"
+        self.deadline = refresh.time.monotonic() + 200
+        self.session = TransportProbeTests.Session(
+            TransportProbeTests.begin(), TransportProbeTests.executed(target_result=self.proof))
+        from contextlib import asynccontextmanager
+        @asynccontextmanager
+        async def connect(deadline):
+            yield self.session
+        for obj, name, value in (
+            (refresh.time, "time", Mock(return_value=NOW)),
+            (refresh, "latest_completed_backup_unix", Mock(return_value=NOW - 100)),
+            (refresh, "_unit_field", Mock(side_effect=lambda _, key: "success" if key == "Result" else "inactive")),
+            (refresh, "_operator", Mock(return_value="a"*32)),
+            (refresh, "_root_binding", Mock(return_value=("b"*64, "deadbeef"))),
+            (refresh, "_connect", Mock(side_effect=connect)),
+            (refresh, "_status", AsyncMock(side_effect=[self.before, self.after])),
+            (refresh.asyncio, "sleep", AsyncMock()),
+        ):
+            self.enterContext(patch.object(obj, name, value))
+
+    async def test_lost_reply_reconnects_and_only_reuses_after_completion(self):
+        refresh._unit_field.side_effect = ["activating", "inactive", "success"]
+        with patch.object(refresh, "_call", AsyncMock(return_value=self.before)), patch.object(
+            refresh, "_watch", AsyncMock(side_effect=ConnectionError())
+        ) as probe:
+            await refresh.refresh()
+        probe.assert_awaited_once()
+        self.assertEqual(refresh._connect.call_count, 2)
+        self.assertEqual(refresh._status.await_count, 2)
+        self.assertEqual(len(self.session.calls), 2)
+        for _, call, _ in self.session.calls:
+            self.assertEqual(call["parameters"]["target_arguments"], {"resume_root_sha256": "b"*64})
+
+    async def test_published_proof_after_timeout_only_reads(self):
+        refresh._status.side_effect = [self.after]
+        await refresh._resume(self.deadline, NOW - 100)
+        self.assertFalse(self.session.calls)
+
+    async def test_failed_or_changed_proof_and_legacy_operator_stop(self):
+        for state, supported, finished in (("failed", True, NOW-100),
+                                            ("inactive", False, NOW-100),
+                                            ("inactive", True, NOW-110)):
+            refresh._unit_field.side_effect = lambda _, key: "success" if key == "Result" else state
+            refresh._status.side_effect = [dict(self.before, resume_root_sha256_supported=supported)]
+            with self.assertRaises(RuntimeError):
+                await refresh._resume(self.deadline, finished)
+            self.assertFalse(self.session.calls)
+
+    async def test_reconnect_waits_for_available_operator_and_refuses_failed_root(self):
+        refresh._operator.side_effect = [ConnectionError(), "a"*32, "a"*32]
+        refresh._status.side_effect = [self.after]
+        await refresh._resume(self.deadline, NOW - 100)
+        self.assertEqual(refresh._operator.call_count, 3)
+        refresh._unit_field.side_effect = ["inactive", "exit-code"]
+        with self.assertRaisesRegex(RuntimeError, "root unit did not succeed"):
+            await refresh._resume(self.deadline, NOW - 100)
+        self.assertFalse(self.session.calls)
+
+    async def test_invocation_before_mcp_ready_retries_only_observation(self):
+        from contextlib import asynccontextmanager
+        @asynccontextmanager
+        async def unready(deadline):
+            raise ConnectionRefusedError()
+            yield
+        connect = refresh._connect.side_effect
+        refresh._connect.side_effect = [unready(0), connect(0), connect(0)]
+        refresh._status.side_effect = [TimeoutError(), self.before, self.after]
+        await refresh._resume(self.deadline, NOW - 100)
+        self.assertEqual(refresh._connect.call_count, 3)
+        self.assertEqual(refresh._status.await_count, 3)
+        self.assertEqual([call[1]["parameters"]["action"] for call in self.session.calls],
+                         ["begin", "execute"])
+
+    async def test_lost_continuation_execute_never_reenters_observation(self):
+        original = self.session.call_tool
+        async def lose(*args, **kwargs):
+            result = await original(*args, **kwargs)
+            if len(self.session.calls) == 2:
+                raise ConnectionResetError()
+            return result
+        self.session.call_tool = lose
+        with self.assertRaises(ConnectionResetError):
+            await refresh._resume(self.deadline, NOW - 100)
+        self.assertEqual(refresh._connect.call_count, 1)
+        self.assertEqual(len(self.session.calls), 2)
+
+    async def test_changed_operator_after_begin_prevents_execute(self):
+        refresh._operator.side_effect = ["a"*32, "a"*32, "b"*32]
+        with self.assertRaises(ConnectionError):
+            await refresh._resume(self.deadline, NOW - 100)
+        self.assertEqual(len(self.session.calls), 1)
+
+    async def test_mismatched_canonical_readback_fails_without_replay(self):
+        self.after["server_recovery"]["root_proof_sha256"] = "c"*64
+        with self.assertRaisesRegex(RuntimeError, "readback mismatch"):
+            await refresh._resume(self.deadline, NOW - 100)
+        self.assertEqual(len(self.session.calls), 2)
+
+    async def test_stalled_session_is_abandoned_after_operator_change(self):
+        async def stalled(*args, **kwargs):
+            await refresh.asyncio.Event().wait()
+        with patch.object(refresh, "_probe_or_wait", stalled), patch.object(
+            refresh.asyncio, "wait", AsyncMock()
+        ):
+            with self.assertRaises(ConnectionError):
+                await refresh._watch(self.session, self.deadline, "b"*32)
+        self.assertFalse(self.session.calls)
+
+    async def test_total_budget_bounds_reconnect(self):
+        with patch.object(refresh, "REFRESH_BUDGET_SECONDS", 0.02), patch.object(
+            refresh, "_call", AsyncMock(return_value=self.before)
+        ), patch.object(refresh, "_watch", AsyncMock(side_effect=TimeoutError())), patch.object(
+            refresh, "_resume", new_callable=AsyncMock
+        ) as resume:
+            async def waiting(*args):
+                await refresh.asyncio.Event().wait()
+            resume.side_effect = waiting
+            with self.assertRaises(TimeoutError):
+                await refresh.refresh()
+            resume.assert_awaited_once()
+
+
 class SignedIngressTests(unittest.IsolatedAsyncioTestCase):
     async def test_owner_identity_is_required_before_connecting(self):
         import sys

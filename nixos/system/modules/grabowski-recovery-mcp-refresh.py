@@ -8,6 +8,8 @@ This executable has no privileged command, secret input or variable target.
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
+import hashlib
 from datetime import timedelta
 import json
 import re
@@ -155,15 +157,18 @@ class RecoveryRepositoryBusy(RuntimeError):
     """Only the exact server-side exclusive Restic operation-lock conflict."""
 
 
-async def _call_verified_recovery_probe(session, *, timeout: timedelta) -> dict:
-    """Execute the zero-argument mutating MCP tool through its exact transport challenge.
+async def _call_verified_recovery_probe(
+    session, *, timeout: timedelta, resume_root_sha256: str | None = None, operator: str | None = None,
+) -> dict:
+    """Bind the normal probe or a proof-only continuation to its exact challenge.
 
     The loopback timer is a separate MCP client: direct mutating calls are
     refused until a fresh intent-bound challenge has been atomically consumed.
     Never retry an ambiguous execute response; the root probe may be running.
     """
     tool = "grabowski_recovery_server_probe"
-    target_arguments = {}
+    target_arguments = ({} if resume_root_sha256 is None
+                        else {"resume_root_sha256": resume_root_sha256})
     envelope = {"name": "transport-roundtrip", "profile": "operator",
                 "allow_mutation": True}
     begin = await session.call_tool(
@@ -184,6 +189,8 @@ async def _call_verified_recovery_probe(session, *, timeout: timedelta) -> dict:
     if not isinstance(challenge, str) or not re.fullmatch(r"[0-9a-f]{64}", challenge):
         raise RuntimeError("recovery transport challenge receipt is invalid")
 
+    if resume_root_sha256 is not None and (not operator or _operator() != operator):
+        raise ConnectionError("operator changed before proof publication")
     execute = await session.call_tool(
         "grip_run",
         {**envelope, "parameters": {
@@ -292,8 +299,145 @@ async def _probe_or_wait(session, *, deadline: float) -> tuple[dict | None, dict
     raise AssertionError("unreachable retry state")
 
 
-async def refresh() -> None:
-    deadline = time.monotonic() + REFRESH_BUDGET_SECONDS
+def _unit_field(unit: str, field: str) -> str:
+    result = subprocess.run(
+        ["/run/current-system/sw/bin/systemctl", "--system", "show",
+         unit, "--property=" + field, "--value"],
+        capture_output=True, text=True, timeout=5, check=True,
+    )
+    return result.stdout.strip()
+
+
+def _operator() -> str:
+    value = _unit_field("grabowski-operator.service", "InvocationID")
+    if not re.fullmatch(r"[a-f0-9]{32}", value):
+        raise ConnectionError("operator invocation unavailable")
+    return value
+
+
+async def _watch(session, deadline, operator):
+    # The ingress can keep SSE open after the upstream operator disappeared.
+    # Cancel only this client's wait, never the independent root oneshot.
+    pending = asyncio.create_task(_probe_or_wait(session, deadline=deadline))
+    try:
+        while not pending.done():
+            await asyncio.wait({pending}, timeout=30)
+            if not pending.done() and _operator() != operator:
+                raise ConnectionError("operator invocation changed")
+        return pending.result()
+    finally:
+        if not pending.done():
+            pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
+
+
+def _root_binding(finished):
+    # A hint only. The operator validates ownership, complete contents, target,
+    # latest backup and digest under its repository lock before publication.
+    with open("/var/lib/heim-pc-restic-recovery-probe/proof.json", "rb") as stream:
+        raw = stream.read(8193)
+    if len(raw) > 8192:
+        raise RuntimeError("root proof oversized")
+    proof = json.loads(raw)
+    snapshot = proof.get("snapshot_id") if isinstance(proof, dict) else None
+    if (not isinstance(proof, dict) or proof.get("schema_version") != 1
+            or proof.get("kind") != "heim_pc.nixos_restic_recovery_root_proof"
+            or proof.get("repository_check_valid") is not True
+            or proof.get("restore_probe_valid") is not True
+            or type(finished) is not int or type(proof.get("started_at_unix")) is not int
+            or proof["started_at_unix"] < finished
+            or not isinstance(snapshot, str) or not re.fullmatch("[0-9a-f]{64}", snapshot)):
+        raise RuntimeError("root proof does not match backup")
+    return hashlib.sha256(raw).hexdigest(), snapshot[:8]
+
+
+def _confirmed(status, digest, snapshot, finished):
+    canonical = status.get("server_recovery") or {}
+    source = status.get("server_recovery_source") or {}
+    checks = status.get("checks") or {}
+    return (
+        _new_backup_proven(status, now=int(time.time()))
+        and latest_completed_backup_unix(now=int(time.time())) == finished
+        and set(PREREQUISITE_CHECKS).union({
+            "audit_chain", "deployment_provenance", "local_backup_fresh",
+            "server_recovery_fresh", "server_recovery_source_current",
+        }) <= checks.keys()
+        and canonical.get("root_proof_sha256") == digest
+        and canonical.get("snapshot_id") == source.get("snapshot_id") == snapshot
+        and canonical.get("target") == source.get("target") == canonical.get("configured_target")
+        and bool(canonical.get("target")) and source.get("valid") is True
+        and source.get("target_matches_configured") is True
+        and bool(source.get("source_record_sha256"))
+        and canonical.get("source_record_sha256") == source["source_record_sha256"]
+    )
+
+
+@asynccontextmanager
+async def _observe_ready(deadline):
+    """Retry only the read-only prefix. An InvocationID can precede MCP readiness."""
+    for attempt in range(25):
+        observed = False
+        try:
+            invocation = _operator()
+            async with _connect(deadline) as session:
+                status = await _status(session, deadline)
+                if _operator() != invocation:
+                    raise ConnectionError("operator changed during observation")
+                # Exceptions from the caller or session cleanup must never
+                # re-enter the body, even if a transport exception is wrapped.
+                observed = True
+                yield session, invocation, status
+                return
+        except Exception as exc:
+            if observed:
+                raise
+            cause = _failure(exc, "reconnect_status")
+            if attempt == 24 or isinstance(cause, (PermissionError, ValueError, RuntimeError)):
+                raise
+            await asyncio.sleep(_remaining_timeout(deadline, timedelta(seconds=5)).total_seconds())
+
+
+async def _resume(deadline, finished):
+    if type(finished) is not int:
+        raise RuntimeError("original backup is unknown")
+    while True:
+        _remaining_timeout(deadline, STATUS_TIMEOUT)
+        state = _unit_field("heim-pc-restic-recovery-probe.service", "ActiveState")
+        if state == "inactive":
+            if _unit_field("heim-pc-restic-recovery-probe.service", "Result") != "success":
+                raise RuntimeError("root unit did not succeed")
+            break
+        if state not in {"activating", "active", "deactivating"}:
+            raise RuntimeError("root proof outcome unknown")
+        await asyncio.sleep(15)
+    digest, snapshot = _root_binding(finished)
+    async with _observe_ready(deadline) as (session, invocation, status):
+        if not _confirmed(status, digest, snapshot, finished):
+            if (status.get("resume_root_sha256_supported") is not True
+                    or latest_completed_backup_unix(now=int(time.time())) != finished
+                    or any(status["checks"].get(k) is not True for k in PREREQUISITE_CHECKS)):
+                raise RuntimeError("proof-only continuation unavailable")
+            proof = await _call_verified_recovery_probe(
+                session, timeout=_remaining_timeout(deadline, STATUS_TIMEOUT),
+                resume_root_sha256=digest, operator=invocation,
+            )
+            if (require_published_proof(proof) != snapshot
+                    or proof["root_proof"].get("mode") != "reuse"):
+                raise RuntimeError("unexpected recovery continuation result")
+            status = await _status(session, deadline)
+            if not _confirmed(status, digest, snapshot, finished):
+                raise RuntimeError("continued recovery readback mismatch")
+        print(json.dumps({"status": "verified_after_reconnect", "snapshot_id": snapshot,
+                          "root_proof_sha256": digest, "checks": len(status["checks"])}), flush=True)
+
+
+async def _status(session, deadline):
+    return await _call(session, "grabowski_recovery_status",
+                       timeout=_remaining_timeout(deadline, STATUS_TIMEOUT))
+
+
+@asynccontextmanager
+async def _connect(deadline):
     # Keep one authenticated service entrypoint. The already running Grabowski
     # systemd MainPID, never this unprivileged timer client, talks to Rootbroker.
     from mcp import ClientSession
@@ -319,14 +463,37 @@ async def refresh() -> None:
                 session.initialize(),
                 timeout=_remaining_timeout(deadline, STATUS_TIMEOUT).total_seconds(),
             )
+            yield session
+
+
+def _failure(exc, phase):
+    while isinstance(exc, BaseExceptionGroup) and exc.exceptions:
+        exc = exc.exceptions[0]
+    error = getattr(exc, "error", None)
+    code = getattr(error, "code", None)
+    message = getattr(error, "message", "")
+    limit = ("mcp_request" if code == 408 and isinstance(message, str) and
+             message.startswith("Timed out while waiting for response")
+             else "unconfirmed")
+    print(json.dumps({"phase": phase, "error_type": type(exc).__name__,
+                      "mcp_code": code if type(code) is int else None,
+                      "timeout_source": limit}), file=sys.stderr, flush=True)
+    return exc
+
+
+async def _refresh(deadline):
+    phase = "connect_or_status"
+    try:
+        async with _connect(deadline) as session:
             before = await _call(
                 session, "grabowski_recovery_status",
                 timeout=_remaining_timeout(deadline, STATUS_TIMEOUT)
             )
             now = int(time.time())
+            finished = latest_completed_backup_unix(now=now)
             decision = decide(
                 before, now=now,
-                latest_backup_finished_unix=latest_completed_backup_unix(now=now),
+                latest_backup_finished_unix=finished,
             )
             if decision == "skip":
                 print(json.dumps({
@@ -334,7 +501,10 @@ async def refresh() -> None:
                     "snapshot_id": before.get("server_recovery", {}).get("snapshot_id"),
                 }, sort_keys=True), flush=True)
                 return
-            proof, concurrent = await _probe_or_wait(session, deadline=deadline)
+            invocation = _operator()
+            phase = "probe"
+            proof, concurrent = await _watch(session, deadline, invocation)
+            phase = "readback"
             if concurrent is not None:
                 print(json.dumps({
                     "status": "current", "source": "concurrent-verified-recovery",
@@ -364,6 +534,29 @@ async def refresh() -> None:
                 "snapshot_id": proof["snapshot_id"],
                 "checks": len(after["checks"]),
             }, sort_keys=True), flush=True)
+    except Exception as exc:
+        cause = _failure(exc, phase)
+        if phase == "connect_or_status" or isinstance(cause, (RuntimeError, ValueError, PermissionError)):
+            raise
+        # The original call may have taken effect. Never send it again.
+        # Allow PID 1 to finish the handoff before opening a fresh session.
+        await asyncio.sleep(5)
+        try:
+            await _resume(deadline, finished)
+        except Exception as resume_error:
+            _failure(resume_error, "resume")
+            raise
+
+
+async def refresh() -> None:
+    deadline = time.monotonic() + REFRESH_BUDGET_SECONDS
+    budget = asyncio.timeout(REFRESH_BUDGET_SECONDS)
+    try:
+        async with budget:
+            await _refresh(deadline)
+    finally:
+        if budget.expired():
+            print("recovery-refresh timeout_source=total_budget", file=sys.stderr, flush=True)
 
 
 def main() -> int:
