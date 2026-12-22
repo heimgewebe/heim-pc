@@ -587,14 +587,42 @@ class ContinuationTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(self.session.calls)
 
     async def test_reconnect_waits_for_available_operator_and_refuses_failed_root(self):
-        refresh._operator.side_effect = [ConnectionError(), "a"*32]
+        refresh._operator.side_effect = [ConnectionError(), "a"*32, "a"*32]
         refresh._status.side_effect = [self.after]
         await refresh._resume(self.deadline, NOW - 100)
-        self.assertEqual(refresh._operator.call_count, 2)
+        self.assertEqual(refresh._operator.call_count, 3)
         refresh._unit_field.side_effect = ["inactive", "exit-code"]
         with self.assertRaisesRegex(RuntimeError, "root unit did not succeed"):
             await refresh._resume(self.deadline, NOW - 100)
         self.assertFalse(self.session.calls)
+
+    async def test_invocation_before_mcp_ready_retries_only_observation(self):
+        from contextlib import asynccontextmanager
+        @asynccontextmanager
+        async def unready(deadline):
+            raise ConnectionRefusedError()
+            yield
+        connect = refresh._connect.side_effect
+        refresh._connect.side_effect = [unready(0), connect(0), connect(0)]
+        refresh._status.side_effect = [TimeoutError(), self.before, self.after]
+        await refresh._resume(self.deadline, NOW - 100)
+        self.assertEqual(refresh._connect.call_count, 3)
+        self.assertEqual(refresh._status.await_count, 3)
+        self.assertEqual([call[1]["parameters"]["action"] for call in self.session.calls],
+                         ["begin", "execute"])
+
+    async def test_lost_continuation_execute_never_reenters_observation(self):
+        original = self.session.call_tool
+        async def lose(*args, **kwargs):
+            result = await original(*args, **kwargs)
+            if len(self.session.calls) == 2:
+                raise ConnectionResetError()
+            return result
+        self.session.call_tool = lose
+        with self.assertRaises(ConnectionResetError):
+            await refresh._resume(self.deadline, NOW - 100)
+        self.assertEqual(refresh._connect.call_count, 1)
+        self.assertEqual(len(self.session.calls), 2)
 
     async def test_changed_operator_after_begin_prevents_execute(self):
         refresh._operator.side_effect = ["a"*32, "a"*32, "b"*32]

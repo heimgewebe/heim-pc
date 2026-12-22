@@ -372,6 +372,31 @@ def _confirmed(status, digest, snapshot, finished):
     )
 
 
+@asynccontextmanager
+async def _observe_ready(deadline):
+    """Retry only the read-only prefix. An InvocationID can precede MCP readiness."""
+    for attempt in range(25):
+        observed = False
+        try:
+            invocation = _operator()
+            async with _connect(deadline) as session:
+                status = await _status(session, deadline)
+                if _operator() != invocation:
+                    raise ConnectionError("operator changed during observation")
+                # Exceptions from the caller or session cleanup must never
+                # re-enter the body, even if a transport exception is wrapped.
+                observed = True
+                yield session, invocation, status
+                return
+        except Exception as exc:
+            if observed:
+                raise
+            cause = _failure(exc, "reconnect_status")
+            if attempt == 24 or isinstance(cause, (PermissionError, ValueError, RuntimeError)):
+                raise
+            await asyncio.sleep(_remaining_timeout(deadline, timedelta(seconds=5)).total_seconds())
+
+
 async def _resume(deadline, finished):
     if type(finished) is not int:
         raise RuntimeError("original backup is unknown")
@@ -386,20 +411,9 @@ async def _resume(deadline, finished):
             raise RuntimeError("root proof outcome unknown")
         await asyncio.sleep(15)
     digest, snapshot = _root_binding(finished)
-    # Retry only observation while systemd replaces the operator.
-    for attempt in range(6):
-        try:
-            invocation = _operator()
-            break
-        except (ConnectionError, subprocess.SubprocessError):
-            if attempt == 5:
-                raise
-            await asyncio.sleep(5)
-    async with _connect(deadline) as session:
-        status = await _status(session, deadline)
+    async with _observe_ready(deadline) as (session, invocation, status):
         if not _confirmed(status, digest, snapshot, finished):
-            if (_operator() != invocation
-                    or status.get("resume_root_sha256_supported") is not True
+            if (status.get("resume_root_sha256_supported") is not True
                     or latest_completed_backup_unix(now=int(time.time())) != finished
                     or any(status["checks"].get(k) is not True for k in PREREQUISITE_CHECKS)):
                 raise RuntimeError("proof-only continuation unavailable")
