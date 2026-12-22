@@ -1260,6 +1260,9 @@ PY
             ntfyRetryUnit = proof.systemd.services."grabowski-ntfy-retry";
             ntfyRetry = ntfyRetryUnit.serviceConfig;
             ntfyRetryTimer = proof.systemd.timers."grabowski-ntfy-retry";
+            chronikConvergeUnit = proof.systemd.services."grabowski-chronik-release-converge";
+            chronikConverge = chronikConvergeUnit.serviceConfig;
+            chronikConvergeTimer = proof.systemd.timers."grabowski-chronik-release-converge";
             rootResticCandidate = self.nixosConfigurations.heim-pc-seagate-grabowski-headless-candidate.config;
             rootResticProof = rootResticCandidate.systemd.services."heim-pc-restic-recovery-probe".serviceConfig;
             unitStore = toString proof.systemd.units."grabowski-operator.service".unit;
@@ -1346,6 +1349,14 @@ PY
           assert ntfyRetryTimer.timerConfig.OnCalendar == "*:0/5";
           assert !ntfyRetryTimer.timerConfig.Persistent;
           assert ntfyRetryTimer.timerConfig.Unit == "grabowski-ntfy-retry.service";
+          assert chronikConverge.User == "alex" && chronikConverge.Group == "users";
+          assert chronikConverge.Type == "oneshot" && chronikConverge.NoNewPrivileges;
+          assert chronikConverge.ProtectHome == "read-only" && chronikConverge.ProtectSystem == "strict";
+          assert builtins.match "/nix/store/[0-9a-z]{32}-grabowski-native-release active chronik-release" chronikConverge.ExecStart != null;
+          assert chronikConvergeUnit.unitConfig.Requisite == "grabowski-operator.service";
+          assert chronikConvergeTimer.wantedBy == [ "timers.target" ];
+          assert chronikConvergeTimer.timerConfig.Unit == "grabowski-chronik-release-converge.service";
+          assert !(builtins.hasAttr "grabowski-chronik-release-converge" inactive.systemd.services);
           assert retention.User == "alex" && retention.Group == "users";
           assert retention.Type == "oneshot" && retention.NoNewPrivileges;
           assert retention.SuccessExitStatus == "2";

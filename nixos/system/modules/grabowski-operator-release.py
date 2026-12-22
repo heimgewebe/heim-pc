@@ -812,7 +812,7 @@ def active_command(config: dict, operation: str) -> None:
     # Offline jobs (especially ntfy) must work even when the operator is
     # unavailable. They use the committed package, never the trial package.
     package = committed_package(config)
-    if operation in {"snapshot", "bureau", "recovery", "app-release"}:
+    if operation in {"snapshot", "bureau", "recovery", "app-release", "chronik-release"}:
         if trial_dropin_pending():
             # EX_TEMPFAIL is accepted by the existing periodic units,
             # while the exit status and log distinguish deferral from work done.
@@ -838,8 +838,10 @@ def active_command(config: dict, operation: str) -> None:
         "bureau": ["-m", "grabowski_bureau_runtime_refresh_reconcile"],
         "recovery": [config["recovery"]],
         "app-release": [config["appReleaseRefresh"]],
+        # Optional key: older immutable configurations predate this job.
+        "chronik-release": [config.get("chronikReleaseConverge")],
     }
-    if operation not in commands:
+    if operation not in commands or not all(commands[operation]):
         raise ValueError("unknown application job")
     executable = str(package / "bin/python3")
     os.execve(executable, [executable, "-I", "-B", *commands[operation]],

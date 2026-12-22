@@ -753,7 +753,7 @@ class NativeReleaseTests(unittest.TestCase):
              patch.object(release, "committed_package", return_value=Path("/nix/store/committed")), \
              patch.object(release, "trial_dropin_pending", return_value=True), \
              patch.object(release.os, "execve") as execute:
-            for operation in ("snapshot", "app-release"):
+            for operation in ("snapshot", "app-release", "chronik-release"):
                 with self.subTest(operation=operation):
                     with self.assertRaises(SystemExit) as result:
                         release.active_command({}, operation)
@@ -832,6 +832,29 @@ class NativeReleaseTests(unittest.TestCase):
         serving.assert_called_once_with(config, package)
         executable = str(package / "bin/python3")
         self.assertEqual(execute.call_args.args[1], [executable, "-I", "-B", "app-refresh"])
+
+    def test_chronik_release_converge_uses_committed_serving_package(self):
+        package = Path("/nix/store/committed")
+        config = {"base": str(package), "snapshot": "snapshot", "hygiene": "hygiene",
+                  "recovery": "recovery", "appReleaseRefresh": "app-refresh",
+                  "chronikReleaseConverge": "chronik-converge"}
+        with patch.object(release.os, "geteuid", return_value=1000), \
+             patch.object(release, "committed_package", return_value=package), \
+             patch.object(release, "compatible", return_value={"release_id": "test"}), \
+             patch.object(release, "trial_dropin_pending", return_value=False), \
+             patch.object(release, "assert_serving") as serving, \
+             patch.object(release, "profile_state", return_value=(3, package)), \
+             patch.object(release.os, "execve") as execute:
+            release.active_command(config, "chronik-release")
+            serving.assert_called_once_with(config, package)
+            executable = str(package / "bin/python3")
+            self.assertEqual(execute.call_args.args[1], [executable, "-I", "-B", "chronik-converge"])
+            execute.reset_mock()
+            # An older immutable configuration without the job never executes None.
+            with self.assertRaises(ValueError):
+                release.active_command({k: v for k, v in config.items()
+                                        if k != "chronikReleaseConverge"}, "chronik-release")
+            execute.assert_not_called()
 
     def test_periodic_app_release_respects_native_rollback_hold(self):
         package = Path("/nix/store/committed")
