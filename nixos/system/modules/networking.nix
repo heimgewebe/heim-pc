@@ -1,5 +1,24 @@
 { config, lib, pkgs, ... }:
 let
+  # Shared hardening for both independent heartbeat checks.
+  deadmanServiceConfig = {
+    Type = "oneshot";
+    User = "alex";
+    Group = "users";
+    StateDirectory = "heimberry-deadman";
+    StateDirectoryMode = "0700";
+    Environment = [
+      "HOME=/home/alex"
+      "PATH=${lib.makeBinPath [ pkgs.openssh pkgs.coreutils ]}"
+    ];
+    TimeoutStartSec = "45s";
+    NoNewPrivileges = true;
+    ProtectSystem = "strict";
+    ProtectHome = "read-only";
+    PrivateTmp = true;
+    RestrictAddressFamilies = [ "AF_UNIX" "AF_INET" "AF_INET6" ];
+    UMask = "0077";
+  };
   # Real day-2 physical hosts only, not headless proof instances.
   physicalHost = lib.attrByPath [ "heimPc" "day2Activation" "enable" ] false config;
   # The NixOS physical interface is authoritative for both wake and diagnosis.
@@ -150,24 +169,8 @@ in
   systemd.services.heimberry-deadman = lib.mkIf physicalHost {
     description = "Independent Heimberry watcher heartbeat check";
     after = [ "network.target" ];
-    serviceConfig = {
-      Type = "oneshot";
-      User = "alex";
-      Group = "users";
-      StateDirectory = "heimberry-deadman";
-      StateDirectoryMode = "0700";
-      Environment = [
-        "HOME=/home/alex"
-        "PATH=${lib.makeBinPath [ pkgs.openssh pkgs.coreutils ]}"
-      ];
+    serviceConfig = deadmanServiceConfig // {
       ExecStart = "${pkgs.python3}/bin/python3 -B ${../../../scripts/heimberry_deadman.py}";
-      TimeoutStartSec = "45s";
-      NoNewPrivileges = true;
-      ProtectSystem = "strict";
-      ProtectHome = "read-only";
-      PrivateTmp = true;
-      RestrictAddressFamilies = [ "AF_UNIX" "AF_INET" "AF_INET6" ];
-      UMask = "0077";
     };
   };
   systemd.timers.heimberry-deadman = lib.mkIf physicalHost {
@@ -178,6 +181,27 @@ in
       OnUnitInactiveSec = "5min";
       AccuracySec = "30s";
       Unit = "heimberry-deadman.service";
+    };
+  };
+
+  # Same probe and state directory, second target: the Commonserver job
+  # watcher (maulwurf-readiness), which itself alerts on missed Lesekopie,
+  # backup and Chronik import runs. Watches the watcher from another host.
+  systemd.services.commonserver-watch-deadman = lib.mkIf physicalHost {
+    description = "Independent check that the Commonserver job watcher runs";
+    after = [ "network.target" ];
+    serviceConfig = deadmanServiceConfig // {
+      ExecStart = "${pkgs.python3}/bin/python3 -B ${../../../scripts/heimberry_deadman.py} --target commonserver-watch";
+    };
+  };
+  systemd.timers.commonserver-watch-deadman = lib.mkIf physicalHost {
+    description = "Check the Commonserver job watcher every five minutes";
+    wantedBy = [ "timers.target" ];
+    timerConfig = {
+      OnBootSec = "6min";
+      OnUnitInactiveSec = "5min";
+      AccuracySec = "30s";
+      Unit = "commonserver-watch-deadman.service";
     };
   };
 }
