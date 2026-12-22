@@ -282,9 +282,15 @@ The verified user-space perf sampling route on this host is
 The original unrestricted call-chain attempt failed; do not lower kernel
 security settings just to make that invocation work. eBPF remains a separate
 privileged diagnostic capability, not a reason to grant arbitrary root access.
-Python Playwright from the pinned package set with the installed Chrome can
-collect isolated browser traces, CPU samples and heap metrics without adding
-Node dependencies to a project. No private browser profile is required.
+For ad hoc browser diagnostics use the system `playwright` command
+(nixpkgs `playwright-test`, version of the root lock, currently 1.64.1).
+It brings its own pinned browsers via a default `PLAYWRIGHT_BROWSERS_PATH`
+and matches the `playwright-core` used by the Grabowski browser worker.
+Do not install another Playwright version or browser cache for a one-off
+check. Project test suites keep the version of their own lockfile.
+It collects isolated traces, CPU samples and heap metrics without a
+private browser profile. WebKit from this set is not yet accepted on this
+host; keep the verified WebKit route until it is.
 
 ## Passive memory flight recorder
 
