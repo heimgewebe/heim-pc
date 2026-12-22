@@ -67,6 +67,7 @@ let
     hygiene = "${./grabowski-worktree-hygiene.py}";
     recovery = "${./grabowski-recovery-mcp-refresh.py}";
     appReleaseRefresh = "${./grabowski-native-app-release-refresh.py}";
+    chronikReleaseConverge = "${./grabowski-chronik-release-converge.py}";
   });
   nativeReleaseRunner = pkgs.writeShellScript "grabowski-native-release" ''
     exec ${pkgs.python3}/bin/python3 -I -B ${./grabowski-operator-release.py} ${nativeReleaseConfig} "$@"
@@ -896,6 +897,49 @@ in
         OnUnitInactiveSec = "5min";
         AccuracySec = "15s";
         Unit = "grabowski-native-app-release-refresh.service";
+      };
+    };
+
+    # Chronik outbox release convergence (grabowski#2124). The operator owns
+    # compatibility test, release task, leases and rollback; this timer only
+    # wakes the parameterless operation. Failures are alerted by the operator
+    # through the existing ntfy outbox, deduplicated per main revision.
+    systemd.services."grabowski-chronik-release-converge" = lib.mkIf admit {
+      description = "Converge the Chronik outbox release to protected main";
+      after = [ "grabowski-operator.service" ];
+      unitConfig = {
+        Requisite = "grabowski-operator.service";
+        RequiresMountsFor = "/home/alex";
+        ConditionPathExists = [
+          "!/var/lib/grabowski/operator-blockade/operator-kill-switch"
+          "!/home/alex/.local/state/grabowski/operator-kill-switch"
+        ];
+      };
+      serviceConfig = {
+        Type = "oneshot";
+        User = "alex";
+        Group = "users";
+        WorkingDirectory = "/home/alex";
+        ExecStartPre = mcpListenerReady;
+        ExecStart = "${nativeReleaseRunner} active chronik-release";
+        SuccessExitStatus = "75"; # EX_TEMPFAIL: deferred/pending, not release success.
+        TimeoutStartSec = "6min";
+        NoNewPrivileges = true;
+        PrivateTmp = true;
+        ProtectHome = "read-only";
+        ProtectSystem = "strict";
+        RestrictAddressFamilies = [ "AF_UNIX" "AF_INET" "AF_INET6" ];
+        UMask = "0077";
+      };
+    };
+    systemd.timers."grabowski-chronik-release-converge" = lib.mkIf admit {
+      description = "Periodically converge the Chronik outbox release";
+      wantedBy = [ "timers.target" ];
+      timerConfig = {
+        OnActiveSec = "5min";
+        OnUnitInactiveSec = "15min";
+        AccuracySec = "1min";
+        Unit = "grabowski-chronik-release-converge.service";
       };
     };
 
