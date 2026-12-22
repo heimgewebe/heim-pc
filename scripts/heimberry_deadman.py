@@ -1,8 +1,14 @@
 #!/usr/bin/env python3
-"""Independent Heimberry heartbeat monitor (no new daemon, no remote mutation)."""
+"""Independent heartbeat monitor (no new daemon, no remote mutation).
+
+Targets: the Heimberry watcher heartbeat (default) and the Commonserver
+job watcher (maulwurf-readiness), which in turn watches the Lesekopie,
+backup and Chronik import. Each target keeps its own state file.
+"""
 from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
+import functools
 import json
 import os
 from pathlib import Path
@@ -49,6 +55,58 @@ def observe(now):
         return {"kind": "unobservable"}
     return {"kind": "healthy" if age < 15 * 60 else "stale",
             "age_seconds": max(0, age)}
+
+
+# Read-only: last start of the Commonserver job watcher's oneshot unit.
+COMMONSERVER_WATCH = (
+    "ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+    "-o", "ConnectTimeout=6", "--", "commonserver",
+    "sudo -n -u kleiner-maulwurf env XDG_RUNTIME_DIR=/run/user/$(id -u kleiner-maulwurf) "
+    "systemctl --user show maulwurf-readiness.service "
+    "-p ExecMainStartTimestamp --timestamp=unix",
+)
+WATCH_RE = re.compile(r"ExecMainStartTimestamp=@([0-9]{1,12})\s*\Z")
+
+
+def observe_commonserver_watch(now):
+    try:
+        result = subprocess.run(list(COMMONSERVER_WATCH), capture_output=True,
+                                timeout=15, check=False)
+        if result.returncode != 0 or len(result.stdout) > 1024:
+            return {"kind": "unobservable"}
+        match = WATCH_RE.fullmatch(result.stdout.decode("ascii").strip())
+    except (OSError, UnicodeError, subprocess.TimeoutExpired):
+        return {"kind": "unobservable"}
+    if match is None:
+        return {"kind": "unobservable"}
+    age = int(now.timestamp()) - int(match.group(1))
+    if age < -120:
+        return {"kind": "unobservable"}
+    # The watcher timer runs every five minutes.
+    return {"kind": "healthy" if age < 15 * 60 else "stale",
+            "age_seconds": max(0, age)}
+
+
+MESSAGES = {
+    "heimberry": {
+        "title": "Heimberry",
+        "ALARM": ("Heimberry-Watcher seit mindestens 20 Minuten nicht nachweisbar; "
+                  "Heimberry selbst ist damit nicht zwingend ausgeschaltet."),
+        "RECOVERY": "Heimberry-Watcher wieder mit frischem Heartbeat erreichbar.",
+    },
+    "commonserver-watch": {
+        "title": "Job-Waechter",
+        "ALARM": ("Job-Wächter auf Commonserver (maulwurf-readiness) seit mindestens "
+                  "20 Minuten ohne Lauf oder nicht erreichbar. Ausgebliebene Lesekopie-, "
+                  "Backup- und Chronik-Import-Läufe werden so lange nicht gemeldet."),
+        "RECOVERY": "Job-Wächter auf Commonserver läuft wieder.",
+    },
+}
+OBSERVERS = {"heimberry": observe, "commonserver-watch": observe_commonserver_watch}
+DEFAULT_STATE = {
+    "heimberry": Path("/var/lib/heimberry-deadman/state.json"),
+    "commonserver-watch": Path("/var/lib/heimberry-deadman/commonserver-watch.json"),
+}
 
 
 def load(path):
@@ -110,7 +168,7 @@ def decision(before, obs, now):
     return after, None
 
 
-def send(topic_path, event, reason):
+def send(topic_path, event, reason, target="heimberry"):
     st = topic_path.lstat()
     if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid()
             or st.st_nlink != 1 or stat.S_IMODE(st.st_mode) != 0o600
@@ -119,11 +177,11 @@ def send(topic_path, event, reason):
     topic = topic_path.read_text(encoding="ascii").strip()
     if not TOPIC.fullmatch(topic):
         raise ValueError("invalid private recipient")
-    msg = ("Heimberry-Watcher seit mindestens 20 Minuten nicht nachweisbar; "
-           "Heimberry selbst ist damit nicht zwingend ausgeschaltet."
-           if event == "ALARM" else "Heimberry-Watcher wieder mit frischem Heartbeat erreichbar.")
+    texts = MESSAGES[target]
+    msg = texts[event]
+    title = texts["title"] + " " + event  # HTTP header: keep ASCII
     req = Request("https://ntfy.sh/" + topic, method="POST", data=msg.encode(),
-                  headers={"Title": "Heimberry " + event,
+                  headers={"Title": title,
                            "Priority": "5" if event == "ALARM" else "3",
                            "User-Agent": "heimberry-deadman-v1"})
     with urlopen(req, timeout=8) as resp:
@@ -157,13 +215,17 @@ def run(now, state_path, topic_path, *, check_only=False, observer=observe, send
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--state", type=Path, default=Path("/var/lib/heimberry-deadman/state.json"))
+    parser.add_argument("--target", choices=sorted(OBSERVERS), default="heimberry")
+    parser.add_argument("--state", type=Path)
     parser.add_argument("--topic-file", type=Path,
                         default=Path("/home/alex/.config/heimberry-deadman/ntfy-topic"))
     parser.add_argument("--check-only", action="store_true")
     args = parser.parse_args()
     try:
-        result = run(datetime.now(UTC), args.state, args.topic_file, check_only=args.check_only)
+        result = run(datetime.now(UTC), args.state or DEFAULT_STATE[args.target],
+                     args.topic_file, check_only=args.check_only,
+                     observer=OBSERVERS[args.target],
+                     sender=functools.partial(send, target=args.target))
     except (OSError, ValueError, RuntimeError) as ex:
         # Do not expose URL or topic from errors or exception strings.
         print(json.dumps({"status": "unverifiable", "error_type": type(ex).__name__}))

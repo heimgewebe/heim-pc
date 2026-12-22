@@ -88,6 +88,46 @@ class Tests(unittest.TestCase):
         with patch.object(watch.subprocess, "run", side_effect=OSError("transport")):
             self.assertEqual(watch.observe(NOW)["kind"], "unobservable")
 
+    def test_commonserver_watch_probe_reads_last_watcher_start(self):
+        class Completed:
+            def __init__(self, raw, rc=0): self.stdout, self.returncode = raw.encode(), rc
+        stamp = int(NOW.timestamp())
+        for raw, rc, kind in [
+            (f"ExecMainStartTimestamp=@{stamp - 300}\n", 0, "healthy"),
+            (f"ExecMainStartTimestamp=@{stamp - 1800}\n", 0, "stale"),
+            ("ExecMainStartTimestamp=\n", 0, "unobservable"),
+            ("", 255, "unobservable"),
+        ]:
+            with patch.object(watch.subprocess, "run", return_value=Completed(raw, rc)) as run:
+                self.assertEqual(watch.observe_commonserver_watch(NOW)["kind"], kind)
+                argv = run.call_args.args[0]
+                self.assertEqual(argv[argv.index("--") + 1], "commonserver")
+                self.assertIn("systemctl --user show maulwurf-readiness.service", argv[-1])
+                for forbidden in (" start", "restart", "stop", "enable"):
+                    self.assertNotIn(forbidden, argv[-1])
+
+    def test_targets_keep_separate_state_and_messages(self):
+        self.assertNotEqual(watch.DEFAULT_STATE["heimberry"],
+                            watch.DEFAULT_STATE["commonserver-watch"])
+        self.assertEqual(watch.DEFAULT_STATE["heimberry"],
+                         Path("/var/lib/heimberry-deadman/state.json"))
+        for texts in watch.MESSAGES.values():
+            texts["title"].encode("ascii")
+        sent = []
+        class Response:
+            status = 200
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self, n): return b""
+        self.topic.write_text("a" * 40)
+        self.topic.chmod(0o600)
+        with patch.object(watch, "urlopen", side_effect=lambda req, timeout: sent.append(req) or Response()):
+            watch.send(self.topic, "ALARM", "stale", target="commonserver-watch")
+            watch.send(self.topic, "RECOVERY", "healthy")
+        self.assertEqual(sent[0].headers["Title"], "Job-Waechter ALARM")
+        self.assertIn("maulwurf-readiness", sent[0].data.decode())
+        self.assertEqual(sent[1].headers["Title"], "Heimberry RECOVERY")
+
 
 if __name__ == "__main__":
     unittest.main()
