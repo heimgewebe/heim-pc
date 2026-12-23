@@ -22,7 +22,7 @@ Der kanonische, maschinenlesbare lokale Einstieg liegt versioniert in `manifest/
 
 ## Rollen
 
-* ChatGPT über Grabowski ist der Operator für Prüfung und Ausführung.
+* ChatGPT und Claude sind gleichberechtigte Assistenten. Grabowski ist der alleinige technische Operator. Je Ziel schreibt nur ein beauftragter Akteur über Grabowski. Rechte gelten pro Identität.
 * Der Mensch liefert Ziel, Bedeutung, Freigaben und Abbruchentscheidungen; er soll nicht als Shell-Ausführer dienen.
 * Statische Dateien weisen auf Primärquellen. Sie behaupten keinen aktuellen Git-, PR-, CI-, Task- oder Runtime-Zustand.
 
