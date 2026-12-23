@@ -113,6 +113,14 @@ class ProbeTests(unittest.TestCase):
 
 class CycleTests(unittest.TestCase):
     def setUp(self):
+        # Stall samples sit 60 s in the past and must stay >= 0 on the
+        # monotonic clock. Fresh hosts and CI runners can have less uptime
+        # than that, so shift the clock by a fixed offset for the cycle.
+        real_monotonic = time.monotonic
+        clock = patch.object(recovery.time, "monotonic",
+                             side_effect=lambda: real_monotonic() + 100_000)
+        clock.start()
+        self.addCleanup(clock.stop)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.path = Path(self.tmp.name) / "state.json"
