@@ -18,6 +18,7 @@ EXPECTED = {
     "nix-output-monitor", "sqlite",
     "ethtool", "skopeo", "duckdb", "drm_info",
     "vulkan-tools", "mesa-demos", "wayland-utils",
+    "playwright-test",
 }
 # bind may also be installed by unrelated VM networking dependencies.
 PHYSICAL_ONLY = EXPECTED - {"bind"}

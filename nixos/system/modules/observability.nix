@@ -35,6 +35,10 @@ in
     # Frequently used operator probes; heavier profilers remain on-demand.
     ethtool skopeo duckdb
     drm_info vulkan-tools mesa-demos wayland-utils
+    # One Playwright for diagnostics: the root nixpkgs pin (1.64.1, the same
+    # playwright-core the Grabowski worker imports). Its wrapper only sets a
+    # default PLAYWRIGHT_BROWSERS_PATH, so project lockfiles stay untouched.
+    playwright-test
   ]);
 
   # smartd appends native per-device attributes at its existing check interval.
