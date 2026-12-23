@@ -136,8 +136,15 @@ def check(*, home: Path, require_installed: bool) -> dict[str, Any]:
         errors.append("authority must be static_local_entry_contract")
 
     operator_model = _require_object(contract.get("operatorModel"), "operatorModel", errors)
-    if operator_model.get("operator") != "chatgpt_via_grabowski":
-        errors.append("operatorModel.operator must be chatgpt_via_grabowski")
+    if operator_model.get("operator") != "grabowski":
+        errors.append("operatorModel.operator must be grabowski")
+    peers = operator_model.get("peerAssistants")
+    if not isinstance(peers, list) or len(peers) != 2 or "chatgpt" not in peers or "claude" not in peers:
+        errors.append("operatorModel.peerAssistants must contain chatgpt and claude exactly once")
+    if operator_model.get("permissionScope") != "per_identity":
+        errors.append("operatorModel.permissionScope must be per_identity")
+    if operator_model.get("singleWriterPerTarget") is not True:
+        errors.append("operatorModel.singleWriterPerTarget must be true")
     if operator_model.get("humanRole") != "meaning_approval_abort":
         errors.append("operatorModel.humanRole must be meaning_approval_abort")
     for flag in ("machineFirst", "proseIsProjection", "liveStateRequiresFreshRead", "doNotDelegateShellToHuman"):
@@ -725,10 +732,13 @@ def check(*, home: Path, require_installed: bool) -> dict[str, Any]:
     for required_text in (
         "role: operator-entry",
         "canonical_entry: manifest/operator-entry.v1.json",
-        "kind: chatgpt_via_grabowski",
+        "kind: grabowski",
+        "peer_assistants: [chatgpt, claude]",
+        "permission_scope: per_identity",
+        "single_writer_per_target: true",
         "machine_first: true",
     ):
-        if required_text not in ai_context:
+        if required_text not in {line.strip() for line in ai_context.splitlines()}:
             errors.append(f".ai-context.yml missing required declaration: {required_text}")
 
     forbidden_top_level = {"runtimeHealth", "taskPriority", "mergeReadiness", "currentHead"}

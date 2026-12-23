@@ -34,7 +34,7 @@ Bei Aufgaben zur persönlichen Ablage zunächst `~/Arbeitsraum/AGENTS.md` und da
 
 ## Rollen
 
-- ChatGPT über Grabowski ist der Operator für Prüfung und Ausführung.
+- ChatGPT und Claude sind gleichberechtigte Assistenten. Grabowski ist der alleinige technische Operator. Je Ziel schreibt nur ein beauftragter Akteur über Grabowski. Rechte gelten pro Identität.
 - Der Mensch liefert Ziel, Bedeutung, Freigaben und Abbruchentscheidungen; er soll nicht als Shell-Ausführer benutzt werden.
 - Statische Dateien sind Wegweiser. Aktueller Zustand kommt nur aus Git, GitHub, CI, Bureau, Grabowski, systemd, Logs und Healthchecks.
 

@@ -24,7 +24,7 @@ Der kanonische Maschinenvertrag ist `manifest/operator-entry.v1.json`. Die lokal
 
 ## Operatorrolle
 
-* ChatGPT über Grabowski ist der Operator für Prüfung und Ausführung.
+* ChatGPT und Claude sind gleichberechtigte Assistenten. Grabowski ist der alleinige technische Operator. Je Ziel schreibt nur ein beauftragter Akteur über Grabowski. Rechte gelten pro Identität.
 * Der Mensch liefert Ziel, Bedeutung, Freigaben und Abbruchentscheidungen; er wird nicht als Shell-Ausführer benutzt.
 * Prosa ist Projektion. Maschinenlesbare Verträge und frische Primärquellen haben Vorrang.
 

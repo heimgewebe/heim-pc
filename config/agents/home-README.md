@@ -11,6 +11,6 @@
 - Ausführung, Leases und Runtime: Grabowski
 - Persönliche Projekte, Wissen und Quellen: `~/Arbeitsraum/START.md` (Agentenregeln: `~/Arbeitsraum/AGENTS.md`)
 
-ChatGPT über Grabowski ist der Operator. Der Mensch soll nicht als Shell-Ausführer dienen.
+ChatGPT und Claude sind gleichberechtigte Assistenten. Grabowski ist der alleinige technische Operator. Je Ziel schreibt nur ein beauftragter Akteur über Grabowski. Rechte gelten pro Identität. Der Mensch soll nicht als Shell-Ausführer dienen.
 
 Aktuelle Zustände immer frisch bei Git, GitHub, CI, Bureau, Grabowski, systemd, Logs oder Healthchecks lesen. Keine privaten Home-Flächen breit scannen.
