@@ -3,7 +3,10 @@ project:
   canonical_entry: manifest/operator-entry.v1.json
   human_role: meaning_approval_abort
 operator:
-  kind: chatgpt_via_grabowski
+  kind: grabowski
+  peer_assistants: [chatgpt, claude]
+  permission_scope: per_identity
+  single_writer_per_target: true
   machine_first: true
 heimgewebe:
   wgx:

@@ -29,7 +29,7 @@ class OperatorEntryTests(unittest.TestCase):
     def test_canonical_contract_is_machine_first_static_and_host_template_based(self) -> None:
         contract = json.loads((ROOT / "manifest/operator-entry.v1.json").read_text(encoding="utf-8"))
         self.assertEqual(contract["kind"], "heim_pc_operator_entry")
-        self.assertEqual(contract["operatorModel"]["operator"], "chatgpt_via_grabowski")
+        self.assertEqual(contract["operatorModel"]["operator"], "grabowski")
         self.assertEqual(contract["operatorModel"]["humanRole"], "meaning_approval_abort")
         self.assertTrue(contract["operatorModel"]["machineFirst"])
         self.assertEqual(contract["host"]["role"], "primary_local_operator_host")
@@ -369,11 +369,37 @@ class OperatorEntryTests(unittest.TestCase):
             self.assertIn("canonical host locator", joined)
             self.assertIn("non-authorizing app catalog", joined)
 
+    def test_peers_do_not_share_authority(self) -> None:
+        contract = json.loads(checker.CONTRACT_PATH.read_text(encoding="utf-8"))
+        model = contract["operatorModel"]
+        self.assertCountEqual(model["peerAssistants"], ["chatgpt", "claude"])
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            path = home / "operator-entry.v1.json"
+            with patch.object(checker, "CONTRACT_PATH", path):
+                for key, value in (
+                    ("operator", "chatgpt_via_grabowski"),
+                    ("operator", "claude"),
+                    ("peerAssistants", ["claude"]),
+                    ("peerAssistants", ["chatgpt", "chatgpt"]),
+                    ("permissionScope", "shared"),
+                    ("singleWriterPerTarget", False),
+                ):
+                    with self.subTest(key=key, value=value):
+                        changed = {**contract, "operatorModel": {**model, key: value}}
+                        path.write_text(json.dumps(changed), encoding="utf-8")
+                        receipt = checker.check(home=home, require_installed=False)
+                        self.assertFalse(receipt["valid"])
+                        self.assertIn(f"operatorModel.{key}", " ".join(receipt["errors"]))
+                model["peerAssistants"].reverse()
+                path.write_text(json.dumps(contract), encoding="utf-8")
+                self.assertTrue(checker.check(home=home, require_installed=False)["valid"])
+
     def test_ai_context_routes_to_operator_entry(self) -> None:
         ai_context = (ROOT / ".ai-context.yml").read_text(encoding="utf-8")
         self.assertIn("role: operator-entry", ai_context)
         self.assertIn("canonical_entry: manifest/operator-entry.v1.json", ai_context)
-        self.assertIn("kind: chatgpt_via_grabowski", ai_context)
+        self.assertIn("kind: grabowski", ai_context)
         self.assertIn("machine_first: true", ai_context)
 
     def test_checker_accepts_canonical_source_without_installed_projection(self) -> None:
@@ -643,7 +669,7 @@ class OperatorEntryTests(unittest.TestCase):
         )
 
         readme_route = readme.split(
-            "Für ChatGPT über Grabowski gelten je nach Aufgabe folgende Schritte.", 1
+            "Für ChatGPT und Claude gelten je nach Aufgabe folgende Schritte.", 1
         )[1].split("\n## ", 1)[0]
         readme_steps = [
             line.strip() for line in readme_route.splitlines() if line.strip()[:1].isdigit()

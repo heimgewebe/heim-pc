@@ -3,7 +3,10 @@
   "kind": "heim_pc_operator_entry",
   "authority": "static_local_entry_contract",
   "operatorModel": {
-    "operator": "chatgpt_via_grabowski",
+    "operator": "grabowski",
+    "peerAssistants": ["chatgpt", "claude"],
+    "permissionScope": "per_identity",
+    "singleWriterPerTarget": true,
     "humanRole": "meaning_approval_abort",
     "machineFirst": true,
     "proseIsProjection": true,

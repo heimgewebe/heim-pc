@@ -23,7 +23,7 @@ Die bisherige Kartografie-Rolle bleibt erhalten, wird aber unter diese Entrée-R
 
 ## Operator- und Menschenrolle
 
-* ChatGPT über Grabowski ist der Operator für Prüfung und Ausführung.
+* ChatGPT und Claude sind gleichberechtigte Assistenten. Grabowski ist der alleinige technische Operator. Je Ziel schreibt nur ein beauftragter Akteur über Grabowski. Rechte gelten pro Identität.
 * Der Mensch liefert Ziel, Bedeutung, Freigaben und Abbruchentscheidungen; er soll nicht als Shell-Ausführer dienen.
 * Maschinenlesbare Verträge und frische Primärquellen haben Vorrang vor Prosa.
 
@@ -125,7 +125,7 @@ Der Vertrag enthält absichtlich keine Live-Gesundheit, Taskpriorität, Branchst
 
 Der Installer arbeitet fail-closed: Er sperrt parallele Installationen, bindet Writes an den gelesenen Vorzustand, öffnet die jeweilige letzte Pfadkomponente mit `O_NOFOLLOW`, lehnt erkannte Symlink-Ziele und -Eltern ab und ersetzt abweichende bestehende Pointer nur mit `--replace-existing`. Ein absichtlicher paralleler Austausch eines übergeordneten Verzeichnisses ist damit nicht vollständig ausgeschlossen. Vor dem atomaren Ersetzen werden Backups unter `~/.local/state/heim-pc/operator-entry-backups/` angelegt. Der maschinenlesbare Installationsbeleg liegt unter `~/.local/state/heim-pc/operator-entry-install-receipt.v1.json`. Die vier Dateien werden einzeln atomar geschrieben; eine atomare Gesamttransaktion über alle Dateien wird ausdrücklich nicht behauptet.
 
-Für ChatGPT über Grabowski gelten je nach Aufgabe folgende Schritte. Bei rein lesenden Fragen zuerst die Chronik und dann direkt die engste Primärquelle prüfen. Bei unbekannter Identität, komplexer Arbeit, Transportproblemen und vor Eingriffen die ersten beiden Schritte frisch ausführen. Nach Release- oder Verbindungswechsel erneut prüfen.
+Für ChatGPT und Claude gelten je nach Aufgabe folgende Schritte. Bei rein lesenden Fragen zuerst die Chronik und dann direkt die engste Primärquelle prüfen. Bei unbekannter Identität, komplexer Arbeit, Transportproblemen und vor Eingriffen die ersten beiden Schritte frisch ausführen. Nach Release- oder Verbindungswechsel erneut prüfen.
 
 1. `grabowski_status(view="evidence")` für Runtime-Identität, Integrität und Connector-Warnungen;
 2. `grabowski_agent_bootstrap()` für den gebundenen Ausführungsvertrag;
