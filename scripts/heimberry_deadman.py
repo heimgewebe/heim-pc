@@ -57,15 +57,23 @@ def observe(now):
             "age_seconds": max(0, age)}
 
 
-# Read-only: last start of the Commonserver job watcher's oneshot unit.
+# Read-only: state and last completed run of the Commonserver job watcher's
+# oneshot unit. A start alone proves nothing: a watcher that crashes on every
+# run still starts every five minutes.
 COMMONSERVER_WATCH = (
     "ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
     "-o", "ConnectTimeout=6", "--", "commonserver",
     "sudo -n -u kleiner-maulwurf env XDG_RUNTIME_DIR=/run/user/$(id -u kleiner-maulwurf) "
     "systemctl --user show maulwurf-readiness.service "
-    "-p ExecMainStartTimestamp --timestamp=unix",
+    "-p ActiveState -p Result -p ExecMainStartTimestamp -p ExecMainExitTimestamp "
+    "--timestamp=unix",
 )
-WATCH_RE = re.compile(r"ExecMainStartTimestamp=@([0-9]{1,12})\s*\Z")
+WATCH_KEYS = {"ActiveState", "Result", "ExecMainStartTimestamp", "ExecMainExitTimestamp"}
+WATCH_WORD = re.compile(r"[a-z-]{1,32}\Z")
+WATCH_STAMP = re.compile(r"(?:@([0-9]{1,12}))?\Z")
+# The watcher timer runs every five minutes; a run takes seconds (limit 90 s).
+WATCH_FRESH = 15 * 60
+WATCH_RUNNING = 5 * 60
 
 
 def observe_commonserver_watch(now):
@@ -74,16 +82,36 @@ def observe_commonserver_watch(now):
                                 timeout=15, check=False)
         if result.returncode != 0 or len(result.stdout) > 1024:
             return {"kind": "unobservable"}
-        match = WATCH_RE.fullmatch(result.stdout.decode("ascii").strip())
+        props = dict(line.partition("=")[::2]
+                     for line in result.stdout.decode("ascii").splitlines() if line)
     except (OSError, UnicodeError, subprocess.TimeoutExpired):
         return {"kind": "unobservable"}
-    if match is None:
+    if set(props) != WATCH_KEYS:
         return {"kind": "unobservable"}
-    age = int(now.timestamp()) - int(match.group(1))
+    stamps = {k: WATCH_STAMP.match(props[k])
+              for k in ("ExecMainStartTimestamp", "ExecMainExitTimestamp")}
+    if (not all(stamps.values()) or not WATCH_WORD.match(props["ActiveState"])
+            or not WATCH_WORD.match(props["Result"])):
+        return {"kind": "unobservable"}
+    started, exited = (int(m.group(1)) if m.group(1) else None
+                       for m in (stamps["ExecMainStartTimestamp"],
+                                 stamps["ExecMainExitTimestamp"]))
+    if props["ActiveState"] == "activating" and started is not None:
+        # A run is in progress; it counts only while it can still finish.
+        age = int(now.timestamp()) - started
+        if age < -120:
+            return {"kind": "unobservable"}
+        return {"kind": "healthy"} if age < WATCH_RUNNING else {"kind": "failed", "result": "hanging"}
+    if exited is None:
+        return {"kind": "failed", "result": "no-completed-run"}
+    if props["Result"] != "success":
+        # Reported findings exit with a declared SuccessExitStatus; anything
+        # else means the watcher itself could not report or crashed.
+        return {"kind": "failed", "result": props["Result"]}
+    age = int(now.timestamp()) - exited
     if age < -120:
         return {"kind": "unobservable"}
-    # The watcher timer runs every five minutes.
-    return {"kind": "healthy" if age < 15 * 60 else "stale",
+    return {"kind": "healthy" if age < WATCH_FRESH else "stale",
             "age_seconds": max(0, age)}
 
 
@@ -97,9 +125,9 @@ MESSAGES = {
     "commonserver-watch": {
         "title": "Job-Waechter",
         "ALARM": ("Job-Wächter auf Commonserver (maulwurf-readiness) seit mindestens "
-                  "20 Minuten ohne Lauf oder nicht erreichbar. Ausgebliebene Lesekopie-, "
+                  "20 Minuten ohne erfolgreichen Lauf oder nicht erreichbar. Ausgebliebene Lesekopie-, "
                   "Backup- und Chronik-Import-Läufe werden so lange nicht gemeldet."),
-        "RECOVERY": "Job-Wächter auf Commonserver läuft wieder.",
+        "RECOVERY": "Job-Wächter auf Commonserver läuft wieder erfolgreich.",
     },
 }
 OBSERVERS = {"heimberry": observe, "commonserver-watch": observe_commonserver_watch}
@@ -209,6 +237,7 @@ def run(now, state_path, topic_path, *, check_only=False, observer=observe, send
                 raise RuntimeError("ntfy acceptance not confirmed") from None
         persist(state_path, new)
     return {"status": obs["kind"], "age_seconds": obs.get("age_seconds"),
+            "result": obs.get("result"),
             "transition": event, "dry_run": check_only,
             "ntfy_accepted": bool(event) and not check_only}
 
