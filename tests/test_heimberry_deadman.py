@@ -88,23 +88,45 @@ class Tests(unittest.TestCase):
         with patch.object(watch.subprocess, "run", side_effect=OSError("transport")):
             self.assertEqual(watch.observe(NOW)["kind"], "unobservable")
 
-    def test_commonserver_watch_probe_reads_last_watcher_start(self):
+    def test_commonserver_watch_probe_judges_last_run_not_only_start(self):
         class Completed:
             def __init__(self, raw, rc=0): self.stdout, self.returncode = raw.encode(), rc
         stamp = int(NOW.timestamp())
+        def show(active="inactive", result="success", start=stamp - 302, exit=stamp - 300):
+            fmt = lambda v: "" if v is None else f"@{v}"
+            return (f"ActiveState={active}\nResult={result}\n"
+                    f"ExecMainStartTimestamp={fmt(start)}\nExecMainExitTimestamp={fmt(exit)}\n")
         for raw, rc, kind in [
-            (f"ExecMainStartTimestamp=@{stamp - 300}\n", 0, "healthy"),
-            (f"ExecMainStartTimestamp=@{stamp - 1800}\n", 0, "stale"),
-            ("ExecMainStartTimestamp=\n", 0, "unobservable"),
+            (show(), 0, "healthy"),
+            (show(start=stamp - 1802, exit=stamp - 1800), 0, "stale"),
+            # The gap closed here: fresh starts, but every run fails.
+            (show(result="exit-code"), 0, "failed"),
+            (show(result="timeout"), 0, "failed"),
+            (show(result="core-dump"), 0, "failed"),
+            (show(exit=None), 0, "failed"),
+            (show(active="activating", start=stamp - 10, exit=None), 0, "healthy"),
+            (show(active="activating", start=stamp - 900, exit=None), 0, "failed"),
+            ("ExecMainStartTimestamp=@1\n", 0, "unobservable"),
+            (show(result="Erfolg!"), 0, "unobservable"),
+            (show() + "Extra=1\n", 0, "unobservable"),
             ("", 255, "unobservable"),
         ]:
-            with patch.object(watch.subprocess, "run", return_value=Completed(raw, rc)) as run:
+            with self.subTest(raw=raw, rc=rc), \
+                 patch.object(watch.subprocess, "run", return_value=Completed(raw, rc)) as run:
                 self.assertEqual(watch.observe_commonserver_watch(NOW)["kind"], kind)
                 argv = run.call_args.args[0]
                 self.assertEqual(argv[argv.index("--") + 1], "commonserver")
                 self.assertIn("systemctl --user show maulwurf-readiness.service", argv[-1])
-                for forbidden in (" start", "restart", "stop", "enable"):
+                for forbidden in (" start ", "restart", "stop", "enable"):
                     self.assertNotIn(forbidden, argv[-1])
+
+    def test_failing_watcher_alarms_after_twenty_minutes_and_recovers(self):
+        self.assertIsNone(self.step(0, "failed")["transition"])
+        self.assertIsNone(self.step(15, "failed")["transition"])
+        self.assertEqual(self.step(20, "failed")["transition"], "ALARM")
+        self.assertIsNone(self.step(25, "failed")["transition"])
+        self.assertEqual(self.step(30, "healthy")["transition"], "RECOVERY")
+        self.assertEqual(self.calls, [("ALARM", "failed"), ("RECOVERY", "healthy")])
 
     def test_targets_keep_separate_state_and_messages(self):
         self.assertNotEqual(watch.DEFAULT_STATE["heimberry"],
