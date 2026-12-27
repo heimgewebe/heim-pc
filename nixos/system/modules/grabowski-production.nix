@@ -85,7 +85,7 @@ let
     exec ${cfg.operatorPackage}/bin/python3 -I -B -m grabowski_transport_ingress "$@"
   '';
   ingressTransport = "%h/.local/state/grabowski/transport-connectors";
-  ingressPorts = { primary = 18180; maulwurf-x = 18183; };
+  ingressPorts = { primary = 18180; };
   # Override only ExecStart of existing private units. Keep their routing,
   # enrollment and lifecycle separate from the operator activation transaction.
   ingressDropIn = principal: {
@@ -95,27 +95,27 @@ let
       "${ingressPython} --host 127.0.0.1 --port ${toString ingressPorts.${principal}} --selector-file ${ingressTransport}/operator-routing-selector.json --token-file ${ingressTransport}/${principal}.token"
     ];
   };
-  # Muse follows the same root-controlled native application profile as the
-  # operator. Unit installation is separate from credential enrollment and
-  # explicit activation; the profile must exist (no alternate interpreter).
-  musePython = "/nix/var/nix/profiles/grabowski-operator/bin/python3";
-  museTransport = "%h/.local/state/grabowski/transport-connectors";
-  museExternal = "%h/.local/state/grabowski/external-connectors";
+  # External connector units follow the same root-controlled native application
+  # profile as the operator. Installation is separate from credential enrollment
+  # and explicit activation; no alternate interpreter is permitted.
+  connectorPython = "/nix/var/nix/profiles/grabowski-operator/bin/python3";
+  connectorTransport = "%h/.local/state/grabowski/transport-connectors";
+  connectorExternal = "%h/.local/state/grabowski/external-connectors";
   museIngress = "grabowski-transport-ingress-muse-operator.service";
   museUnitConfig = {
     ConditionUser = "alex";
     ConditionPathExists = [
-      musePython
-      "${museTransport}/require-identity"
-      "${museTransport}/require-tool-policy"
-      "${museTransport}/muse-operator.token"
-      "${museTransport}/muse-operator.tools.json"
-      "${museExternal}/muse-operator.token"
+      connectorPython
+      "${connectorTransport}/require-identity"
+      "${connectorTransport}/require-tool-policy"
+      "${connectorTransport}/muse-operator.token"
+      "${connectorTransport}/muse-operator.tools.json"
+      "${connectorExternal}/muse-operator.token"
     ];
     StartLimitIntervalSec = 300;
     StartLimitBurst = 10;
   };
-  museServiceConfig = {
+  connectorServiceConfig = {
     Type = "simple";
     WorkingDirectory = "%h";
     Restart = "on-failure";
@@ -135,6 +135,19 @@ let
     RestrictRealtime = true;
     LimitCORE = 0;
     SystemCallArchitectures = "native";
+  };
+  maulwurfXIngress = "grabowski-transport-ingress-maulwurf-x.service";
+  maulwurfXFindings = "${connectorExternal}/maulwurf-x-findings";
+  maulwurfXUnitConfig = museUnitConfig // {
+    ConditionPathExists = [
+      connectorPython
+      "${connectorTransport}/require-identity"
+      "${connectorTransport}/require-tool-policy"
+      "${connectorTransport}/maulwurf-x.token"
+      "${connectorTransport}/maulwurf-x.tools.json"
+      "${connectorExternal}/maulwurf-x.token"
+    ];
+    ConditionPathIsDirectory = maulwurfXFindings;
   };
   # The root broker remains gated until real NixOS peer authorization and
   # private policy runtime acceptance. Evaluation is NOT activation approval.
@@ -714,8 +727,6 @@ in
 
     systemd.user.services."grabowski-transport-ingress" =
       lib.mkIf admit (ingressDropIn "primary");
-    systemd.user.services."grabowski-transport-ingress-maulwurf-x" =
-      lib.mkIf admit (ingressDropIn "maulwurf-x");
 
     # grabowski#1624 production acceptance without a forced restart: every
     # natural start of the primary ingress (activation, release refresh,
@@ -751,8 +762,8 @@ in
       after = [ "network.target" ];
       wantedBy = [ ];
       unitConfig = museUnitConfig;
-      serviceConfig = museServiceConfig // {
-        ExecStart = "${musePython} -I -B -m grabowski_transport_ingress --host 127.0.0.1 --port 18190 --selector-file ${museTransport}/operator-routing-selector.json --token-file ${museTransport}/muse-operator.token";
+      serviceConfig = connectorServiceConfig // {
+        ExecStart = "${connectorPython} -I -B -m grabowski_transport_ingress --host 127.0.0.1 --port 18190 --selector-file ${connectorTransport}/operator-routing-selector.json --token-file ${connectorTransport}/muse-operator.token";
       };
     };
     systemd.user.services."grabowski-external-connector-muse-operator" = lib.mkIf admit {
@@ -762,8 +773,33 @@ in
       partOf = [ museIngress ];
       wantedBy = [ ];
       unitConfig = museUnitConfig;
-      serviceConfig = museServiceConfig // {
-        ExecStart = "${musePython} -I -B -m grabowski_external_connector_gateway --host 127.0.0.1 --port 18191 --upstream http://127.0.0.1:18190/mcp --connector-id muse-operator --external-token-file ${museExternal}/muse-operator.token --internal-token-file ${museTransport}/muse-operator.token --tool-policy-file ${museTransport}/muse-operator.tools.json --operator-mode";
+      serviceConfig = connectorServiceConfig // {
+        ExecStart = "${connectorPython} -I -B -m grabowski_external_connector_gateway --host 127.0.0.1 --port 18191 --upstream http://127.0.0.1:18190/mcp --connector-id muse-operator --external-token-file ${connectorExternal}/muse-operator.token --internal-token-file ${connectorTransport}/muse-operator.token --tool-policy-file ${connectorTransport}/muse-operator.tools.json --operator-mode";
+      };
+    };
+
+    # Maulwurf-X is a separate, read-only operator principal plus the bounded
+    # gateway-local proposal sink. Install immutable unit fragments, but do not
+    # enable/start them or provision credentials or a network route.
+    systemd.user.services."grabowski-transport-ingress-maulwurf-x" = lib.mkIf admit {
+      description = "Grabowski signed transport ingress for Maulwurf-X";
+      after = [ "network.target" ];
+      wantedBy = [ ];
+      unitConfig = maulwurfXUnitConfig;
+      serviceConfig = connectorServiceConfig // {
+        ExecStart = "${connectorPython} -I -B -m grabowski_transport_ingress --host 127.0.0.1 --port 18183 --selector-file ${connectorTransport}/operator-routing-selector.json --token-file ${connectorTransport}/maulwurf-x.token";
+      };
+    };
+    systemd.user.services."grabowski-external-connector-maulwurf-x" = lib.mkIf admit {
+      description = "Grabowski separate Maulwurf-X MCP gateway (explicit activation only)";
+      after = [ "network.target" maulwurfXIngress ];
+      requires = [ maulwurfXIngress ];
+      partOf = [ maulwurfXIngress ];
+      wantedBy = [ ];
+      unitConfig = maulwurfXUnitConfig;
+      serviceConfig = connectorServiceConfig // {
+        ExecStart = "${connectorPython} -I -B -m grabowski_external_connector_gateway --host 127.0.0.1 --port 18184 --upstream http://127.0.0.1:18183/mcp --connector-id maulwurf-x --external-token-file ${connectorExternal}/maulwurf-x.token --internal-token-file ${connectorTransport}/maulwurf-x.token --tool-policy-file ${connectorTransport}/maulwurf-x.tools.json";
+        ReadWritePaths = [ maulwurfXFindings ];
       };
     };
 

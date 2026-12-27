@@ -1251,6 +1251,17 @@ PY
               "${museTransport}/muse-operator.tools.json"
               "${museExternal}/muse-operator.token"
             ];
+            maulwurfXIngressUnit = proof.systemd.user.services."grabowski-transport-ingress-maulwurf-x";
+            maulwurfXGatewayUnit = proof.systemd.user.services."grabowski-external-connector-maulwurf-x";
+            maulwurfXConditions = [
+              musePython
+              "${museTransport}/require-identity"
+              "${museTransport}/require-tool-policy"
+              "${museTransport}/maulwurf-x.token"
+              "${museTransport}/maulwurf-x.tools.json"
+              "${museExternal}/maulwurf-x.token"
+            ];
+            maulwurfXFindings = "${museExternal}/maulwurf-x-findings";
             refreshUnit = proof.systemd.services."grabowski-bureau-runtime-refresh";
             refresh = refreshUnit.serviceConfig;
             refreshTimer = proof.systemd.timers."grabowski-bureau-runtime-refresh";
@@ -1296,6 +1307,27 @@ PY
           assert museIngressUnit.serviceConfig.NoNewPrivileges && museGatewayUnit.serviceConfig.NoNewPrivileges;
           assert museIngressUnit.serviceConfig.ProtectHome == "read-only" && museGatewayUnit.serviceConfig.ProtectHome == "read-only";
           assert museIngressUnit.serviceConfig.UMask == "0077" && museGatewayUnit.serviceConfig.UMask == "0077";
+          assert !(builtins.hasAttr "grabowski-transport-ingress-maulwurf-x" inactive.systemd.user.services);
+          assert !(builtins.hasAttr "grabowski-external-connector-maulwurf-x" inactive.systemd.user.services);
+          assert maulwurfXIngressUnit.overrideStrategy != "asDropin";
+          assert maulwurfXGatewayUnit.overrideStrategy != "asDropin";
+          assert maulwurfXIngressUnit.wantedBy == [ ] && maulwurfXGatewayUnit.wantedBy == [ ];
+          assert maulwurfXIngressUnit.unitConfig.ConditionUser == "alex" && maulwurfXGatewayUnit.unitConfig.ConditionUser == "alex";
+          assert maulwurfXIngressUnit.unitConfig.ConditionPathExists == maulwurfXConditions;
+          assert maulwurfXGatewayUnit.unitConfig.ConditionPathExists == maulwurfXConditions;
+          assert maulwurfXIngressUnit.unitConfig.ConditionPathIsDirectory == maulwurfXFindings;
+          assert maulwurfXGatewayUnit.unitConfig.ConditionPathIsDirectory == maulwurfXFindings;
+          assert maulwurfXIngressUnit.serviceConfig.ExecStart == "${musePython} -I -B -m grabowski_transport_ingress --host 127.0.0.1 --port 18183 --selector-file ${museTransport}/operator-routing-selector.json --token-file ${museTransport}/maulwurf-x.token";
+          assert maulwurfXGatewayUnit.serviceConfig.ExecStart == "${musePython} -I -B -m grabowski_external_connector_gateway --host 127.0.0.1 --port 18184 --upstream http://127.0.0.1:18183/mcp --connector-id maulwurf-x --external-token-file ${museExternal}/maulwurf-x.token --internal-token-file ${museTransport}/maulwurf-x.token --tool-policy-file ${museTransport}/maulwurf-x.tools.json";
+          assert maulwurfXGatewayUnit.requires == [ "grabowski-transport-ingress-maulwurf-x.service" ];
+          assert maulwurfXGatewayUnit.partOf == [ "grabowski-transport-ingress-maulwurf-x.service" ];
+          assert builtins.elem "grabowski-transport-ingress-maulwurf-x.service" maulwurfXGatewayUnit.after;
+          assert maulwurfXIngressUnit.serviceConfig.NoNewPrivileges && maulwurfXGatewayUnit.serviceConfig.NoNewPrivileges;
+          assert maulwurfXIngressUnit.serviceConfig.ProtectHome == "read-only" && maulwurfXGatewayUnit.serviceConfig.ProtectHome == "read-only";
+          assert maulwurfXIngressUnit.serviceConfig.ProtectSystem == "strict" && maulwurfXGatewayUnit.serviceConfig.ProtectSystem == "strict";
+          assert maulwurfXIngressUnit.serviceConfig.UMask == "0077" && maulwurfXGatewayUnit.serviceConfig.UMask == "0077";
+          assert (maulwurfXIngressUnit.serviceConfig.ReadWritePaths or [ ]) == [ ];
+          assert maulwurfXGatewayUnit.serviceConfig.ReadWritePaths == [ maulwurfXFindings ];
           assert builtins.elem "d /home/alex/.local/state/grabowski/external-connectors 0700 alex users -" proof.systemd.tmpfiles.rules;
           assert builtins.hasAttr "grabowski-native-release" proof.systemd.generators;
           assert proof.systemd.services."grabowski-operator-release@".serviceConfig.User == "root";
