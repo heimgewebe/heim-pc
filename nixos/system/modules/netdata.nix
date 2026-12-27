@@ -88,6 +88,35 @@ in
   };
   environment.systemPackages = [ command ];
 
+  # The session must never inherit the operator's supplementary group.
+  # Only this short-lived reader can see the raw logs. No socket access.
+  systemd.services.heim-pc-nvme-sample = {
+    description = "Publish two anonymous NVMe health counters per drive";
+    wantedBy = [ "multi-user.target" ];
+    after = [ "smartd.service" ];
+    serviceConfig = {
+      Type = "oneshot";
+      ExecStart = "${pkgs.python3}/bin/python3 -I -B ${diagnostics} publish-smart";
+      DynamicUser = true;
+      SupplementaryGroups = [ "grabowski" ];
+      RuntimeDirectory = "heim-pc-nvme";
+      RuntimeDirectoryPreserve = "yes";
+      NoNewPrivileges = true;
+      ProtectHome = true;
+      ProtectSystem = "strict";
+      PrivateDevices = true;
+      PrivateNetwork = true;
+      RestrictAddressFamilies = "none";
+      InaccessiblePaths = [ "-/run/grabowski" ];
+      CapabilityBoundingSet = "";
+      TimeoutStartSec = "15s";
+    };
+  };
+  systemd.paths.heim-pc-nvme-sample = {
+    wantedBy = [ "multi-user.target" ];
+    pathConfig.PathModified = "/var/log/heim-pc-smartd";
+  };
+
   # A single session-bound oneshot reuses the existing Grabowski ntfy outbox.
   # No Podman management socket, extra daemon, or automatic remediation.
   systemd.user.services.heim-pc-netdata-watch = {
