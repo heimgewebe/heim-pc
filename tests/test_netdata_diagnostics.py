@@ -34,30 +34,41 @@ class SmartTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
         self.log = root / "example-private.nvme.csv"
-        self.public = root / "public"
-        self.public.mkdir()
+        self.public = root / "samples.json"
         for name, value in (("SMART_DIR", root), ("SMART_SAMPLES", self.public), ("NVME_MODELS", {"wd": "example"})):
             p = patch.object(monitor, name, value)
             p.start()
             self.addCleanup(p.stop)
         self.s = state()
 
+    def publish(self):
+        self.public.write_text(json.dumps(monitor.smart_snapshot()))
+
     def sample(self, warning, media):
         self.log.write_text(f"2026-12-27 10:16:26;\tcritical-warning;{warning};"
                             f"\tmedia-errors;{media};\tnum-err-log-entries;380;\n")
-        monitor.publish_smart()
+        self.publish()
         return self.log.stat().st_mtime_ns + 1000000000
 
     def test_session_needs_no_raw_access_and_gets_only_two_counters(self):
         now = self.sample(1, 4)
-        published, = self.public.iterdir()
-        self.assertEqual(published.name, "wd-sample.nvme.csv")
-        self.assertEqual(published.read_text(), "sample;critical-warning;1;media-errors;4;\n")
-        self.assertEqual(published.stat().st_mode & 0o777, 0o644)
-        self.assertEqual(published.stat().st_mtime, self.log.stat().st_mtime)
+        self.assertEqual(json.loads(self.public.read_text()),
+                         {"wd": [1, 4, self.log.stat().st_mtime]})
         with patch.object(monitor, "SMART_DIR", None):
             self.assertEqual(monitor.check_smart(self.s, now), [])
         self.assertEqual(self.s["smart"]["wd"]["media"], 4)
+
+    def test_short_or_invalid_publication_never_clears_an_episode(self):
+        now = self.sample(1, 3)
+        monitor.check_smart(self.s, now)
+        for data in ("", "{", "null", '{"wd":[false,2,1]}', '{"wd":[0,-1,1]}'):
+            self.public.write_text(data)
+            self.assertEqual(monitor.check_smart(self.s, now + 10**9), [])
+            self.assertEqual(self.s["smart"]["wd"]["warning"], 1)
+            self.assertEqual(monitor.check_smart(self.s, now + 5000 * 10**9),
+                             ["smart_unavailable_wd"])
+        self.assertEqual([e["key"] for e in self.s["pending"]],
+                         ["smartd_wd_critical_warning", "smartd_wd_media_errors"])
 
     def test_warning_changes_deduplication_and_counter_reset(self):
         for i, (warning, media) in enumerate([(0, 0), (1, 0), (1, 0), (3, 0),
@@ -74,7 +85,7 @@ class SmartTests(unittest.TestCase):
         now = self.sample(1, 0)
         monitor.check_smart(self.s, now)
         self.log.unlink()
-        monitor.publish_smart()
+        self.publish()
         self.assertEqual(monitor.check_smart(self.s, now + 1800 * 10**9), [])
         self.assertEqual(monitor.check_smart(self.s, now + 5000 * 10**9),
                          ["smart_unavailable_wd"])
@@ -83,17 +94,15 @@ class SmartTests(unittest.TestCase):
 
     def test_invalid_stale_and_ambiguous_never_clear_or_invent_health(self):
         now = self.sample(1, 4)
-        (self.public / "wd-sample.nvme.csv").unlink()
         for data in ("partial", "t;critical-warning;1;media-errors;-1;\n",
                      "t;critical-warning;1;critical-warning;0;media-errors;0;\n"):
             self.log.write_text(data)
-            monitor.publish_smart()
+            self.publish()
             self.assertTrue(monitor.check_smart(self.s, now + 10**9))
         now = self.sample(0, 0)
         self.assertTrue(monitor.check_smart(self.s, now + 5000 * 10**9))
-        (self.public / "wd-sample.nvme.csv").unlink()
         (self.log.parent / "example-other.nvme.csv").touch()
-        monitor.publish_smart()
+        self.publish()
         self.assertTrue(monitor.check_smart(self.s, now))
         self.assertEqual(self.s["pending"], [])
 
