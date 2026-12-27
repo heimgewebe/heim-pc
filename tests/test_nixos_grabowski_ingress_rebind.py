@@ -66,7 +66,7 @@ class ProductionSourceTests(unittest.TestCase):
         candidate = (MODULES / "seagate-primary-candidate.nix").read_text()
         self.assertNotIn("ingressDropIn", candidate)
 
-    def test_native_maulwurf_x_has_complete_inactive_separate_units(self):
+    def test_native_maulwurf_x_has_complete_enrolled_boot_gateway(self):
         source = PRODUCTION.read_text()
         config, end, _ = source.split("  maulwurfXUnitConfig = museUnitConfig // {", 1)[1].partition(
             "\n  };"
@@ -88,7 +88,6 @@ class ProductionSourceTests(unittest.TestCase):
                 f'systemd.user.services."{name}" = lib.mkIf admit {{', 1
             )[1].partition("\n    };")
             self.assertTrue(end, f"{name} must be a complete native unit")
-            self.assertIn("wantedBy = [ ];", block)
             self.assertIn("unitConfig = maulwurfXUnitConfig;", block)
             self.assertIn("serviceConfig = connectorServiceConfig // {", block)
             self.assertNotIn('overrideStrategy = "asDropin"', block)
@@ -96,6 +95,9 @@ class ProductionSourceTests(unittest.TestCase):
 
         ingress = unit("grabowski-transport-ingress-maulwurf-x")
         gateway = unit("grabowski-external-connector-maulwurf-x")
+        self.assertIn("wantedBy = [ ];", ingress)
+        self.assertIn('wantedBy = [ "default.target" ];', gateway)
+        self.assertNotIn('wantedBy = [ "default.target" ];', ingress)
         self.assertIn("--host 127.0.0.1 --port 18183", ingress)
         self.assertIn("--token-file ${connectorTransport}/maulwurf-x.token", ingress)
         self.assertNotIn("ReadWritePaths", ingress)
