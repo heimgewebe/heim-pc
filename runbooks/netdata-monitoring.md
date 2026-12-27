@@ -78,8 +78,12 @@ not as healthy polls. Valid independent readings still advance their
 own episodes/counters, and unavailable thermal readings retain any
 active heat episode. The normal hysteresis band is not a read failure.
 The JSON output includes explicit read_errors.
-The same watcher reads at most 4 KiB from the current smartd attribute
-log for each installed NVMe model. New critical-warning bits and increases
+The session watcher cannot open the private smartd logs. The isolated
+`heim-pc-nvme-sample.service` reads at most 4 KiB per installed NVMe
+model at boot and on smartd directory changes. It atomically publishes
+only two counters per alias under `/run/heim-pc-nvme`, retaining source
+mtime. Check the user watcher's own journal and state after a timer tick.
+An operator preview alone cannot prove session access. New critical-warning bits and increases
 in media-errors trigger an alarm, including a nonzero first reading.
 The alarm includes the drive alias and current value. It omits serial
 numbers. A missing log after rotation keeps its previous sample for up

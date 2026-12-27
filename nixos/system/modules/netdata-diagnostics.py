@@ -284,11 +284,12 @@ def advance(state, observed, now):
 # Read the existing smartd export. Match model names, never /dev/nvme numbers.
 SMART_DIR = Path("/var/log/heim-pc-smartd")
 NVME_MODELS = {"seagate": "Seagate_ZP4000GP304001", "wd": "WD_BLACK_SN850X_2000GB"}
+SMART_SAMPLES = Path("/run/heim-pc-nvme")
 SMART_MAX_AGE = 75 * 60
 
 
-def smart_sample(model, now):
-    paths = list(SMART_DIR.glob(model + "-*.nvme.csv"))
+def smart_sample(directory, model, now):
+    paths = list(directory.glob(model + "-*.nvme.csv"))
     if len(paths) != 1 or paths[0].is_symlink():
         raise ValueError("unavailable or ambiguous SMART log")
     with paths[0].open("rb") as stream:
@@ -311,12 +312,33 @@ def smart_sample(model, now):
     return warning, media, info.st_mtime
 
 
+def publish_smart():
+    # Keep raw files and device IDs on the system side. Reuse the parser
+    # and the original sample time, even when the exporter runs again.
+    for drive, model in NVME_MODELS.items():
+        try:
+            warning, media, sampled = smart_sample(SMART_DIR, model, time.time())
+        except (OSError, ValueError, KeyError, IndexError):
+            # Rotation or a partial row must not refresh stale evidence.
+            continue
+        target = SMART_SAMPLES / (drive + "-sample.nvme.csv")
+        with tempfile.NamedTemporaryFile(dir=SMART_SAMPLES, delete=False) as f:
+            tmp = Path(f.name)
+            f.write(f"sample;critical-warning;{warning};media-errors;{media};\n".encode())
+        try:
+            os.utime(tmp, (sampled, sampled))
+            tmp.chmod(0o644)
+            os.replace(tmp, target)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
 def check_smart(state, now):
     errors = []
-    for drive, model in NVME_MODELS.items():
+    for drive in NVME_MODELS:
         previous = state.setdefault("smart", {}).setdefault(drive, {})
         try:
-            warning, media, sampled = smart_sample(model, now / 1e9)
+            warning, media, sampled = smart_sample(SMART_SAMPLES, drive, now / 1e9)
         except (OSError, ValueError, KeyError, IndexError):
             # Rotation removes the uncompressed file until smartd next appends.
             # Keep the last warning and counter across that gap.
@@ -450,7 +472,7 @@ def watch(dry_run=False):
 
 def main():
     p = argparse.ArgumentParser(description="Local bounded Heim-PC Netdata diagnostics")
-    p.add_argument("operation", choices=("doctor", "snapshot", "watch"), nargs="?", default="snapshot")
+    p.add_argument("operation", choices=("doctor", "snapshot", "watch", "publish-smart"), nargs="?", default="snapshot")
     p.add_argument("--minutes", type=int, default=10, metavar="1..1440")
     p.add_argument("--dry-run", action="store_true")
     args = p.parse_args()
@@ -459,6 +481,9 @@ def main():
     if args.dry_run and args.operation != "watch":
         p.error("--dry-run is only valid for watch")
     try:
+        if args.operation == "publish-smart":
+            publish_smart()
+            return 0
         if args.operation == "doctor":
             result = {"status": "ok", "netdata": info(), "mcp": mcp_probe()}
         elif args.operation == "snapshot":
