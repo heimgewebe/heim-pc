@@ -1311,7 +1311,8 @@ PY
           assert !(builtins.hasAttr "grabowski-external-connector-maulwurf-x" inactive.systemd.user.services);
           assert maulwurfXIngressUnit.overrideStrategy != "asDropin";
           assert maulwurfXGatewayUnit.overrideStrategy != "asDropin";
-          assert maulwurfXIngressUnit.wantedBy == [ ] && maulwurfXGatewayUnit.wantedBy == [ ];
+          assert maulwurfXIngressUnit.wantedBy == [ ];
+          assert maulwurfXGatewayUnit.wantedBy == [ "default.target" ];
           assert maulwurfXIngressUnit.unitConfig.ConditionUser == "alex" && maulwurfXGatewayUnit.unitConfig.ConditionUser == "alex";
           assert maulwurfXIngressUnit.unitConfig.ConditionPathExists == maulwurfXConditions;
           assert maulwurfXGatewayUnit.unitConfig.ConditionPathExists == maulwurfXConditions;

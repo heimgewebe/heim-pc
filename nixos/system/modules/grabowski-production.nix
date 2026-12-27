@@ -779,8 +779,10 @@ in
     };
 
     # Maulwurf-X is a separate, read-only operator principal plus the bounded
-    # gateway-local proposal sink. Install immutable unit fragments, but do not
-    # enable/start them or provision credentials or a network route.
+    # gateway-local proposal sink. After owner-confirmed Grok use, start only
+    # the enrolled gateway from the user's default target; it requires ingress.
+    # Both units retain identical identity, policy, credential and findings
+    # conditions. No credentials or network route are provisioned here.
     # NABU owns 18184; reserve the separate Maulwurf-X gateway at 18192.
     systemd.user.services."grabowski-transport-ingress-maulwurf-x" = lib.mkIf admit {
       description = "Grabowski signed transport ingress for Maulwurf-X";
@@ -792,11 +794,11 @@ in
       };
     };
     systemd.user.services."grabowski-external-connector-maulwurf-x" = lib.mkIf admit {
-      description = "Grabowski separate Maulwurf-X MCP gateway (explicit activation only)";
+      description = "Grabowski separate enrolled Maulwurf-X MCP gateway";
       after = [ "network.target" maulwurfXIngress ];
       requires = [ maulwurfXIngress ];
       partOf = [ maulwurfXIngress ];
-      wantedBy = [ ];
+      wantedBy = [ "default.target" ];
       unitConfig = maulwurfXUnitConfig;
       serviceConfig = connectorServiceConfig // {
         ExecStart = "${connectorPython} -I -B -m grabowski_external_connector_gateway --host 127.0.0.1 --port 18192 --upstream http://127.0.0.1:18183/mcp --connector-id maulwurf-x --external-token-file ${connectorExternal}/maulwurf-x.token --internal-token-file ${connectorTransport}/maulwurf-x.token --tool-policy-file ${connectorTransport}/maulwurf-x.tools.json";
