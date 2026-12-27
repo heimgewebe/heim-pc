@@ -28,6 +28,57 @@ def counter_key():
     return DISK + ":corruption_errs"
 
 
+class SmartTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.log = root / "example-private.nvme.csv"
+        for name, value in (("SMART_DIR", root), ("NVME_MODELS", {"wd": "example"})):
+            p = patch.object(monitor, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        self.s = state()
+
+    def sample(self, warning, media):
+        self.log.write_text(f"2026-12-27 10:16:26;\tcritical-warning;{warning};"
+                            f"\tmedia-errors;{media};\tnum-err-log-entries;380;\n")
+        return self.log.stat().st_mtime_ns + 1000000000
+
+    def test_warning_changes_deduplication_and_counter_reset(self):
+        for i, (warning, media) in enumerate([(0, 0), (1, 0), (1, 0), (3, 0),
+                                               (1, 0), (0, 1), (0, 0), (1, 1)]):
+            now = self.sample(warning, media)
+            self.assertEqual(monitor.check_smart(self.s, now + i), [])
+        pending = self.s["pending"]
+        self.assertEqual(len(pending), 5)
+        self.assertEqual(len({p["event"] for p in pending}), 5)
+        self.assertEqual(pending[0]["fields"]["alarm"], "smartd_wd_critical_warning_1")
+        self.assertNotIn("private", json.dumps(self.s))
+
+    def test_rotation_gap_preserves_warning_and_expires(self):
+        now = self.sample(1, 0)
+        monitor.check_smart(self.s, now)
+        self.log.unlink()
+        self.assertEqual(monitor.check_smart(self.s, now + 1800 * 10**9), [])
+        self.assertEqual(monitor.check_smart(self.s, now + 5000 * 10**9),
+                         ["smart_unavailable_wd"])
+        self.assertEqual(monitor.check_smart(self.s, self.sample(1, 0)), [])
+        self.assertEqual(len(self.s["pending"]), 1)
+
+    def test_invalid_stale_and_ambiguous_never_clear_or_invent_health(self):
+        now = self.sample(1, 4)
+        for data in ("partial", "t;critical-warning;1;media-errors;-1;\n",
+                     "t;critical-warning;1;critical-warning;0;media-errors;0;\n"):
+            self.log.write_text(data)
+            self.assertTrue(monitor.check_smart(self.s, now + 10**9))
+        now = self.sample(0, 0)
+        self.assertTrue(monitor.check_smart(self.s, now + 5000 * 10**9))
+        (self.log.parent / "example-other.nvme.csv").touch()
+        self.assertTrue(monitor.check_smart(self.s, now))
+        self.assertEqual(self.s["pending"], [])
+
+
 class WatchTelemetryTests(unittest.TestCase):
     def setUp(self):
         self.charts = {
@@ -40,6 +91,7 @@ class WatchTelemetryTests(unittest.TestCase):
         self.null_last = False
         self.incomplete = False
         self.patches = [
+            patch.object(monitor, 'NVME_MODELS', {}),
             patch.object(monitor, "request", lambda path: {"charts": self.charts}),
             patch.object(monitor, "alarms", lambda: []),
             patch.object(monitor, "history", self.history),
@@ -183,6 +235,9 @@ class PublicationRecoveryTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
+        models = patch.object(monitor, "NVME_MODELS", {})
+        models.start()
+        self.addCleanup(models.stop)
         self.root = Path(tmp.name)
         self.path = self.root / "state.json"
         self.calls = []
