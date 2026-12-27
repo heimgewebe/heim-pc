@@ -99,8 +99,8 @@ in
       ExecStart = "${pkgs.python3}/bin/python3 -I -B ${diagnostics} publish-smart";
       DynamicUser = true;
       SupplementaryGroups = [ "grabowski" ];
-      RuntimeDirectory = "heim-pc-nvme";
-      RuntimeDirectoryPreserve = "yes";
+      StandardOutput = "truncate:/run/heim-pc-nvme.json";
+      StandardError = "journal";
       NoNewPrivileges = true;
       ProtectHome = true;
       ProtectSystem = "strict";

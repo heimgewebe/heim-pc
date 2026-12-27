@@ -12,7 +12,7 @@ import urllib.parse
 import urllib.request
 
 BASE = "http://127.0.0.1:19999"
-STATE = Path.home() / ".local/state/heim-pc/netdata-watch"
+STATE = Path(".local/state/heim-pc/netdata-watch")
 MAX_BODY = 16 * 1024 * 1024
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -284,12 +284,12 @@ def advance(state, observed, now):
 # Read the existing smartd export. Match model names, never /dev/nvme numbers.
 SMART_DIR = Path("/var/log/heim-pc-smartd")
 NVME_MODELS = {"seagate": "Seagate_ZP4000GP304001", "wd": "WD_BLACK_SN850X_2000GB"}
-SMART_SAMPLES = Path("/run/heim-pc-nvme")
+SMART_SAMPLES = Path("/run/heim-pc-nvme.json")
 SMART_MAX_AGE = 75 * 60
 
 
-def smart_sample(directory, model, now):
-    paths = list(directory.glob(model + "-*.nvme.csv"))
+def smart_sample(model, now):
+    paths = list(SMART_DIR.glob(model + "-*.nvme.csv"))
     if len(paths) != 1 or paths[0].is_symlink():
         raise ValueError("unavailable or ambiguous SMART log")
     with paths[0].open("rb") as stream:
@@ -312,34 +312,35 @@ def smart_sample(directory, model, now):
     return warning, media, info.st_mtime
 
 
-def publish_smart():
-    # Keep raw files and device IDs on the system side. Reuse the parser
-    # and the original sample time, even when the exporter runs again.
+def smart_snapshot():
+    # systemd opens stdout. The sandbox needs no writable directory or HOME.
+    samples = {}
     for drive, model in NVME_MODELS.items():
         try:
-            warning, media, sampled = smart_sample(SMART_DIR, model, time.time())
+            samples[drive] = smart_sample(model, time.time())
         except (OSError, ValueError, KeyError, IndexError):
-            # Rotation or a partial row must not refresh stale evidence.
             continue
-        target = SMART_SAMPLES / (drive + "-sample.nvme.csv")
-        with tempfile.NamedTemporaryFile(dir=SMART_SAMPLES, delete=False) as f:
-            tmp = Path(f.name)
-            f.write(f"sample;critical-warning;{warning};media-errors;{media};\n".encode())
-        try:
-            os.utime(tmp, (sampled, sampled))
-            tmp.chmod(0o644)
-            os.replace(tmp, target)
-        finally:
-            tmp.unlink(missing_ok=True)
+    return samples
 
 
 def check_smart(state, now):
     errors = []
+    try:
+        # A concurrent truncate or failed writer is a gap, never a clear.
+        with SMART_SAMPLES.open("rb") as stream:
+            samples = json.loads(stream.read(1024))
+    except (OSError, ValueError):
+        samples = {}
     for drive in NVME_MODELS:
         previous = state.setdefault("smart", {}).setdefault(drive, {})
         try:
-            warning, media, sampled = smart_sample(SMART_SAMPLES, drive, now / 1e9)
-        except (OSError, ValueError, KeyError, IndexError):
+            warning, media, sampled = samples[drive]
+            if (type(warning) is not int or not 0 <= warning <= 255
+                    or type(media) is not int or not 0 <= media < 2**128
+                    or type(sampled) not in (int, float)
+                    or not 0 <= now / 1e9 - sampled <= SMART_MAX_AGE):
+                raise ValueError("invalid or stale NVMe sample")
+        except (ValueError, KeyError, TypeError, IndexError):
             # Rotation removes the uncompressed file until smartd next appends.
             # Keep the last warning and counter across that gap.
             if not 0 <= now / 1e9 - previous.get("sampled", 0) <= SMART_MAX_AGE:
@@ -392,7 +393,8 @@ def save_state(path, state):
 def watch(dry_run=False):
     # Keep a tiny episode/baseline state; actual notification durability and
     # idempotency remain the responsibility of Grabowski's existing outbox.
-    path = STATE / "state.json"
+    directory = Path.home() / STATE
+    path = directory / "state.json"
     def evaluate():
         state = json.loads(path.read_text()) if path.exists() else {
             "schema_version": 1, "active": {}, "counters": {}, "pending": [], "failures": 0}
@@ -464,8 +466,8 @@ def watch(dry_run=False):
                 "read_errors": read_errors}
     if dry_run:
         return evaluate()
-    STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with (STATE / "lock").open("a") as lock:
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (directory / "lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         return evaluate()
 
@@ -482,7 +484,7 @@ def main():
         p.error("--dry-run is only valid for watch")
     try:
         if args.operation == "publish-smart":
-            publish_smart()
+            print(json.dumps(smart_snapshot(), allow_nan=False))
             return 0
         if args.operation == "doctor":
             result = {"status": "ok", "netdata": info(), "mcp": mcp_probe()}
