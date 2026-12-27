@@ -27,6 +27,82 @@ spec.loader.exec_module(release)
 
 
 class NativeReleaseTests(unittest.TestCase):
+    def setUp(self):
+        # Never observe the host's real veto, even when testing on a held host.
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        fake = patch.object(release, "RESTART_HOLD", Path(temp.name) / "hold")
+        fake.start()
+        self.addCleanup(fake.stop)
+
+    def test_restart_hold_is_serialized_idempotent_and_does_not_activate(self):
+        guard = release.RESTART_HOLD
+        original = Path.lstat
+        def owned(path):
+            info = original(path)
+            return SimpleNamespace(st_mode=info.st_mode, st_uid=0)
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(Path, "lstat", owned))
+            stack.enter_context(patch.object(release, "trial_pending", return_value=False))
+            lock = stack.enter_context(patch.object(release, "activation_lock",
+                                                    side_effect=lambda: nullcontext(123)))
+            manager = stack.enter_context(patch.object(release, "manager"))
+            for hold in (True, True, False, False):
+                result = release.set_restart_hold(hold)
+                self.assertEqual(result["status"], "restart_held" if hold else "restart_hold_removed")
+                self.assertEqual(guard.is_dir(), hold)
+            self.assertEqual(lock.call_count, 4)
+            manager.assert_not_called()
+
+    def test_busy_or_unreconciled_trial_cannot_acknowledge_hold(self):
+        with patch.object(release, "activation_lock", side_effect=BlockingIOError):
+            with self.assertRaises(BlockingIOError):
+                release.set_restart_hold(True)
+        with patch.object(release, "activation_lock", return_value=nullcontext(123)), \
+                patch.object(release, "trial_pending", return_value=True):
+            with self.assertRaises(RuntimeError):
+                release.set_restart_hold(True)
+        self.assertFalse(release.restart_held())
+
+    def test_invalid_hold_is_not_an_authorization(self):
+        release.RESTART_HOLD.symlink_to("missing")
+        with self.assertRaises(ValueError):
+            release.activate({}, "update-auto")
+
+    def test_hold_defers_repeated_timer_and_direct_updates(self):
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(release, "restart_held", return_value=True))
+            stack.enter_context(patch.object(release.os, "geteuid", return_value=1000))
+            stack.enter_context(patch.object(release, "committed_package", return_value=Path("/pkg")))
+            stack.enter_context(patch.object(release, "trial_dropin_pending", return_value=False))
+            stack.enter_context(patch.object(release, "assert_serving"))
+            execute = stack.enter_context(patch.object(release.os, "execve"))
+            prepare = stack.enter_context(patch.object(release, "expected_package"))
+            for _ in range(2):
+                with self.assertRaises(SystemExit) as result:
+                    release.active_command({}, "app-release")
+                self.assertEqual(result.exception.code, 75)
+            for mode in ("update-auto", "update", "rollback"):
+                self.assertEqual(release.activate({}, mode)["status"], "restart_held")
+            prepare.assert_not_called()
+            execute.assert_not_called()
+
+    def test_queued_job_rechecks_under_lock_before_any_trial_effect(self):
+        for mode in ("update-auto", "update", "rollback"):
+            with self.subTest(mode=mode), ExitStack() as stack:
+                for name, value in {
+                    "invocation_id": "a" * 32, "system_state": "running",
+                    "application_system": {}, "profile_state": None,
+                    "expected_package": Path("/prepared"), "activation_lock": nullcontext(123),
+                }.items():
+                    stack.enter_context(patch.object(release, name, return_value=value))
+                stack.enter_context(patch.object(release, "restart_held", side_effect=[False, True]))
+                trial = stack.enter_context(patch.object(release, "reconcile_trial"))
+                manager = stack.enter_context(patch.object(release, "manager"))
+                self.assertEqual(release.activate({}, mode)["status"], "restart_held")
+                trial.assert_not_called()
+                manager.assert_not_called()
+
     def fixture_package(self, store, short, lock="a" * 64, contract_data=None):
         revision = short + "0" * 32
         if contract_data is None:
