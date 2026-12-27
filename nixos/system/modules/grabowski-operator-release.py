@@ -235,11 +235,29 @@ def snapshot_failure_kind(output: bytes) -> str:
 
 def run(config: dict, argv: list[str], *, timeout: int | None = 60,
         cwd: Path = Path("/"), env: dict | None = None, lock_fd: int | None = None,
-        snapshot_observer: bool = False) -> str:
-    result = subprocess.run(argv, cwd=cwd, env=ENV if env is None else env,
-                            capture_output=True, timeout=timeout, check=False,
-                            pass_fds=() if lock_fd is None else (lock_fd,))
+        snapshot_observer: bool = False, phase: str | None = None) -> str:
+    # Only caller-selected, fixed stages. Never project argv, provider text or paths.
+    if phase not in ("boot-observer", "protected-main", "nix-output", "nix-derivation", "nix-path-info"):
+        phase = None
+    try:
+        result = subprocess.run(argv, cwd=cwd, env=ENV if env is None else env,
+                                capture_output=True, timeout=timeout, check=False,
+                                pass_fds=() if lock_fd is None else (lock_fd,))
+    except subprocess.TimeoutExpired:
+        if phase:
+            limit = str(timeout) if type(timeout) is int and 0 < timeout <= 3600 else "unknown"
+            log_health_failure(f"Grabowski release failed: phase={phase} cause=timeout limit_s={limit}")
+        raise
+    except OSError:
+        if phase:
+            log_health_failure(f"Grabowski release failed: phase={phase} cause=launch-error")
+        raise
     if result.returncode or len(result.stdout) > 1024 * 1024:
+        if phase:
+            cause = "nonzero-exit" if result.returncode else "output-limit"
+            if phase == "boot-observer" and result.returncode == 1:
+                cause = _BOOT_FAILURES.get(result.stderr, cause)
+            log_health_failure(f"Grabowski release failed: phase={phase} cause={cause}")
         if snapshot_observer:
             # Do not log stdout/stderr, paths or arbitrary exception names.
             log_health_failure("Grabowski signed health observer failed: "
@@ -276,7 +294,7 @@ def assert_serving(config: dict, package: Path) -> None:
 def observe_main(config: dict, env: dict) -> str:
     output = run(config, [config["git"], "ls-remote", "--exit-code", "--refs",
                           "https://github.com/heimgewebe/grabowski.git", "refs/heads/main"],
-                 env=env)
+                 env=env, phase="protected-main")
     revision, sep, ref = output.partition("\t")
     if not sep or ref != "refs/heads/main" or not REVISION.fullmatch(revision):
         raise ValueError("protected upstream main observation invalid")
@@ -300,8 +318,12 @@ def expected_package(config: dict, *, observe_only: bool = False) -> Path | dict
         env = {**ENV, "HOME": directory, "SSL_CERT_FILE": config["ca_file"],
                "GIT_SSL_CAINFO": config["ca_file"]}
         revision = observe_main(config, env)
-        old_archive = pin.download_archive(old.revision)
-        new_archive = old_archive if revision == old.revision else pin.download_archive(revision)
+        try:
+            old_archive = pin.download_archive(old.revision)
+            new_archive = old_archive if revision == old.revision else pin.download_archive(revision)
+        except Exception:
+            log_health_failure("Grabowski release failed: phase=source-archive cause=download-failed")
+            raise
         projected = pin.prepare_operator(files, old_archive, revision, new_archive)
         # prepare_operator returns both complete recipe files even for a
         # no-op revision, not a sparse patch. Enforce that at this boundary.
@@ -317,8 +339,8 @@ def expected_package(config: dict, *, observe_only: bool = False) -> Path | dict
                 "--option", "allow-import-from-derivation", "false",
                 "--option", "accept-flake-config", "false", "--file", str(expression),
                 "--arg", "operatorRecipe", str(operator_recipe)]
-        package = Path(run(config, [*argv, "outPath"], timeout=180, env=env))
-        drv = run(config, [*argv, "drvPath"], timeout=180, env=env)
+        package = Path(run(config, [*argv, "outPath"], timeout=180, env=env, phase="nix-output"))
+        drv = run(config, [*argv, "drvPath"], timeout=180, env=env, phase="nix-derivation")
         if observe_only:
             # Reuse the activation executor's exact immutable derivation.
             # This observation grants no realization or activation authority.
@@ -333,7 +355,7 @@ def expected_package(config: dict, *, observe_only: bool = False) -> Path | dict
                     "operator_revision": revision, "package_path": str(package),
                     "deriver": drv, "activation_authorized": False}
         info = json.loads(run(config, [config["nix"], "--store", "daemon",
-                                        "path-info", "--json", str(package)], env=env))
+                                        "path-info", "--json", str(package)], env=env, phase="nix-path-info"))
         row = info.get(str(package)) if isinstance(info, dict) else None
         # Nix 2.35 can return a successful path-info response with a null
         # entry for an unrealized output. Never treat that as a trusted path.
@@ -540,6 +562,22 @@ def health(config: dict, package: Path) -> None:
         raise
 
 
+# Match complete messages from the immutable Day2 observer. Unrecognized or
+# mixed output is a generic failure and cannot change the activation decision.
+_BOOT_FAILURES = {
+    b"nixos day2 activation error: " + message + b"\n": cause
+    for message, cause in (
+        (b"unreconciled native testboot", "testboot-unreconciled"),
+        (b"unreconciled system profile without OneShot", "profile-without-oneshot"),
+        (b"OneShot does not select the staged system profile", "oneshot-mismatch"),
+        (b"boot state lacks a matching native staging receipt", "staging-missing"),
+        (b"matching native staging receipt is invalid", "staging-invalid"),
+        (b"ambiguous native staging receipts", "staging-ambiguous"),
+        (b"application release boot state changed during observation", "boot-drift"),
+    )
+}
+
+
 def application_system() -> dict:
     # Execute only the immutable observer in the running booted closure.
     # Day2 owns boot-state semantics, including exact native testboot proof.
@@ -548,7 +586,8 @@ def application_system() -> dict:
     if paths[0] != paths[1] or paths[0].parent != STORE:
         raise ValueError("application release requires a reconciled booted system")
     observer = paths[0] / "sw/bin/heim-pc-nixos-activation-executor"
-    return json.loads(run({}, [str(observer), "observe-application-release"], timeout=120))
+    return json.loads(run({}, [str(observer), "observe-application-release"], timeout=120,
+                          phase="boot-observer"))
 
 
 def require_next_boot_compatibility(candidate: Path, system: dict) -> None:
