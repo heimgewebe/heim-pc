@@ -140,6 +140,48 @@ class NativeReleaseTests(unittest.TestCase):
                         release.run({}, ["systemd-run"], snapshot_observer=True)
                 self.assertEqual(log.getvalue(), "Grabowski signed health observer failed: " + expected + "\n")
 
+    def test_boot_observer_rejection_is_exact_private_and_still_fatal(self):
+        message = b"nixos day2 activation error: boot state lacks a matching native staging receipt\n"
+        for phase, code, error, expected in (
+            ("boot-observer", 1, message, "staging-missing"),
+            ("boot-observer", 1, message + b"private", "nonzero-exit"),
+            ("boot-observer", 2, message, "nonzero-exit"),
+            ("protected-main", 1, message, "nonzero-exit"),
+        ):
+            result = subprocess.CompletedProcess(["private"], code, b"private", error)
+            with self.subTest(phase=phase, code=code, expected=expected), redirect_stderr(StringIO()) as log:
+                with patch.object(release.subprocess, "run", return_value=result) as invoke:
+                    with self.assertRaises(RuntimeError):
+                        release.run({}, ["private"], phase=phase)
+                    invoke.assert_called_once()
+                self.assertEqual(log.getvalue(), f"Grabowski release failed: phase={phase} cause={expected}\n")
+
+    def test_command_timeout_reports_actual_budget_once_and_preserves_exception(self):
+        failure = subprocess.TimeoutExpired(["private"], 60, stderr=b"private")
+        with redirect_stderr(StringIO()) as log, patch.object(release.subprocess, "run", side_effect=failure) as call:
+            with self.assertRaises(subprocess.TimeoutExpired) as caught:
+                release.observe_main({"git": "/private/git"}, {})
+            self.assertIs(caught.exception, failure)
+            call.assert_called_once()
+            self.assertEqual(call.call_args.kwargs["timeout"], 60)
+            self.assertEqual(log.getvalue(), "Grabowski release failed: phase=protected-main cause=timeout limit_s=60\n")
+
+    def test_release_launch_and_output_bounds_do_not_disclose_command(self):
+        with redirect_stderr(StringIO()) as log:
+            with patch.object(release.subprocess, "run", side_effect=OSError("private")):
+                with self.assertRaises(OSError):
+                    release.run({}, ["private"], phase="nix-output")
+            oversized = subprocess.CompletedProcess(["private"], 0, b"x" * (1024 * 1024 + 1), b"private")
+            with patch.object(release.subprocess, "run", return_value=oversized):
+                with self.assertRaises(RuntimeError):
+                    release.run({}, ["private"], phase="nix-path-info")
+                with self.assertRaises(RuntimeError):
+                    release.run({}, ["private"], phase="untrusted")
+            self.assertEqual(log.getvalue().splitlines(), [
+                "Grabowski release failed: phase=nix-output cause=launch-error",
+                "Grabowski release failed: phase=nix-path-info cause=output-limit",
+            ])
+
     def test_generic_command_failure_does_not_log_observer_diagnostic(self):
         result = subprocess.CompletedProcess(["systemctl"], 1, b'private-value', b'private-stderr')
         with redirect_stderr(StringIO()) as log, patch.object(release.subprocess, "run", return_value=result):
@@ -459,7 +501,7 @@ class NativeReleaseTests(unittest.TestCase):
             self.assertEqual([str(call.args[0]) for call in resolve.call_args_list],
                              ["/run/current-system", "/run/booted-system"])
             run.assert_called_once_with({}, [str(booted / "sw/bin/heim-pc-nixos-activation-executor"),
-                                             "observe-application-release"], timeout=120)
+                                             "observe-application-release"], timeout=120, phase="boot-observer")
             run.reset_mock()
             resolve.side_effect = [booted, Path("/nix/store/foreign")]
             with self.assertRaisesRegex(ValueError, "reconciled booted system"):
