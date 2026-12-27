@@ -755,6 +755,7 @@ in
     };
 
     # Installed but deliberately not enabled or started at activation/boot.
+    # ManaBrew seat events already owns 18190. Keep the private gateway on 18191.
     # Only the separately enrolled Muse principal can use these loopback
     # listeners. No public route, tunnel or primary credential is provisioned.
     systemd.user.services."grabowski-transport-ingress-muse-operator" = lib.mkIf admit {
@@ -763,7 +764,7 @@ in
       wantedBy = [ ];
       unitConfig = museUnitConfig;
       serviceConfig = connectorServiceConfig // {
-        ExecStart = "${connectorPython} -I -B -m grabowski_transport_ingress --host 127.0.0.1 --port 18190 --selector-file ${connectorTransport}/operator-routing-selector.json --token-file ${connectorTransport}/muse-operator.token";
+        ExecStart = "${connectorPython} -I -B -m grabowski_transport_ingress --host 127.0.0.1 --port 18193 --selector-file ${connectorTransport}/operator-routing-selector.json --token-file ${connectorTransport}/muse-operator.token";
       };
     };
     systemd.user.services."grabowski-external-connector-muse-operator" = lib.mkIf admit {
@@ -774,7 +775,7 @@ in
       wantedBy = [ ];
       unitConfig = museUnitConfig;
       serviceConfig = connectorServiceConfig // {
-        ExecStart = "${connectorPython} -I -B -m grabowski_external_connector_gateway --host 127.0.0.1 --port 18191 --upstream http://127.0.0.1:18190/mcp --connector-id muse-operator --external-token-file ${connectorExternal}/muse-operator.token --internal-token-file ${connectorTransport}/muse-operator.token --tool-policy-file ${connectorTransport}/muse-operator.tools.json --operator-mode";
+        ExecStart = "${connectorPython} -I -B -m grabowski_external_connector_gateway --host 127.0.0.1 --port 18191 --upstream http://127.0.0.1:18193/mcp --connector-id muse-operator --external-token-file ${connectorExternal}/muse-operator.token --internal-token-file ${connectorTransport}/muse-operator.token --tool-policy-file ${connectorTransport}/muse-operator.tools.json --operator-mode";
       };
     };
 

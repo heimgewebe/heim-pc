@@ -1299,8 +1299,8 @@ PY
           assert museIngressUnit.unitConfig.ConditionUser == "alex" && museGatewayUnit.unitConfig.ConditionUser == "alex";
           assert museIngressUnit.unitConfig.ConditionPathExists == museConditions;
           assert museGatewayUnit.unitConfig.ConditionPathExists == museConditions;
-          assert museIngressUnit.serviceConfig.ExecStart == "${musePython} -I -B -m grabowski_transport_ingress --host 127.0.0.1 --port 18190 --selector-file ${museTransport}/operator-routing-selector.json --token-file ${museTransport}/muse-operator.token";
-          assert museGatewayUnit.serviceConfig.ExecStart == "${musePython} -I -B -m grabowski_external_connector_gateway --host 127.0.0.1 --port 18191 --upstream http://127.0.0.1:18190/mcp --connector-id muse-operator --external-token-file ${museExternal}/muse-operator.token --internal-token-file ${museTransport}/muse-operator.token --tool-policy-file ${museTransport}/muse-operator.tools.json --operator-mode";
+          assert museIngressUnit.serviceConfig.ExecStart == "${musePython} -I -B -m grabowski_transport_ingress --host 127.0.0.1 --port 18193 --selector-file ${museTransport}/operator-routing-selector.json --token-file ${museTransport}/muse-operator.token";
+          assert museGatewayUnit.serviceConfig.ExecStart == "${musePython} -I -B -m grabowski_external_connector_gateway --host 127.0.0.1 --port 18191 --upstream http://127.0.0.1:18193/mcp --connector-id muse-operator --external-token-file ${museExternal}/muse-operator.token --internal-token-file ${museTransport}/muse-operator.token --tool-policy-file ${museTransport}/muse-operator.tools.json --operator-mode";
           assert museGatewayUnit.requires == [ "grabowski-transport-ingress-muse-operator.service" ];
           assert museGatewayUnit.partOf == [ "grabowski-transport-ingress-muse-operator.service" ];
           assert builtins.elem "grabowski-transport-ingress-muse-operator.service" museGatewayUnit.after;
