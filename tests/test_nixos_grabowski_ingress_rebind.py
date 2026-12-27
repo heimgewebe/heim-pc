@@ -42,28 +42,72 @@ class ProductionSourceTests(unittest.TestCase):
         self.assertIn("nixos-integrity-manifest.json", production)
         self.assertIn("systemd.services.grabowski-operator", production)
 
-    def test_native_ingress_overrides_only_existing_unit_command(self):
-        source = (MODULES / "grabowski-production.nix").read_text()
-        block = source.split("  ingressDropIn = principal: {", 1)[1].split(
-            "  # Muse follows", 1
-        )[0]
+    def test_native_primary_ingress_overrides_only_existing_unit_command(self):
+        source = PRODUCTION.read_text()
+        block, end, _ = source.split("  ingressDropIn = principal: {", 1)[1].partition(
+            "\n  };"
+        )
+        self.assertTrue(end, "primary ingress drop-in definition must be closed")
         self.assertIn('overrideStrategy = "asDropin";', block)
         self.assertIn('serviceConfig.ExecStart = [\n      ""', block)
         self.assertNotIn("nativeReleaseRunner", block)
         self.assertIn('"${ingressPython} --host 127.0.0.1 --port ${toString ingressPorts.${principal}}', block)
-        self.assertIn("primary = 18180; maulwurf-x = 18183;", source)
+        self.assertIn("ingressPorts = { primary = 18180; };", source)
         self.assertIn("--token-file ${ingressTransport}/${principal}.token", block)
         self.assertIn("--selector-file ${ingressTransport}/operator-routing-selector.json", block)
         self.assertNotIn("wantedBy", block)
         self.assertNotIn("unitConfig", block)
-        for suffix, principal in (("", "primary"), ("-maulwurf-x", "maulwurf-x")):
-            self.assertIn(
-                f'systemd.user.services."grabowski-transport-ingress{suffix}" =\n'
-                f'      lib.mkIf admit (ingressDropIn "{principal}");',
-                source,
-            )
+        self.assertIn(
+            'systemd.user.services."grabowski-transport-ingress" =\n'
+            '      lib.mkIf admit (ingressDropIn "primary");',
+            source,
+        )
+        self.assertNotIn('ingressDropIn "maulwurf-x"', source)
         candidate = (MODULES / "seagate-primary-candidate.nix").read_text()
         self.assertNotIn("ingressDropIn", candidate)
+
+    def test_native_maulwurf_x_has_complete_inactive_separate_units(self):
+        source = PRODUCTION.read_text()
+        config, end, _ = source.split("  maulwurfXUnitConfig = museUnitConfig // {", 1)[1].partition(
+            "\n  };"
+        )
+        self.assertTrue(end)
+        for condition in (
+            "connectorPython",
+            "require-identity",
+            "require-tool-policy",
+            "${connectorTransport}/maulwurf-x.token",
+            "${connectorTransport}/maulwurf-x.tools.json",
+            "${connectorExternal}/maulwurf-x.token",
+            "ConditionPathIsDirectory = maulwurfXFindings;",
+        ):
+            self.assertIn(condition, config)
+
+        def unit(name):
+            block, end, _ = source.split(
+                f'systemd.user.services."{name}" = lib.mkIf admit {{', 1
+            )[1].partition("\n    };")
+            self.assertTrue(end, f"{name} must be a complete native unit")
+            self.assertIn("wantedBy = [ ];", block)
+            self.assertIn("unitConfig = maulwurfXUnitConfig;", block)
+            self.assertIn("serviceConfig = connectorServiceConfig // {", block)
+            self.assertNotIn('overrideStrategy = "asDropin"', block)
+            return block
+
+        ingress = unit("grabowski-transport-ingress-maulwurf-x")
+        gateway = unit("grabowski-external-connector-maulwurf-x")
+        self.assertIn("--host 127.0.0.1 --port 18183", ingress)
+        self.assertIn("--token-file ${connectorTransport}/maulwurf-x.token", ingress)
+        self.assertNotIn("ReadWritePaths", ingress)
+        self.assertIn("--host 127.0.0.1 --port 18184 --upstream http://127.0.0.1:18183/mcp", gateway)
+        self.assertIn("--connector-id maulwurf-x", gateway)
+        self.assertIn("--external-token-file ${connectorExternal}/maulwurf-x.token", gateway)
+        self.assertIn("--internal-token-file ${connectorTransport}/maulwurf-x.token", gateway)
+        self.assertIn("--tool-policy-file ${connectorTransport}/maulwurf-x.tools.json", gateway)
+        self.assertIn("requires = [ maulwurfXIngress ];", gateway)
+        self.assertIn("partOf = [ maulwurfXIngress ];", gateway)
+        self.assertIn("ReadWritePaths = [ maulwurfXFindings ];", gateway)
+        self.assertNotIn("--operator-mode", gateway)
 
     def test_ingress_launcher_uses_only_generator_or_immutable_fallback(self):
         source = PRODUCTION.read_text()
