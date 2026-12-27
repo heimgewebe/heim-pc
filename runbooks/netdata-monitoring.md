@@ -78,6 +78,17 @@ not as healthy polls. Valid independent readings still advance their
 own episodes/counters, and unavailable thermal readings retain any
 active heat episode. The normal hysteresis band is not a read failure.
 The JSON output includes explicit read_errors.
+The same watcher reads at most 4 KiB from the current smartd attribute
+log for each installed NVMe model. New critical-warning bits and increases
+in media-errors trigger an alarm, including a nonzero first reading.
+The alarm includes the drive alias and current value. It omits serial
+numbers. A missing log after rotation keeps its previous sample for up
+to 75 minutes from the last write. After that, missing or ambiguous
+data counts toward the existing two-poll failure alert. Check the
+`smart` and `read_errors` fields of `heim-pc-netdata watch --dry-run`.
+After replacing a drive, update the model mapping and verify both samples.
+The USB backup drive has no NVMe attribute log and remains outside this check.
+
 Generic NVMe backlog warnings remain visible in snapshots; use await
 and I/O PSI to judge actual contention, not backlog alone.
 

@@ -281,6 +281,62 @@ def advance(state, observed, now):
         state["counters"][key] = value
 
 
+# Read the existing smartd export. Match model names, never /dev/nvme numbers.
+SMART_DIR = Path("/var/log/heim-pc-smartd")
+NVME_MODELS = {"seagate": "Seagate_ZP4000GP304001", "wd": "WD_BLACK_SN850X_2000GB"}
+SMART_MAX_AGE = 75 * 60
+
+
+def smart_sample(model, now):
+    paths = list(SMART_DIR.glob(model + "-*.nvme.csv"))
+    if len(paths) != 1 or paths[0].is_symlink():
+        raise ValueError("unavailable or ambiguous SMART log")
+    with paths[0].open("rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not 0 <= now - info.st_mtime <= SMART_MAX_AGE:
+            raise ValueError("stale SMART log")
+        stream.seek(max(0, info.st_size - 4096))
+        tail = stream.read(4096)
+    if not tail.endswith(b"\n"):
+        raise ValueError("incomplete SMART sample")
+    cells = tail.splitlines()[-1].decode("ascii").strip().rstrip(";").split(";")
+    if len(cells) < 5 or len(cells) % 2 != 1:
+        raise ValueError("invalid SMART columns")
+    attrs = dict(zip((k.strip() for k in cells[1::2]), cells[2::2]))
+    if len(attrs) != len(cells) // 2:
+        raise ValueError("duplicate SMART attribute")
+    warning, media = int(attrs["critical-warning"]), int(attrs["media-errors"])
+    if not 0 <= warning <= 255 or not 0 <= media < 2**128:
+        raise ValueError("invalid SMART counters")
+    return warning, media, info.st_mtime
+
+
+def check_smart(state, now):
+    errors = []
+    for drive, model in NVME_MODELS.items():
+        previous = state.setdefault("smart", {}).setdefault(drive, {})
+        try:
+            warning, media, sampled = smart_sample(model, now / 1e9)
+        except (OSError, ValueError, KeyError, IndexError):
+            # Rotation removes the uncompressed file until smartd next appends.
+            # Keep the last warning and counter across that gap.
+            if not 0 <= now / 1e9 - previous.get("sampled", 0) <= SMART_MAX_AGE:
+                errors.append("smart_unavailable_" + drive)
+            continue
+        for attribute, value, changed in (
+            ("critical_warning", warning, warning & ~previous.get("warning", 0)),
+            ("media_errors", media, media > previous.get("media", 0)),
+        ):
+            if changed:
+                key = "smartd_" + drive + "_" + attribute
+                state["pending"].append({
+                    "key": key, "event": f"{now}:{key}:{value}", "class": "owner_decision",
+                    "fields": {"condition": "native_critical", "alarm": f"{key}_{value}"},
+                })
+        previous.update(warning=warning, media=media, sampled=sampled)
+    return errors
+
+
 def poll(state, now):
     try:
         observed, errors = read_conditions()
@@ -288,6 +344,7 @@ def poll(state, now):
         errors = ["netdata_read:" + type(exc).__name__]
     else:
         advance(state, observed, now)
+    errors.extend(check_smart(state, now))
     if errors:
         state["failures"] += 1
         if state["failures"] == 2:
@@ -323,6 +380,7 @@ def watch(dry_run=False):
         read_errors = poll(state, now)
         if dry_run:
             return {"status": "preview", "active": list(state["active"]),
+                    "smart": state.get("smart", {}),
                     "would_enqueue": state["pending"][:64],
                     "pending_publication_count": len(state["pending"]),
                     "read_failures": state["failures"], "read_errors": read_errors}
