@@ -99,7 +99,8 @@ class ProductionSourceTests(unittest.TestCase):
         self.assertIn("--host 127.0.0.1 --port 18183", ingress)
         self.assertIn("--token-file ${connectorTransport}/maulwurf-x.token", ingress)
         self.assertNotIn("ReadWritePaths", ingress)
-        self.assertIn("--host 127.0.0.1 --port 18184 --upstream http://127.0.0.1:18183/mcp", gateway)
+        self.assertIn("--host 127.0.0.1 --port 18192 --upstream http://127.0.0.1:18183/mcp", gateway)
+        self.assertNotIn("--port 18184", gateway)  # Existing NABU listener.
         self.assertIn("--connector-id maulwurf-x", gateway)
         self.assertIn("--external-token-file ${connectorExternal}/maulwurf-x.token", gateway)
         self.assertIn("--internal-token-file ${connectorTransport}/maulwurf-x.token", gateway)

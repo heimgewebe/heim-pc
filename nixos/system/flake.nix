@@ -1318,7 +1318,7 @@ PY
           assert maulwurfXIngressUnit.unitConfig.ConditionPathIsDirectory == maulwurfXFindings;
           assert maulwurfXGatewayUnit.unitConfig.ConditionPathIsDirectory == maulwurfXFindings;
           assert maulwurfXIngressUnit.serviceConfig.ExecStart == "${musePython} -I -B -m grabowski_transport_ingress --host 127.0.0.1 --port 18183 --selector-file ${museTransport}/operator-routing-selector.json --token-file ${museTransport}/maulwurf-x.token";
-          assert maulwurfXGatewayUnit.serviceConfig.ExecStart == "${musePython} -I -B -m grabowski_external_connector_gateway --host 127.0.0.1 --port 18184 --upstream http://127.0.0.1:18183/mcp --connector-id maulwurf-x --external-token-file ${museExternal}/maulwurf-x.token --internal-token-file ${museTransport}/maulwurf-x.token --tool-policy-file ${museTransport}/maulwurf-x.tools.json";
+          assert maulwurfXGatewayUnit.serviceConfig.ExecStart == "${musePython} -I -B -m grabowski_external_connector_gateway --host 127.0.0.1 --port 18192 --upstream http://127.0.0.1:18183/mcp --connector-id maulwurf-x --external-token-file ${museExternal}/maulwurf-x.token --internal-token-file ${museTransport}/maulwurf-x.token --tool-policy-file ${museTransport}/maulwurf-x.tools.json";
           assert maulwurfXGatewayUnit.requires == [ "grabowski-transport-ingress-maulwurf-x.service" ];
           assert maulwurfXGatewayUnit.partOf == [ "grabowski-transport-ingress-maulwurf-x.service" ];
           assert builtins.elem "grabowski-transport-ingress-maulwurf-x.service" maulwurfXGatewayUnit.after;

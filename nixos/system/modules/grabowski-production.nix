@@ -781,6 +781,7 @@ in
     # Maulwurf-X is a separate, read-only operator principal plus the bounded
     # gateway-local proposal sink. Install immutable unit fragments, but do not
     # enable/start them or provision credentials or a network route.
+    # NABU owns 18184; reserve the separate Maulwurf-X gateway at 18192.
     systemd.user.services."grabowski-transport-ingress-maulwurf-x" = lib.mkIf admit {
       description = "Grabowski signed transport ingress for Maulwurf-X";
       after = [ "network.target" ];
@@ -798,7 +799,7 @@ in
       wantedBy = [ ];
       unitConfig = maulwurfXUnitConfig;
       serviceConfig = connectorServiceConfig // {
-        ExecStart = "${connectorPython} -I -B -m grabowski_external_connector_gateway --host 127.0.0.1 --port 18184 --upstream http://127.0.0.1:18183/mcp --connector-id maulwurf-x --external-token-file ${connectorExternal}/maulwurf-x.token --internal-token-file ${connectorTransport}/maulwurf-x.token --tool-policy-file ${connectorTransport}/maulwurf-x.tools.json";
+        ExecStart = "${connectorPython} -I -B -m grabowski_external_connector_gateway --host 127.0.0.1 --port 18192 --upstream http://127.0.0.1:18183/mcp --connector-id maulwurf-x --external-token-file ${connectorExternal}/maulwurf-x.token --internal-token-file ${connectorTransport}/maulwurf-x.token --tool-policy-file ${connectorTransport}/maulwurf-x.tools.json";
         ReadWritePaths = [ maulwurfXFindings ];
       };
     };
