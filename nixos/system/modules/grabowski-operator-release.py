@@ -955,7 +955,14 @@ def main() -> int:
     elif mode in {"hold", "unhold"} and not args:
         print(json.dumps(set_restart_hold(mode == "hold"), sort_keys=True))
     elif mode in {"update", "update-auto", "rollback"} and not args:
-        print(json.dumps(activate(config, mode), sort_keys=True))
+        result = activate(config, mode)
+        print(json.dumps(result, sort_keys=True))
+        # The root oneshot must not commit a successful task identity
+        # for a skipped trial. Unlike the periodic dispatcher it does not
+        # accept EX_TEMPFAIL as success. The existing failed-task path
+        # can therefore converge after the owner lifts the hold.
+        if result["status"] == "restart_held":
+            return 75
     elif mode == "cleanup" and not args:
         cleanup(config)
     else:

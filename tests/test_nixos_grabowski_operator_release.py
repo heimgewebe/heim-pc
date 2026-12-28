@@ -87,6 +87,32 @@ class NativeReleaseTests(unittest.TestCase):
             prepare.assert_not_called()
             execute.assert_not_called()
 
+    def test_root_cli_distinguishes_skipped_from_completed_trial(self):
+        # systemctl start waits for this oneshot. Returning 0 for a veto
+        # would record a completed release task for the pending package.
+        with tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
+            store = Path(temp).resolve()
+            recipe = store / "recipe"
+            recipe.mkdir()
+            config = store / "config"
+            config.write_text(json.dumps({"recipe": str(recipe)}))
+            stack.enter_context(patch.object(release, "STORE", store))
+            stack.enter_context(patch.object(release, "trusted_regular", return_value=config.read_bytes()))
+            stack.enter_context(patch.object(release, "trusted_directory"))
+            stack.enter_context(patch.object(release.os, "geteuid", return_value=0))
+            stack.enter_context(patch.object(sys, "path", list(sys.path)))
+            stack.enter_context(patch("builtins.print"))
+            activate = stack.enter_context(patch.object(release, "activate"))
+            for mode in ("update-auto", "update", "rollback"):
+                with self.subTest(mode=mode), patch.object(sys, "argv", ["release", str(config), mode]):
+                    activate.return_value = {"status": "restart_held"}
+                    self.assertEqual(release.main(), 75)
+                    activate.return_value = {"status": "activated"}
+                    self.assertEqual(release.main(), 0)
+            with patch.object(sys, "argv", ["release", str(config), "hold"]), \
+                    patch.object(release, "set_restart_hold", return_value={"status": "restart_held"}):
+                self.assertEqual(release.main(), 0)
+
     def test_queued_job_rechecks_under_lock_before_any_trial_effect(self):
         for mode in ("update-auto", "update", "rollback"):
             with self.subTest(mode=mode), ExitStack() as stack:
