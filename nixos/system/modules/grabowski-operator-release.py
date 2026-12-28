@@ -24,6 +24,7 @@ import time
 from contextlib import ExitStack, contextmanager
 
 PROFILE = Path("/nix/var/nix/profiles/grabowski-operator")
+RESTART_HOLD = Path("/run/grabowski-operator-restart.hold")
 TRIAL = Path("/run/systemd/system/grabowski-operator.service.d/99-native-release-trial.conf")
 TRIAL_GC_ROOT = Path("/run/grabowski-native-release-candidate")
 LOCK = Path("/run/lock/heim-pc-nixos-activation.lock")
@@ -649,7 +650,39 @@ def trial_action(config: dict) -> str:
     raise RuntimeError("operator deliberately stopped or changing state; no application trial")
 
 
+def restart_held() -> bool:
+    # Only a missing entry means free. A broken symlink, permission error
+    # or malformed guard must never silently enable a restart.
+    try:
+        info = RESTART_HOLD.lstat()
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o700:
+        raise ValueError("unsafe application restart hold")
+    return True
+
+
+def set_restart_hold(hold: bool) -> dict:
+    # Root-only @hold before advancing main. @unhold removes the veto,
+    # never activates. /run bounds it to this boot. Never acknowledge
+    # while an activation owns the lock or interrupted cleanup is pending.
+    with activation_lock():
+        if trial_pending():
+            raise RuntimeError("application trial requires reconciliation")
+        if restart_held() != hold:
+            if hold:
+                RESTART_HOLD.mkdir(mode=0o700)
+            else:
+                RESTART_HOLD.rmdir()
+        if restart_held() != hold:
+            raise RuntimeError("application restart hold changed")
+        return {"status": "restart_held" if hold else "restart_hold_removed",
+                "system_generation_changed": False}
+
+
 def activate(config: dict, mode: str) -> dict:
+    if restart_held():
+        return {"status": "restart_held", "system_generation_changed": False}
     automatic = mode == "update-auto"
     if automatic:
         mode = "update"
@@ -665,6 +698,9 @@ def activate(config: dict, mode: str) -> dict:
         return {"status": "rollback_held", "system_generation_changed": False}
     candidate = expected_package(config) if mode == "update" else None
     with activation_lock() as lock_fd:
+        # A hold can win while an earlier job prepares its candidate.
+        if restart_held():
+            return {"status": "restart_held", "system_generation_changed": False}
         if system_state(config) not in {"running", "degraded"}:
             raise RuntimeError("application trial requires a running system manager")
         if application_system() != system:
@@ -858,6 +894,9 @@ def active_command(config: dict, operation: str) -> None:
             print("native release trial pending; MCP work deferred", file=sys.stderr)
             raise SystemExit(75)
         assert_serving(config, package)
+    if operation == "app-release" and restart_held():
+        print("application restart held; automatic release deferred", file=sys.stderr)
+        raise SystemExit(75)
     if operation == "app-release" and rollback_held(profile_state()):
         print("native application rollback held; automatic release deferred", file=sys.stderr)
         raise SystemExit(75)
@@ -913,8 +952,17 @@ def main() -> int:
         raise PermissionError("native profile selection requires root")
     if mode == "generator" and len(args) == 3:
         generator(config, Path(args[0]))
+    elif mode in {"hold", "unhold"} and not args:
+        print(json.dumps(set_restart_hold(mode == "hold"), sort_keys=True))
     elif mode in {"update", "update-auto", "rollback"} and not args:
-        print(json.dumps(activate(config, mode), sort_keys=True))
+        result = activate(config, mode)
+        print(json.dumps(result, sort_keys=True))
+        # The root oneshot must not commit a successful task identity
+        # for a skipped trial. Unlike the periodic dispatcher it does not
+        # accept EX_TEMPFAIL as success. The existing failed-task path
+        # can therefore converge after the owner lifts the hold.
+        if result["status"] == "restart_held":
+            return 75
     elif mode == "cleanup" and not args:
         cleanup(config)
     else:
