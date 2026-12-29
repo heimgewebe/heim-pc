@@ -250,13 +250,38 @@ async def _call(session, name: str, *, timeout: timedelta) -> dict:
     return value
 
 
+def _completion(status, now):
+    """Reuse the operator's bound native journal evidence across a boot."""
+    finished = latest_completed_backup_unix(now=now)
+    backup = status.get("local_backup") if isinstance(status, dict) else None
+    latest = backup.get("latest_completed_backup") if isinstance(backup, dict) else None
+    if not isinstance(latest, dict):
+        return finished, None
+    end = latest.get("service_exit_unix")
+    invocation = latest.get("backup_invocation_id")
+    snapshot = latest.get("snapshot_id")
+    if (type(end) is not int or not 0 < end <= now + 2
+            or not isinstance(invocation, str) or not re.fullmatch("[0-9a-f]{32}", invocation)
+            or not isinstance(snapshot, str) or not re.fullmatch("[0-9a-f]{8,64}", snapshot)
+            or (finished is not None and finished != end)):
+        raise RuntimeError("inconsistent native backup binding")
+    return end, (invocation, snapshot)
+
+
+def _same_backup(status, finished, binding, snapshot):
+    end, current = _completion(status, int(time.time()))
+    return (end == finished and (binding is None or
+            (current == binding and binding[1][:8] == snapshot)))
+
+
 def _new_backup_proven(status: dict, *, now: int) -> bool:
     """Accept another worker's proof only after complete canonical readback."""
     if not isinstance(status, dict):
         return False
-    finished = latest_completed_backup_unix(now=now)
+    finished, binding = _completion(status, now)
     canonical = status.get("server_recovery")
     if (type(finished) is not int or not isinstance(canonical, dict)
+            or (binding is not None and binding[1][:8] != canonical.get("snapshot_id"))
             or type(canonical.get("generated_at_unix")) is not int
             or canonical["generated_at_unix"] < finished
             or not isinstance(status.get("checks"), dict)
@@ -351,13 +376,13 @@ def _root_binding(finished):
     return hashlib.sha256(raw).hexdigest(), snapshot[:8]
 
 
-def _confirmed(status, digest, snapshot, finished):
+def _confirmed(status, digest, snapshot, finished, binding=None):
     canonical = status.get("server_recovery") or {}
     source = status.get("server_recovery_source") or {}
     checks = status.get("checks") or {}
     return (
         _new_backup_proven(status, now=int(time.time()))
-        and latest_completed_backup_unix(now=int(time.time())) == finished
+        and _same_backup(status, finished, binding, snapshot)
         and set(PREREQUISITE_CHECKS).union({
             "audit_chain", "deployment_provenance", "local_backup_fresh",
             "server_recovery_fresh", "server_recovery_source_current",
@@ -397,7 +422,7 @@ async def _observe_ready(deadline):
             await asyncio.sleep(_remaining_timeout(deadline, timedelta(seconds=5)).total_seconds())
 
 
-async def _resume(deadline, finished):
+async def _resume(deadline, finished, binding=None):
     if type(finished) is not int:
         raise RuntimeError("original backup is unknown")
     while True:
@@ -412,9 +437,9 @@ async def _resume(deadline, finished):
         await asyncio.sleep(15)
     digest, snapshot = _root_binding(finished)
     async with _observe_ready(deadline) as (session, invocation, status):
-        if not _confirmed(status, digest, snapshot, finished):
+        if not _confirmed(status, digest, snapshot, finished, binding):
             if (status.get("resume_root_sha256_supported") is not True
-                    or latest_completed_backup_unix(now=int(time.time())) != finished
+                    or not _same_backup(status, finished, binding, snapshot)
                     or any(status["checks"].get(k) is not True for k in PREREQUISITE_CHECKS)):
                 raise RuntimeError("proof-only continuation unavailable")
             proof = await _call_verified_recovery_probe(
@@ -425,7 +450,7 @@ async def _resume(deadline, finished):
                     or proof["root_proof"].get("mode") != "reuse"):
                 raise RuntimeError("unexpected recovery continuation result")
             status = await _status(session, deadline)
-            if not _confirmed(status, digest, snapshot, finished):
+            if not _confirmed(status, digest, snapshot, finished, binding):
                 raise RuntimeError("continued recovery readback mismatch")
         print(json.dumps({"status": "verified_after_reconnect", "snapshot_id": snapshot,
                           "root_proof_sha256": digest, "checks": len(status["checks"])}), flush=True)
@@ -490,7 +515,7 @@ async def _refresh(deadline):
                 timeout=_remaining_timeout(deadline, STATUS_TIMEOUT)
             )
             now = int(time.time())
-            finished = latest_completed_backup_unix(now=now)
+            finished, binding = _completion(before, now)
             decision = decide(
                 before, now=now,
                 latest_backup_finished_unix=finished,
@@ -542,7 +567,7 @@ async def _refresh(deadline):
         # Allow PID 1 to finish the handoff before opening a fresh session.
         await asyncio.sleep(5)
         try:
-            await _resume(deadline, finished)
+            await _resume(deadline, finished, binding)
         except Exception as resume_error:
             _failure(resume_error, "resume")
             raise

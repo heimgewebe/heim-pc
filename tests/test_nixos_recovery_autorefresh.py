@@ -571,6 +571,50 @@ class ContinuationTests(unittest.IsolatedAsyncioTestCase):
         for _, call, _ in self.session.calls:
             self.assertEqual(call["parameters"]["target_arguments"], {"resume_root_sha256": "b"*64})
 
+    def prior_boot(self):
+        refresh.latest_completed_backup_unix.return_value = None
+        for status in (self.before, self.after):
+            status["local_backup"]["latest_completed_backup"] = dict(
+                service_exit_unix=NOW - 100, backup_invocation_id="c"*32, snapshot_id="deadbeef")
+        return refresh._completion(self.before, NOW)
+
+    async def test_prior_boot_reconnect_only_reuses_verified_root(self):
+        self.prior_boot()
+        await self.test_lost_reply_reconnects_and_only_reuses_after_completion()
+
+    async def test_prior_boot_requires_unchanged_identity(self):
+        for change in (dict(backup_invocation_id="e"*32), dict(snapshot_id="feedbeef"),
+                       dict(service_exit_unix=NOW-99), dict(service_exit_unix=True),
+                       dict(backup_invocation_id=None), dict(snapshot_id="")):
+            end, binding = self.prior_boot()
+            self.before["local_backup"]["latest_completed_backup"].update(change)
+            refresh._status.side_effect = [self.before]
+            with self.assertRaises(RuntimeError):
+                await refresh._resume(self.deadline, end, binding)
+        end, binding = self.prior_boot()
+        self.before["local_backup"].clear()
+        refresh._status.side_effect = [self.before]
+        with self.assertRaises(RuntimeError):
+            await refresh._resume(self.deadline, end, binding)
+        self.assertFalse(self.session.calls)
+
+    async def test_prior_boot_rejects_wrong_root_and_new_native_run(self):
+        end, binding = self.prior_boot()
+        refresh._root_binding.return_value = ("b"*64, "feedbeef")
+        with self.assertRaises(RuntimeError):
+            await refresh._resume(self.deadline, end, binding)
+        refresh.latest_completed_backup_unix.return_value = NOW - 90
+        with self.assertRaises(RuntimeError):
+            refresh._completion(self.before, NOW)
+        self.assertFalse(self.session.calls)
+
+    async def test_prior_boot_checks_binding_after_reuse(self):
+        end, binding = self.prior_boot()
+        self.after["local_backup"]["latest_completed_backup"]["backup_invocation_id"] = "e"*32
+        with self.assertRaisesRegex(RuntimeError, "readback mismatch"):
+            await refresh._resume(self.deadline, end, binding)
+        self.assertEqual(len(self.session.calls), 2)
+
     async def test_published_proof_after_timeout_only_reads(self):
         refresh._status.side_effect = [self.after]
         await refresh._resume(self.deadline, NOW - 100)
