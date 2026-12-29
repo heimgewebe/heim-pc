@@ -10,19 +10,23 @@ let
     inherit lib pkgs;
     packageOnly = true;
   };
-  # Verified byte equality of the three ABI inputs between 8b0da12f and
-  # 79627317 (PR #612 evidence, task 22aec48d4f794362a887963a):
-  # config/runtime-entrypoint.json:
-  #   dadc962e1a1c578d085ed311ec714515a8eceea7bbed41902e018c0634390aac
-  # requirements/runtime.lock.txt:
-  #   264e747ad05a536e9ca7639c6cba5a45636b93df0fe3153b4ae040ec14d456e3
-  # src/grabowski_runtime_contract.py:
+  # Deliberate system ABI update (grabowski #2163).
+  # The native application path refuses lock changes by design, so this
+  # reviewed packaging update carries them:
+  # requirements/runtime.lock.txt (filelock 3.32.7, PyYAML 6.0.5):
+  #   The reviewed lock identity is bound by expectedLockSha256 below.
+  # config/runtime-entrypoint.json (additive internal modules only, already
+  # serving through the native application profile since 47a97f49):
+  #   dadc962e1a1c578d085ed311ec714515a8eceea7bbed41902e018c0634390aac ->
+  #   f95122db159bb0f6889fa1747bf4f60d85d74953b8e412099672dc67e73679cb
+  # src/grabowski_runtime_contract.py: unchanged
   #   4cb67d1706d4f3e5de693762439c68137cdef0a7b256a1d093598c6deb2a2715
+  # An application profile with the old lock is incompatible with this base
+  # and falls back to the system operator until the next app release.
   # The integrity manifest hashes actual entrypoint bytes, not this label.
-  # The older Approved45 ABI (contract68f334e7) is NOT equivalent.
-  expectedReleaseId = "79627317-nixos-lock264e747ad05a-contractdadc962e1a1c";
-  expectedRevision = "79627317ab8b97547c531142829af2f422d75758";
-  expectedLockSha256 = "264e747ad05a536e9ca7639c6cba5a45636b93df0fe3153b4ae040ec14d456e3";
+  expectedReleaseId = "d3acfcef-nixos-lock2c465672c7f5-contractf95122db159b";
+  expectedRevision = "d3acfcef5cd3edc54ef89de906773c115cf5dae1";
+  expectedLockSha256 = "2c465672c7f5599f3143967478c69e2d148bf6fa910e46fca58d614786d58a5d";
   # systemd After=grabowski-operator.service waits for process start, not
   # the MCP listener. A GET without MCP session legitimately returns HTTP 406
   # once the handler is ready; do not use curl --fail here.

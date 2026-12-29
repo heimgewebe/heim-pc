@@ -31,6 +31,17 @@ TARBALL_HASH = _pinned_value(_operator_source, "hash")
 
 
 class GrabowskiProductionPackagingTests(unittest.TestCase):
+    def test_full_pin_topology_accepts_production_files(self):
+        # Exercise the native token replacement across all actual pin consumers.
+        # Only archive identity verification is stubbed: no network or new pin.
+        from unittest.mock import patch
+        from scripts import grabowski_source_pin as pin
+
+        files = {path: (ROOT / path).read_text() for path in pin.SITES}
+        old = pin.read_pin(files)
+        with patch.object(pin, "project_pin", return_value=old):
+            self.assertEqual(pin.prepare(files, b"", old.revision, b""), files)
+
     def test_app_release_timer_uses_existing_unprivileged_operator(self):
         production = (MODULES / "grabowski-production.nix").read_text()
         service_marker = 'systemd.services."grabowski-native-app-release-refresh" = lib.mkIf admit {'
@@ -322,12 +333,12 @@ class GrabowskiProductionPackagingTests(unittest.TestCase):
         prod = (MODULES / "grabowski-production.nix").read_text()
         flake = (ROOT / "nixos/system/flake.nix").read_text()
         release_id = RELEASE
-        lock_sha256 = "264e747ad05a536e9ca7639c6cba5a45636b93df0fe3153b4ae040ec14d456e3"
+        lock_sha256 = "2c465672c7f5599f3143967478c69e2d148bf6fa910e46fca58d614786d58a5d"
         self.assertIn('releaseId = "' + release_id + '";', op)
         self.assertIn('releaseId = "' + release_id + '";', broker)
         self.assertIn('lockSha256 = "' + lock_sha256 + '";', op)
         self.assertIn('lockSha256 = "' + lock_sha256 + '";', broker)
-        self.assertIn('sha256-y/6EMxK7jFHXSJzI4xWre15WY4VOyeP+C33SQPjNESg=', op)
+        self.assertIn('sha256-vYLG1A9MJp6ubSxx3JA8UsaRfhf0TEQHE8vtG54p/G8=', op)
         self.assertNotIn("pkgs.lib.fakeHash", op)
         self.assertIn("--require-hashes --only-binary=:all:", op)
         self.assertIn("--no-index --no-deps --no-compile --no-input", op)
