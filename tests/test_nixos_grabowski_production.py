@@ -31,6 +31,17 @@ TARBALL_HASH = _pinned_value(_operator_source, "hash")
 
 
 class GrabowskiProductionPackagingTests(unittest.TestCase):
+    def test_full_pin_topology_accepts_production_files(self):
+        # Exercise the native token replacement across all actual pin consumers.
+        # Only archive identity verification is stubbed: no network or new pin.
+        from unittest.mock import patch
+        from scripts import grabowski_source_pin as pin
+
+        files = {path: (ROOT / path).read_text() for path in pin.SITES}
+        old = pin.read_pin(files)
+        with patch.object(pin, "project_pin", return_value=old):
+            self.assertEqual(pin.prepare(files, b"", old.revision, b""), files)
+
     def test_app_release_timer_uses_existing_unprivileged_operator(self):
         production = (MODULES / "grabowski-production.nix").read_text()
         service_marker = 'systemd.services."grabowski-native-app-release-refresh" = lib.mkIf admit {'

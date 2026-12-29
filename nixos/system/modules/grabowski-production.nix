@@ -10,12 +10,11 @@ let
     inherit lib pkgs;
     packageOnly = true;
   };
-  # Deliberate system ABI update 79627317 -> d3acfcef (grabowski #2163).
+  # Deliberate system ABI update (grabowski #2163).
   # The native application path refuses lock changes by design, so this
   # reviewed packaging update carries them:
   # requirements/runtime.lock.txt (filelock 3.32.7, PyYAML 6.0.5):
-  #   264e747ad05a536e9ca7639c6cba5a45636b93df0fe3153b4ae040ec14d456e3 ->
-  #   2c465672c7f5599f3143967478c69e2d148bf6fa910e46fca58d614786d58a5d
+  #   The reviewed lock identity is bound by expectedLockSha256 below.
   # config/runtime-entrypoint.json (additive internal modules only, already
   # serving through the native application profile since 47a97f49):
   #   dadc962e1a1c578d085ed311ec714515a8eceea7bbed41902e018c0634390aac ->
