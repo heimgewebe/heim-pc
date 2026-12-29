@@ -6,7 +6,7 @@ let
     lib = pkgs.lib;
     packageOnly = true;
   };
-  revision = "79627317-nixos-lock264e747ad05a-contractdadc962e1a1c";
+  revision = "d3acfcef-nixos-lock2c465672c7f5-contractf95122db159b";
 
   # Isolated VM only: one harmless fixed command, never a production allowlist.
   benignResponse = builtins.toJSON {

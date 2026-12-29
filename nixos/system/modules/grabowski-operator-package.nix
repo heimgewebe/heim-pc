@@ -2,12 +2,12 @@
 let
   # Identical Git source as the already built canonical Rootbroker package.
   # Every dependency must also match the hashed upstream runtime.lock.txt.
-  sourceRevision = "79627317ab8b97547c531142829af2f422d75758";
-  releaseId = "79627317-nixos-lock264e747ad05a-contractdadc962e1a1c";
-  lockSha256 = "264e747ad05a536e9ca7639c6cba5a45636b93df0fe3153b4ae040ec14d456e3";
+  sourceRevision = "d3acfcef5cd3edc54ef89de906773c115cf5dae1";
+  releaseId = "d3acfcef-nixos-lock2c465672c7f5-contractf95122db159b";
+  lockSha256 = "2c465672c7f5599f3143967478c69e2d148bf6fa910e46fca58d614786d58a5d";
   sourceArchive = pkgs.fetchurl {
     url = "https://codeload.github.com/heimgewebe/grabowski/tar.gz/${sourceRevision}";
-    hash = "sha256-NJjFQtKEs9jOA2sKsqZW/zGReHJtVsnlFClWzf8lMIs=";
+    hash = "sha256-gMNPdHTBVDY3pt5YWpLolqkPFKVCOBAVnMy3iaJLNqo=";
   };
   python = pkgs.python312;
   pip = pkgs.python312Packages.pip;
@@ -17,13 +17,13 @@ let
   # occur during the subsequent ordinary, sandboxed operator build.
   wheelhouse = pkgs.stdenvNoCC.mkDerivation {
     pname = "grabowski-locked-runtime-wheels";
-    # The lock and wheel content hash are unchanged; reuse the existing wheelhouse.
-    version = "e0d7edf7";
+    # Lock 2c465672 (grabowski #2163): filelock 3.32.7 and PyYAML 6.0.5.
+    version = "2c465672";
     dontUnpack = true;
     outputHashAlgo = "sha256";
     outputHashMode = "recursive";
     # Hash from actual, individually hash-verified pinned dependency wheelhouse build.
-    outputHash = "sha256-y/6EMxK7jFHXSJzI4xWre15WY4VOyeP+C33SQPjNESg=";
+    outputHash = "sha256-vYLG1A9MJp6ubSxx3JA8UsaRfhf0TEQHE8vtG54p/G8=";
     nativeBuildInputs = [ pkgs.gnutar pkgs.gzip pip pkgs.coreutils ];
     buildCommand = ''
       set -euo pipefail
@@ -41,7 +41,7 @@ let
 in
 pkgs.stdenvNoCC.mkDerivation {
   pname = "grabowski-operator";
-  version = "79627317";
+  version = "d3acfcef";
   dontUnpack = true;
   nativeBuildInputs = [
     pkgs.gnutar pkgs.gzip pkgs.makeWrapper pip pkgs.coreutils
@@ -346,9 +346,9 @@ for package, expected in {
     "opentelemetry-api": "1.45.0",
     "opentelemetry-sdk": "1.45.0",
     "opentelemetry-exporter-otlp-proto-http": "1.45.0",
-    "filelock": "3.32.2",
+    "filelock": "3.32.7",
     "jsonschema": "4.26.0",
-    "PyYAML": "6.0.3",
+    "PyYAML": "6.0.5",
 }.items():
     actual = importlib.metadata.version(package)
     if actual != expected:

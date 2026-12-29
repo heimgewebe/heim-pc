@@ -322,12 +322,12 @@ class GrabowskiProductionPackagingTests(unittest.TestCase):
         prod = (MODULES / "grabowski-production.nix").read_text()
         flake = (ROOT / "nixos/system/flake.nix").read_text()
         release_id = RELEASE
-        lock_sha256 = "264e747ad05a536e9ca7639c6cba5a45636b93df0fe3153b4ae040ec14d456e3"
+        lock_sha256 = "2c465672c7f5599f3143967478c69e2d148bf6fa910e46fca58d614786d58a5d"
         self.assertIn('releaseId = "' + release_id + '";', op)
         self.assertIn('releaseId = "' + release_id + '";', broker)
         self.assertIn('lockSha256 = "' + lock_sha256 + '";', op)
         self.assertIn('lockSha256 = "' + lock_sha256 + '";', broker)
-        self.assertIn('sha256-y/6EMxK7jFHXSJzI4xWre15WY4VOyeP+C33SQPjNESg=', op)
+        self.assertIn('sha256-vYLG1A9MJp6ubSxx3JA8UsaRfhf0TEQHE8vtG54p/G8=', op)
         self.assertNotIn("pkgs.lib.fakeHash", op)
         self.assertIn("--require-hashes --only-binary=:all:", op)
         self.assertIn("--no-index --no-deps --no-compile --no-input", op)
