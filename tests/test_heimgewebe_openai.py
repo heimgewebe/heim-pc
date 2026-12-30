@@ -605,7 +605,9 @@ class AdviceTests(unittest.TestCase):
         record = self.chat_admission()
         with contextlib.redirect_stdout(io.StringIO()) as out:
             self.main(["seat-doctor"])
-        self.assertEqual(json.loads(out.getvalue())["chat_contract"], 1)
+        # A seat which knows only the first contract still finds it.
+        report = json.loads(out.getvalue())
+        self.assertEqual((report["chat_contract"], report["chat_contracts"]), (1, [1, 2]))
         e = self.chat_envelope()
         self.assertEqual(self.seat_run(e, command="seat-chat"),
                          {"status": "completed", "text": "Mal sehen!", "usage": reply["usage"]})
@@ -643,6 +645,55 @@ class AdviceTests(unittest.TestCase):
         e = self.chat_envelope()
         e["admission_id"] = "b"*64
         self.assertEqual(self.seat_run(e, command="seat-chat"), {"error": "admission_refused"})
+        self.assertEqual(sent(), 0)
+
+    def chat_table(self, **change):
+        e = self.chat_envelope()
+        e["public"].update({
+            "players": [{"name": "Ada", "life": 38, "hand": 4, "battlefield": []},
+                        {"name": "Alex", "life": 40, "hand": 2, "battlefield": [
+                            {"name": "Eldrazi Spawn", "count": 2, "pt": "0/1", "tapped": True, "counters": {"+1/+1": 1}}]}],
+            "cards": [{"name": "Eldrazi Spawn", "types": "Token Creature", "keywords": ["Reach"],
+                       "text": "Sacrifice this token: Add {C}."}],
+            "log": [{"turn": 3, "step": "main1", "text": "Alex cast Awakening Zone"}], **change})
+        return e
+
+    def test_public_table_reaches_the_model_without_local_ids(self):
+        sent = self.counting_transport(
+            "    import json\n"
+            "    public = json.loads(body['input'])\n"
+            "    assert set(public)=={'name','turn','step','players','line','messages','cards','log'}\n"
+            "    assert public['log'][0]['text']=='Alex cast Awakening Zone' and public['players'][1]['hand']==2\n"
+            "    assert 'fixture-game' not in body['input'] and 'at' not in public['line']\n"
+            "    assert 'log lists the latest public events' in body['instructions']\n"
+            "    return {'status': 'completed', 'output': [], 'usage': {}}\n")
+        self.chat_admission()
+        self.assertNotEqual(self.seat_run(self.chat_table(), command="seat-chat"), {"error": "request_refused"})
+        self.assertEqual(sent(), 1)
+
+    def test_public_table_refuses_private_malformed_and_oversized_data(self):
+        sent = self.counting_transport()
+        self.chat_admission()
+        [ada, alex] = self.chat_table()["public"]["players"]
+        event, card = {"turn": 3, "text": "x"}, {"name": "Forest"}
+        for change in ({"players": [{**ada, "hand": ["secret card"]}, alex]},
+                       {"players": [{**ada, "library": []}, alex]},
+                       {"players": [{"name": "Ada", "life": 38}]},
+                       {"players": [{**alex, "battlefield": [{"id": "engine-card-7", "name": "Forest"}]}]},
+                       {"players": [{**alex, "battlefield": [{"name": "Forest", "faceDown": True}]}]},
+                       {"players": [{**alex, "battlefield": [{"name": "Forest", "pt": "secret"}]}]},
+                       {"players": [{**alex, "battlefield": [{"name": "Forest", "counters": {"a: b": 1}}]}]},
+                       {"known": []}, {"prompt": {}}, {"log": "text"}, {"log": [event] * 21},
+                       {"log": [{**event, "playerId": "player-1"}]}, {"log": [{**event, "turn": "3"}]},
+                       {"log": [{**event, "text": "a\nb"}]}, {"cards": [card] * 81},
+                       {"cards": [{**card, "flavorText": "lore"}]}, {"cards": [{**card, "text": "password: fixture"}]},
+                       {"cards": [{**card, "text": "token=fixture"}]}, {"log": [{**event, "text": "Access token: fixture"}]},
+                       {"cards": [{**card, "text": "x" * 1900}] * 10}):
+            with self.subTest(change=str(change)[:80]):
+                self.assertEqual(self.seat_run(self.chat_table(**change), command="seat-chat"), {"error": "request_refused"})
+        e = self.chat_table()
+        del e["public"]["cards"]
+        self.assertEqual(self.seat_run(e, command="seat-chat"), {"error": "request_refused"})
         self.assertEqual(sent(), 0)
 
     def test_chat_reply_invalid_is_safe_and_usage_retained(self):
