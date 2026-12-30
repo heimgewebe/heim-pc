@@ -61,6 +61,33 @@ SEAT_INSTRUCTIONS = (
     "Do not include commentary."
 )
 
+# Contract 2 adds the shared decision view: each card face once, cards of hidden
+# zones which the rules let this seat know, and the latest public events. A seat
+# which still runs the first contract keeps working until it is replaced.
+SEAT_CONTRACT = 2
+SEAT_VIEW_INSTRUCTIONS = (
+    "cards describes each card face once: cost, types, keywords and rules text. Every other entry refers "
+    "to it by face, or by name where it has no face; ids lists cards in the same state. "
+    "Such an entry holds the card's current state: pt is its power and toughness now, and "
+    "grantedKeywords come on top of its own keywords. Where a face has printedText, text is what it can "
+    "do now. "
+    "summoningSick stops a creature from attacking and from using {T} abilities, never from blocking. "
+    "known lists cards in hidden zones which you may know. log lists the latest public events, oldest "
+    "first. textOmitted and omitted name what did not fit into this request. "
+    "Before you cast or activate something, check what it would really do now: its effect, its best "
+    "target, whether this is the right moment, and which mana stays for later. "
+    "To proliferate you need counters worth adding to; to counter something you need it on the stack. A "
+    "creature can still be worth its body when its ability would do nothing; decide that on purpose. "
+    "Passing is a normal choice, not a mistake. "
+    "Before you attack, compare each attacker with the creatures which could block it (untappedCreatures "
+    "of the defending player, possibleBlockerIds where given), and think of the attack that comes back "
+    "at you. "
+)
+SEAT_CONTRACTS = {SEAT_INSTRUCTIONS: 1, SEAT_INSTRUCTIONS.replace(
+    "Do not invent IDs", SEAT_VIEW_INSTRUCTIONS + "Do not invent IDs", 1): SEAT_CONTRACT}
+SEAT_CARD_FIELDS = {"name", "face", "cost", "color", "types", "keywords", "text", "printedText", "stationLevels",
+                    "textOmitted"}
+
 # OpenAI documents these as final: a retry cannot restore API access.
 SEAT_EXHAUSTED = {"credit_balance_exhausted", "organization_spend_limit_exceeded",
                   "project_spend_limit_exceeded", "api_key_spend_limit_exceeded",
@@ -138,13 +165,31 @@ def validated_answer_schema(schema, known, depth=0, unused=False):
             validated_answer_schema(entry, known, depth + 1, unused)
 
 
+def validated_decision_view(data):
+    def entries(key, limit=None):
+        value = data.get(key, [])
+        if not isinstance(value, list) or limit is not None and len(value) > limit:
+            raise ValueError("invalid decision view")
+        return value
+
+    if (any(not isinstance(card, dict) or set(card) - SEAT_CARD_FIELDS or not isinstance(card.get("name"), str)
+            for card in entries("cards"))
+            or any(not isinstance(card, dict) or card.get("zone") not in {"hand", "library"}
+                   or not isinstance(card.get("ownerId"), str) for card in entries("known"))
+            or any(not isinstance(event, dict) or set(event) - {"turn", "step", "text"} for event in entries("log", 20))
+            or any(part not in ("log", "recent") for part in entries("omitted"))
+            or not isinstance(data.get("revision", ""), str)):
+        raise ValueError("invalid decision view")
+
+
 def validated_seat_request(raw):
     # The only private context accepted is the existing ManaBrew seat decision
     # shape. The caller must enforce own-seat authorization at the source.
     body = json.loads(raw)
     if set(body) != {"model", "instructions", "input", "store", "max_output_tokens", "tools", "text", "reasoning"}:
         raise ValueError("unexpected seat request fields")
-    if (body["model"] != SEAT_MODEL or body["instructions"] != SEAT_INSTRUCTIONS
+    contract = SEAT_CONTRACTS.get(body["instructions"])
+    if (body["model"] != SEAT_MODEL or contract is None
             or body["reasoning"] != {"effort": SEAT_REASONING_EFFORT}
             or body["store"] is not False or body["tools"] != []
             or type(body["max_output_tokens"]) is not int or body["max_output_tokens"] != 1024
@@ -174,13 +219,17 @@ def validated_seat_request(raw):
                 pending.append(entry)
         elif isinstance(value, list):
             pending.extend(value)
-    if (set(data) - {"recent", "rejected"} != {"game", "seat", "hand", "view", "prompt"}
+    required, optional = {"game", "seat", "hand", "view", "prompt"}, {"recent", "rejected"}
+    if contract == 2:
+        required, optional = required | {"cards"}, optional | {"revision", "known", "log", "omitted"}
+    if (set(data) - optional != required
             or not isinstance(data["game"], str) or not data["game"]
             or not isinstance(data["seat"], str) or not data["seat"]
             or not isinstance(data["hand"], list)
             or not isinstance(data["view"]["players"], list)
             or not isinstance(data["view"]["stack"], list)):
         raise ValueError("invalid seat context")
+    validated_decision_view(data)
     # The seat's own last answers of this turn, and why its previous answer to
     # this prompt was refused locally. Both were scanned with the rest above.
     recent = data.get("recent", [])
@@ -193,6 +242,8 @@ def validated_seat_request(raw):
         raise ValueError("invalid refusal")
     allowed_view = {"turn", "step", "activePlayerId", "priorityPlayerId", "monarchId",
                     "initiativeHolderId", "dayTime", "blocks", "stack", "players"}
+    if contract == 2:
+        allowed_view.add("activePlaneNames")
     if set(data["view"]) - allowed_view:
         raise ValueError("unexpected public view field")
     players = data["view"]["players"]
@@ -517,7 +568,7 @@ def main(args):
             admission = None
         print(json.dumps({"client_verified": True, "billing_probe": False,
                           "route": "nonpaying_personal_no_fallback", "model": SEAT_MODEL,
-                          "reasoning_effort": SEAT_REASONING_EFFORT,
+                          "reasoning_effort": SEAT_REASONING_EFFORT, "seat_contract": SEAT_CONTRACT,
                           "cost_basis": "current_nonpaying_personal_prerequisite",
                           "admission": admission}))
         return 0
