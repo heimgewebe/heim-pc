@@ -174,3 +174,100 @@ class AdviceTests(unittest.TestCase):
             else:
                 self.assertNotEqual(result.returncode, 0)
                 self.assertFalse(result.stdout)
+
+    def seat_body(self):
+        data = {"game": "fixture-game", "seat": "Ada", "hand": [{"name": "Forest"}],
+                "view": {"players": [{"you": True, "id": "Ada"}, {"id": "B"}], "stack": []},
+                "prompt": {"id": "p1", "answer": ["pass"], "input": {}}}
+        return {"model": "gpt-5.4-nano", "instructions": self.main.__globals__["SEAT_INSTRUCTIONS"],
+                "input": json.dumps(data), "store": False, "tools": [], "max_output_tokens": 1024,
+                "text": {"format": {"type": "json_schema", "name": "manabrew_seat_decision", "strict": True,
+                                    "schema": {"type": "object",
+                                               "properties": {"prompt": {"type": "string", "enum": ["p1"]},
+                                                              "answer_json": {"type": "string"}},
+                                               "required": ["prompt", "answer_json"],
+                                               "additionalProperties": False}}}}
+
+    def seat_call(self, body):
+        with patch("sys.stdin", io.StringIO(json.dumps(body))), contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(self.main(["seat-responses"]), 0)
+            return json.loads(out.getvalue())
+
+    def seat_transport(self, effect):
+        # Exact shipping transport boundary without live credential/network.
+        self.client.write_text(
+            "import urllib.error, io\n"
+            "API = 'fixture'\n"
+            "def post(url, body, credential):\n"
+            "    assert url == API and body['store'] is False and 'fixture-game' in body['input']\n"
+            "    assert credential == 'fixture'\n"
+            + effect +
+            "\ndef subscription(prompt): raise AssertionError('no subscription fallback')\n"
+            "def answer(prompt):\n"
+            "    try: return post(API, {'model': 'gpt-5.4-nano'}, 'fixture')\n"
+            "    except urllib.error.HTTPError: return subscription(prompt)\n")
+        self.main.__globals__["CLIENT_HASH"] = hashlib.sha256(self.client.read_bytes()).hexdigest()
+
+    def test_seat_transport_returns_only_wire_contract(self):
+        self.seat_transport("    return {'status': 'completed', 'output': [], 'usage': {'input_tokens': 2}, 'other':'omitted'}\n")
+        self.assertEqual(self.seat_call(self.seat_body()),
+                         {"status": "completed", "output": [], "usage": {"input_tokens": 2}})
+
+    def test_seat_grant_exhaustion_and_ambiguous_failure_never_fallback(self):
+        for effect, code in (
+                ('    raise urllib.error.HTTPError(url,429,\'fixture\',None,io.BytesIO(b\'{"error":{"code":"credit_balance_exhausted"}}\'))\n',
+                 "credit_balance_exhausted"),
+                ("    raise urllib.error.HTTPError(url,429,'fixture',None,io.BytesIO(b'{}'))\n", "provider_unavailable"),
+                ("    raise TimeoutError('secret-not-for-output')\n", "provider_unavailable")):
+            with self.subTest(code=code):
+                self.seat_transport(effect)
+                self.assertEqual(self.seat_call(self.seat_body()), {"error": code})
+
+    def test_seat_private_policy_and_schema_fail_closed(self):
+        self.seat_transport("    raise AssertionError('must never send invalid request')\n")
+        for key, value in (("tools", [{"type": "web_search"}]), ("store", True),
+                           ("model", "different"), ("max_output_tokens", 2048), ("instructions", "different")):
+            body = self.seat_body()
+            body[key] = value
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                self.seat_call(body)
+        body = self.seat_body()
+        data = json.loads(body["input"])
+        data["view"]["players"][1]["hand"] = ["foreign"]
+        body["input"] = json.dumps(data)
+        with self.assertRaises(ValueError):
+            self.seat_call(body)
+        data = json.loads(self.config.read_text())
+        data["costPolicy"]["billingVerificationExceptions"].pop("openaiPersonalSeatResponses")
+        self.config.write_text(json.dumps(data))
+        with self.assertRaises(ValueError):
+            self.seat_call(self.seat_body())
+
+    def test_seat_doctor_is_local_and_explicit(self):
+        with patch("subprocess.run") as run, contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(self.main(["seat-doctor"]), 0)
+            report = json.loads(out.getvalue())
+            self.assertEqual(report, {"client_verified": True, "billing_probe": False,
+                                      "route": "provider_grant_only_stop", "model": "gpt-5.4-nano"})
+            run.assert_not_called()
+        self.client.write_text("changed")
+        with self.assertRaises(ValueError):
+            self.main(["seat-doctor"])
+
+    def test_seat_wrong_pinned_model_stops_before_post(self):
+        self.seat_transport("    raise AssertionError('must never send wrong model')\n")
+        self.client.write_text(self.client.read_text().replace("gpt-5.4-nano", "wrong"))
+        self.main.__globals__["CLIENT_HASH"] = hashlib.sha256(self.client.read_bytes()).hexdigest()
+        self.assertEqual(self.seat_call(self.seat_body()), {"error": "provider_unavailable"})
+
+    def test_native_token_cards_not_confused_with_credentials(self):
+        self.seat_transport("    return {'status': 'completed', 'output': [], 'usage': {}}\n")
+        body = self.seat_body()
+        data = json.loads(body["input"])
+        data["view"]["players"][1]["battlefield"] = [{"name": "Banana", "token": True}]
+        body["input"] = json.dumps(data)
+        self.assertEqual(self.seat_call(body)["status"], "completed")
+        data["view"]["players"][1]["battlefield"][0]["token"] = "fixture-secret"
+        body["input"] = json.dumps(data)
+        with self.assertRaises(ValueError):
+            self.seat_call(body)
