@@ -226,7 +226,9 @@ class AdviceTests(unittest.TestCase):
             "import urllib.error, io\n"
             "API = 'fixture'\n"
             "def post(url, body, credential):\n"
-            "    assert url == API and body['store'] is False and body['model'] == 'gpt-6-luna' and body['reasoning'] == {'effort': 'none'} and 'fixture-game' in body['input']\n"
+            "    assert url == API and body['store'] is False and body['model'] == 'gpt-6-luna' and body['reasoning'] == {'effort': 'none'}\n"
+            "    if body['text']['format']['name']=='manabrew_table_chat': assert 'fixture-game' not in body['input'] and body['tools']==[]\n"
+            "    else: assert 'fixture-game' in body['input']\n"
             "    assert credential == 'fixture'\n"
             + effect +
             "\ndef subscription(prompt): raise AssertionError('no subscription fallback')\n"
@@ -575,6 +577,137 @@ class AdviceTests(unittest.TestCase):
         self.assertEqual(self.seat_run(envelope), {"error": "admission_refused"})
         self.assertEqual(sent(), 0)
 
+    def chat_envelope(self, game="fixture-game"):
+        line = {"from": "Alex", "text": "@Ada Was meinst du?", "at": 42}
+        return {"admission_id": self.admission_id(), "game": game, "public": {
+            "name": "Ada", "line": line, "turn": 3, "step": "main1",
+            "players": [{"name": "Ada", "life": 38}, {"name": "Alex", "life": 40}],
+            "messages": [line]}}
+
+    def chat_admission(self):
+        record = self.standing_admission()
+        record.update(max_requests=20, max_requests_per_game=20)
+        self.admission_path.write_text(json.dumps(record))
+        return record
+
+    def test_public_chat_native_route_and_shared_game_budget(self):
+        reply = {"status": "completed", "output": [{"type": "message", "role": "assistant",
+                 "content": [{"type": "output_text", "text": json.dumps({"text": "Mal sehen!"})}]}],
+                 "usage": {"input_tokens": 12, "output_tokens": 4}, "other": "not returned"}
+        sent = self.counting_transport(
+            "    import json\n"
+            "    if body['text']['format']['name']=='manabrew_table_chat':\n"
+            "        assert set(json.loads(body['input']))=={'name','turn','step','players','line','messages'}\n"
+            "        assert 'at' not in json.loads(body['input'])['line']\n"
+            "        assert body['max_output_tokens']==192 and not body['tools']\n"
+            f"        return {reply!r}\n"
+            "    return {'status': 'completed', 'output': [], 'usage': {}}\n")
+        record = self.chat_admission()
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.main(["seat-doctor"])
+        self.assertEqual(json.loads(out.getvalue())["chat_contract"], 1)
+        e = self.chat_envelope()
+        self.assertEqual(self.seat_run(e, command="seat-chat"),
+                         {"status": "completed", "text": "Mal sehen!", "usage": reply["usage"]})
+        self.assertEqual(self.seat_run(e, command="seat-chat")["status"], "completed")
+        self.assertEqual(self.seat_run(e, command="seat-chat"), {"error": "chat_limit"})
+        # Reformatting and new interpreters do not reset the chat cap.
+        self.admission_path.write_text(json.dumps(record, indent=2))
+        self.assertEqual(self.seat_run(e, command="seat-chat"), {"error": "chat_limit"})
+        self.assertEqual(self.seat_call(self.seat_body())["status"], "completed")
+        self.assertEqual(sent(), 3)
+        root = self.home / ".local/state/heimgewebe/openai-seat-attempts"
+        counters = list(root.glob("*.json"))
+        self.assertEqual(len(counters), 1)
+        counter = json.loads(counters[0].read_text())
+        self.assertEqual((counter["total"], counter["chat_attempts"]), (3, 2))
+        # A distinct game has independent limit but the same standing grant.
+        self.assertEqual(self.seat_run(self.chat_envelope("fixture-game-2"), command="seat-chat")["status"], "completed")
+
+    def test_public_chat_rejects_private_fields_wrong_scope_and_unadmitted_calls(self):
+        sent = self.counting_transport()
+        # V1 temporary admission does not permit conversations.
+        self.assertEqual(self.seat_run(self.chat_envelope(), command="seat-chat"), {"error": "admission_refused"})
+        self.chat_admission()
+        for key, value in (("hand", ["secret card"]), ("prompt", {"id": "x"}),
+                           ("name", "Someone else"),
+                           ("players", [{"name": "Alex", "life": 40, "hand": []}]),
+                           ("line", {"from": "Alex", "text": "@Dot not Ada", "at": 1}),
+                           ("line", {"from": "Ada", "text": "@Ada self", "at": 1}),
+                           ("line", {"from": "Alex", "text": "@Ada password: fixture", "at": 1}),
+                           ("messages", [{"from": "Alex", "text": "x"*1001, "at": 1}])):
+            e = self.chat_envelope()
+            e["public"][key] = value
+            with self.subTest(key=key):
+                self.assertEqual(self.seat_run(e, command="seat-chat"), {"error": "request_refused"})
+        e = self.chat_envelope()
+        e["admission_id"] = "b"*64
+        self.assertEqual(self.seat_run(e, command="seat-chat"), {"error": "admission_refused"})
+        self.assertEqual(sent(), 0)
+
+    def test_chat_reply_invalid_is_safe_and_usage_retained(self):
+        validate = self.main.__globals__["public_chat_response"]
+        for value in ({"text": "a"*501}, {"text": "password: fixture"},
+                      {"text": "reply", "tool": "extra"}, {"text": "line\nbreak"}):
+            response = {"status": "completed", "output": [{"type": "message", "role": "assistant",
+                        "content": [{"type": "output_text", "text": json.dumps(value)}]}],
+                        "usage": {"input_tokens": 12}}
+            with self.subTest(value=value):
+                self.assertEqual(validate(response), {"error": "chat_reply_invalid", "usage": {"input_tokens": 12}})
+
+    def test_public_chat_error_envelopes_and_malformed_usage_never_escape(self):
+        validate = self.main.__globals__["public_chat_response"]
+        for malformed in (None, [], ["error"], "error", 42, False):
+            with self.subTest(malformed=malformed):
+                self.assertEqual(validate(malformed), {"error": "chat_reply_invalid", "usage": None})
+        usage = {"input_tokens": 12, "output_tokens": 4, "total_tokens": 16}
+        private = {"output": [{"type": "reasoning", "text": "PRIVATE"}], "reasoning": "PRIVATE",
+                   "usage": {**usage, "private": "PRIVATE"}, "detail": "PRIVATE"}
+        for error in ("credit_balance_exhausted", "provider_transient", "model_unavailable",
+                      "provider_unavailable", "transport_refused"):
+            self.assertEqual(validate({**private, "error": error}), {"error": error, "usage": usage})
+        for error in ({"message": "PRIVATE"}, ["PRIVATE"], "unrecognized PRIVATE", False):
+            self.assertEqual(validate({**private, "error": error}),
+                             {"error": "chat_reply_invalid", "usage": usage})
+        complete = {**private, "error": None, "status": "completed", "output": [
+            {"type": "reasoning", "text": "PRIVATE"},
+            {"type": "message", "role": "assistant", "content": [
+                {"type": "output_text", "text": json.dumps({"text": "Guter Zug!"})}]}]}
+        self.assertEqual(validate(complete), {"status": "completed", "text": "Guter Zug!", "usage": usage})
+        self.assertEqual(validate({**complete, "usage": {"input_tokens": True, "output_tokens": -1,
+                         "total_tokens": "PRIVATE"}}),
+                         {"status": "completed", "text": "Guter Zug!", "usage": None})
+
+    def test_public_chat_malformed_provider_results_keep_counter_and_next_decision(self):
+        sent = self.counting_transport(
+            "    if body['text']['format']['name'] == 'manabrew_table_chat':\n"
+            "        if 'malformed-public' in body['input']: return None\n"
+            "        return {'status': 'incomplete', 'output': [{'type': 'reasoning', 'text': 'PRIVATE'}],"
+            " 'usage': {'input_tokens': 12, 'output_tokens': 4, 'total_tokens': 16, 'private': 'PRIVATE'}}\n"
+            "    return {'status': 'completed', 'output': [], 'usage': {}}\n")
+        self.chat_admission()
+        malformed = self.chat_envelope()
+        # Game IDs never enter the provider body, so select via public text.
+        malformed["public"]["line"]["text"] = "@Ada malformed-public"
+        self.assertEqual(self.seat_run(malformed, command="seat-chat"),
+                         {"error": "provider_unavailable"})
+        self.assertEqual(self.seat_run(self.chat_envelope(), command="seat-chat"),
+                         {"error": "chat_reply_invalid", "usage": {
+                             "input_tokens": 12, "output_tokens": 4, "total_tokens": 16}})
+        self.assertEqual(self.seat_call(self.seat_body())["status"], "completed")
+        self.assertEqual(sent(), 3)
+        root = self.home / ".local/state/heimgewebe/openai-seat-attempts"
+        counters = list(root.glob("*.json"))
+        self.assertEqual(len(counters), 1)
+        counter = json.loads(counters[0].read_text())
+        self.assertEqual((counter["total"], counter["chat_attempts"]), (3, 2))
+
+    def test_native_chat_provider_grant_exhaustion_no_fallback(self):
+        self.seat_transport("    raise urllib.error.HTTPError(url,429,'fixture',None,io.BytesIO(b'{\"error\":{\"code\":\"credit_balance_exhausted\"}}'))\n")
+        self.chat_admission()
+        self.assertEqual(self.seat_run(self.chat_envelope(), command="seat-chat"),
+                         {"error": "credit_balance_exhausted"})
+
     def test_corrupted_counter_fails_closed(self):
         self.seat_transport("    return {'status': 'completed', 'output': [], 'usage': {}}\n")
         body = self.seat_body()
@@ -584,9 +717,9 @@ class AdviceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.seat_call(body)
 
-    def seat_run(self, envelope, entry=None):
+    def seat_run(self, envelope, entry=None, command="seat-responses"):
         # The installed command as the seat adapter calls it.
-        result = subprocess.run([sys.executable, "-I", entry or self.seat_subprocess(), "seat-responses"],
+        result = subprocess.run([sys.executable, "-I", entry or self.seat_subprocess(), command],
                                 input=envelope if isinstance(envelope, str) else json.dumps(envelope),
                                 env={"HOME": str(self.home), "PATH": os.environ["PATH"]},
                                 text=True, capture_output=True, timeout=5)
