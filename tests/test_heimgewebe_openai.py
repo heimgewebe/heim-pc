@@ -1,4 +1,5 @@
 import contextlib
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import io
 import json
@@ -6,6 +7,7 @@ import os
 from pathlib import Path
 import runpy
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -198,7 +200,7 @@ class AdviceTests(unittest.TestCase):
                                                "additionalProperties": False}}}}
 
     def seat_call(self, body):
-        envelope = {"admission_id": hashlib.sha256(self.admission_path.read_bytes()).hexdigest(),
+        envelope = {"admission_id": self.admission_id(),
                     "body": body}
         with patch("sys.stdin", io.StringIO(json.dumps(envelope))), contextlib.redirect_stdout(io.StringIO()) as out:
             self.assertEqual(self.main(["seat-responses"]), 0)
@@ -261,7 +263,7 @@ class AdviceTests(unittest.TestCase):
             self.assertEqual(report, {"client_verified": True, "billing_probe": False,
                                       "route": "nonpaying_personal_no_fallback", "model": "gpt-6-luna",
                                       "reasoning_effort": "none", "cost_basis": "current_nonpaying_personal_prerequisite",
-                                      "admission": {"id": hashlib.sha256(self.admission_path.read_bytes()).hexdigest(),
+                                      "admission": {"id": self.admission_id(),
                                                     "expires_at_unix": self.admission["expires_at_unix"],
                                                     "max_requests": 8, "max_requests_per_game": 8}})
             run.assert_not_called()
@@ -329,3 +331,84 @@ class AdviceTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()) as out:
             self.main(["seat-doctor"])
             self.assertIsNone(json.loads(out.getvalue())["admission"])
+
+    def admission_id(self):
+        record = json.loads(self.admission_path.read_text())
+        canonical = json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+        return hashlib.sha256(canonical).hexdigest()
+
+    def seat_subprocess(self):
+        # Actual new interpreter, isolated HOME and pinned synthetic provider.
+        entry = self.home / "seat-test-entry.py"
+        script = (ROOT / "scripts/heimgewebe_openai.py").read_text()
+        entry.write_text(script.replace(self.installed_hash, self.main.__globals__["CLIENT_HASH"]))
+        return entry
+
+    def test_native_cap_one_survives_restart_and_formatting(self):
+        self.admission["max_requests"] = self.admission["max_requests_per_game"] = 1
+        self.admission_path.write_text(json.dumps(self.admission))
+        calls = self.home / "calls"
+        self.seat_transport(f"    with open({str(calls)!r}, 'a') as log: log.write('sent\\n')\n"
+                            "    raise TimeoutError('synthetic unknown delivery')\n")
+        entry = self.seat_subprocess()
+        original_id = self.admission_id()
+        env = {"HOME": str(self.home), "PATH": os.environ["PATH"]}
+        envelope = json.dumps({"admission_id": original_id, "body": self.seat_body()})
+        first = subprocess.run([sys.executable, "-I", entry, "seat-responses"], input=envelope,
+                               env=env, text=True, capture_output=True, timeout=5, check=True)
+        self.assertEqual(json.loads(first.stdout), {"error": "provider_transient"})
+        # Same factual admission with new formatting must not reset cap.
+        self.admission_path.write_text(json.dumps(self.admission, indent=2, sort_keys=True))
+        self.assertEqual(self.admission_id(), original_id)
+        second = subprocess.run([sys.executable, "-I", entry, "seat-responses"], input=envelope,
+                                env=env, text=True, capture_output=True, timeout=5, check=True)
+        self.assertEqual(json.loads(second.stdout), {"error": "run_limit"})
+        self.assertEqual(calls.read_text(), "sent\n")
+
+    def test_native_cap_one_concurrent_consumers_only_one_post(self):
+        self.admission["max_requests"] = self.admission["max_requests_per_game"] = 1
+        self.admission_path.write_text(json.dumps(self.admission))
+        calls = self.home / "calls"
+        self.seat_transport(f"    with open({str(calls)!r}, 'a') as log: log.write('sent\\n')\n"
+                            "    import time; time.sleep(0.15)\n"
+                            "    return {'status': 'completed', 'output': [], 'usage': {}}\n")
+        entry = self.seat_subprocess()
+        env = {"HOME": str(self.home), "PATH": os.environ["PATH"]}
+        envelope = json.dumps({"admission_id": self.admission_id(), "body": self.seat_body()})
+        def run():
+            result = subprocess.run([sys.executable, "-I", entry, "seat-responses"],
+                                    input=envelope, env=env, text=True, capture_output=True,
+                                    timeout=5, check=True)
+            return json.loads(result.stdout)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            jobs = [pool.submit(run) for _ in range(2)]
+            results = [job.result() for job in jobs]
+        self.assertEqual(sum(r.get("status") == "completed" for r in results), 1)
+        self.assertEqual(sum(r.get("error") == "run_limit" for r in results), 1)
+        self.assertEqual(calls.read_text(), "sent\n")
+
+    def test_native_per_game_and_total_caps_and_no_plan_evidence(self):
+        self.admission.pop("auto_recharge_off")
+        self.admission["no_active_billing_plan"] = True
+        self.admission["source"] = "native_billing_evidence"
+        self.admission["max_requests"] = 2
+        self.admission["max_requests_per_game"] = 1
+        self.admission_path.write_text(json.dumps(self.admission))
+        self.seat_transport("    return {'status': 'completed', 'output': [], 'usage': {}}\n")
+        body = self.seat_body()
+        self.assertEqual(self.seat_call(body)["status"], "completed")
+        self.assertEqual(self.seat_call(body), {"error": "game_limit"})
+        data = json.loads(body["input"])
+        data["game"] = "fixture-game-2"
+        body["input"] = json.dumps(data)
+        self.assertEqual(self.seat_call(body)["status"], "completed")
+        self.assertEqual(self.seat_call(body), {"error": "run_limit"})
+
+    def test_corrupted_counter_fails_closed(self):
+        self.seat_transport("    return {'status': 'completed', 'output': [], 'usage': {}}\n")
+        body = self.seat_body()
+        self.assertEqual(self.seat_call(body)["status"], "completed")
+        state = self.home / ".local/state/heimgewebe/openai-seat-attempts" / (self.admission_id() + ".json")
+        state.write_text("{}")
+        with self.assertRaises(ValueError):
+            self.seat_call(body)

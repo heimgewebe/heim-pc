@@ -9,6 +9,8 @@ import stat
 import sys
 import urllib.error
 import time
+import fcntl
+import tempfile
 
 # Private transport contains host-specific routing IDs. It exports functions
 # only. The installed command is a symlink to this single decision point.
@@ -199,23 +201,115 @@ def seat_admission(home):
     now = int(time.time())
     required = {"schema_version", "source", "evidence_ref", "confirmed_at_unix",
                 "expires_at_unix", "no_purchased_credits", "no_api_payment_method",
-                "auto_recharge_off", "max_requests", "max_requests_per_game"}
-    if (set(record) != required or record["schema_version"] != 1
+                "max_requests", "max_requests_per_game"}
+    # A directly observed missing billing plan is factual evidence that the
+    # payment/recharge surface is unavailable; do NOT label this a direct
+    # observation of a separate auto-recharge switch.
+    recharge_field = set(record) - required
+    if (recharge_field not in ({"auto_recharge_off"}, {"no_active_billing_plan"})
+            or set(record) != required | recharge_field
+            or record[next(iter(recharge_field))] is not True
+            or type(record["schema_version"]) is not int or record["schema_version"] != 1
             or record["source"] not in ("owner_confirmation", "native_billing_evidence")
             or not isinstance(record["evidence_ref"], str) or not record["evidence_ref"]
             or len(record["evidence_ref"]) > 256
             or any(record[key] is not True for key in ("no_purchased_credits",
-                                                       "no_api_payment_method", "auto_recharge_off"))
+                                                       "no_api_payment_method"))
             or any(type(record[key]) is not int for key in ("confirmed_at_unix", "expires_at_unix",
                                                             "max_requests", "max_requests_per_game"))
             or not record["confirmed_at_unix"] <= now < record["expires_at_unix"]
             or record["expires_at_unix"] - record["confirmed_at_unix"] > 12 * 3600
             or not 1 <= record["max_requests_per_game"] <= record["max_requests"] <= 1000):
         raise ValueError("current seat admission required")
-    return {"id": hashlib.sha256(raw).hexdigest(),
+    # Formatting-only edits must not reset an admission's durable run cap.
+    canonical = json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+    return {"id": hashlib.sha256(canonical).hexdigest(),
             "expires_at_unix": record["expires_at_unix"],
             "max_requests": record["max_requests"],
             "max_requests_per_game": record["max_requests_per_game"]}
+
+
+
+def reserve_seat_attempt(home, admission_id, game):
+    """Durably reserve before any provider I/O, including unknown delivery.
+
+    One private counter per short-lived factual admission, not a second
+    task/receipt ledger. Same admission survives fresh CLI processes and
+    races; the provider is deliberately outside the lock. Never refund a
+    reservation, even when the subsequent request times out.
+    """
+    admission = seat_admission(home)
+    if admission["id"] != admission_id:
+        raise ValueError("seat admission changed")
+    root = home / ".local/state/heimgewebe/openai-seat-attempts"
+    if root.resolve() != root:
+        raise ValueError("unsafe seat counter path")
+    root.mkdir(parents=True, mode=0o700, exist_ok=True)
+    info = root.lstat()
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
+            or info.st_mode & 0o077):
+        raise ValueError("unsafe seat counter directory")
+    lock_path = root / (admission_id + ".lock")
+    state_path = root / (admission_id + ".json")
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    with os.fdopen(fd, "rb") as lock:
+        info = os.fstat(lock.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_mode & 0o177):
+            raise ValueError("unsafe seat counter lock")
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        # Recheck the factual record after waiting for any concurrent writer.
+        if seat_admission(home) != admission:
+            raise ValueError("seat admission changed")
+        try:
+            fd = os.open(state_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            counter = {"admission_id": admission_id, "total": 0, "games": {}}
+        else:
+            with os.fdopen(fd, "rb") as src:
+                info = os.fstat(src.fileno())
+                if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                        or info.st_mode & 0o177 or info.st_size > 131072):
+                    raise ValueError("unsafe seat counter")
+                counter = json.loads(src.read(131073))
+            if (not isinstance(counter, dict) or set(counter) != {"admission_id", "total", "games"}
+                    or counter["admission_id"] != admission_id or type(counter["total"]) is not int
+                    or not isinstance(counter["games"], dict)
+                    or any(not re.fullmatch(r"[a-f0-9]{64}", key) or type(count) is not int
+                           or not 1 <= count <= admission["max_requests_per_game"]
+                           for key, count in counter["games"].items())
+                    or counter["total"] != sum(counter["games"].values())
+                    or not 0 <= counter["total"] <= admission["max_requests"]):
+                raise ValueError("invalid seat counter")
+        # No raw game identifier or prompt content is persisted.
+        game_key = hashlib.sha256(game.encode()).hexdigest()
+        count = counter["games"].get(game_key, 0)
+        if counter["total"] >= admission["max_requests"]:
+            return "run_limit"
+        if count >= admission["max_requests_per_game"]:
+            return "game_limit"
+        counter["total"] += 1
+        counter["games"][game_key] = count + 1
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=root,
+                                             prefix="." + admission_id + "-", delete=False) as out:
+                temporary = Path(out.name)
+                json.dump(counter, out, sort_keys=True, separators=(",", ":"))
+                out.flush()
+                os.fsync(out.fileno())
+            os.replace(temporary, state_path)
+            directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+        if int(time.time()) >= admission["expires_at_unix"]:
+            raise ValueError("seat admission expired after reservation")
+    return None
 
 
 def check(home, *, seat=False):
@@ -281,9 +375,8 @@ def main(args):
             raise ValueError("unexpected seat envelope")
         body = validated_seat_request(json.dumps(envelope["body"], ensure_ascii=False))
         source, _ = check(home, seat=True)
-        if seat_admission(home)["id"] != envelope["admission_id"]:
-            raise ValueError("seat admission changed")
-        print(json.dumps(seat_response(source, body)))
+        limit = reserve_seat_attempt(home, envelope["admission_id"], json.loads(body["input"])["game"])
+        print(json.dumps({"error": limit} if limit else seat_response(source, body)))
         return 0
     prompt = sys.stdin.read(16001)
     if not prompt.strip() or len(prompt) > 16000:
