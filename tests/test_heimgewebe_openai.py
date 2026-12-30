@@ -361,6 +361,8 @@ class AdviceTests(unittest.TestCase):
         act = self.form("act", actionId=ids)
         for wrong in ([], [self.form("cancel")], [self.form("act", actionId={"type": "string", "enum": ["foreign"]})],
                       [self.form("act", actionId={"type": "string", "enum": []})],
+                      [self.form("act", actionId={"type": "string"})],
+                      [self.form("act", chosen={"type": "array", "items": {"type": "string"}, "maxItems": 1})],
                       [self.form("act", actionId={**ids, "description": "free text"})],
                       [self.form("act", actionId={"$ref": "#"})], [self.form("act", foreign=ids)],
                       [self.form("act", damage={"type": "integer", "minimum": "0"})],
@@ -374,6 +376,18 @@ class AdviceTests(unittest.TestCase):
         body["text"]["format"]["schema"]["properties"]["answer"]["description"] = "free text"
         with self.assertRaises(ValueError):
             self.seat_call(body)
+        self.seat_transport("    return {'status': 'completed', 'output': [], 'usage': {}}\n")
+        body = self.seat_body()
+        body["text"]["format"]["schema"]["properties"]["answer"] = {"anyOf": [
+            self.form("act", chosen={"type": "array", "items": {"type": "string"}, "minItems": 0, "maxItems": 0})]}
+        self.assertEqual(self.seat_call(body)["status"], "completed")
+        body = self.seat_body()
+        data = json.loads(body["input"])
+        data["prompt"]["input"]["actions"] = [{"id": f"cast-{n}"} for n in range(401)]
+        body["input"] = json.dumps(data)
+        body["text"]["format"]["schema"]["properties"]["answer"] = {"anyOf": [self.form("act", actionId={"type": "string"})]}
+        self.assertEqual(self.seat_call(body)["status"], "completed")
+        self.seat_transport("    raise AssertionError('must never send another schema')\n")
         for forms in (["pass"], [{}], [{"type": 1}]):
             body = self.seat_body()
             data = json.loads(body["input"])

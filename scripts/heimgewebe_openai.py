@@ -108,7 +108,7 @@ def strings_in(value):
             yield from strings_in(entry)
 
 
-def validated_answer_schema(schema, known, depth=0):
+def validated_answer_schema(schema, known, depth=0, unused=False):
     # The schema only selects from the prompt it belongs to. It cannot carry
     # other text, references, descriptions or open objects.
     kind = schema["type"]
@@ -123,15 +123,19 @@ def validated_answer_schema(schema, known, depth=0):
     if "enum" in schema and (not isinstance(schema["enum"], list) or not 0 < len(schema["enum"]) <= 400
                              or any(not isinstance(word, str) or word not in known for word in schema["enum"])):
         raise ValueError("invalid seat answer choice")
+    # Free text is left only where nothing can be chosen, or where the prompt
+    # offers more choices than the provider's enum limits allow.
+    if kind == "string" and "enum" not in schema and not unused and len(known) <= 250:
+        raise ValueError("seat answer choice missing")
     if kind == "array":
-        validated_answer_schema(schema["items"], known, depth + 1)
+        validated_answer_schema(schema["items"], known, depth + 1, unused or schema.get("maxItems") == 0)
     if kind == "object":
         fields = schema["properties"]
         if (schema["additionalProperties"] is not False or schema["required"] != list(fields)
                 or set(fields) - SEAT_ANSWER_FIELDS - known):
             raise ValueError("invalid seat answer object")
         for entry in fields.values():
-            validated_answer_schema(entry, known, depth + 1)
+            validated_answer_schema(entry, known, depth + 1, unused)
 
 
 def validated_seat_request(raw):
