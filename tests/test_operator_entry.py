@@ -229,7 +229,7 @@ class OperatorEntryTests(unittest.TestCase):
         self.assertEqual(cost["unknownBillingState"], "block")
         self.assertEqual(cost["billingVerificationExceptions"], {
             "openaiPersonalResponses": "provider_quota_then_subscription",
-            "openaiPersonalSeatResponses": "provider_grant_only_stop"
+            "openaiPersonalSeatResponses": "nonpaying_personal_no_fallback"
         })
         self.assertFalse(cost["priorBudgetAuthorizationsCarryForward"])
         self.assertTrue(cost["humanAuthorizationRequiredForAnyNonzeroIncrementalCost"])

@@ -21,13 +21,21 @@ SECRET = re.compile(
 
 
 
-SEAT_MODEL = "gpt-5.4-nano"
+# Seat model is qualified independently of the pinned legacy advice model.
+# OpenAI deprecations: gpt-5.4-nano shuts down 2027-04-01; gpt-6-luna
+# is the documented replacement with Responses structured output support.
+LEGACY_ADVICE_MODEL = "gpt-5.4-nano"
+SEAT_MODEL = "gpt-6-luna"
+SEAT_REASONING_EFFORT = "none"
 BASE_EXCEPTION = {"openaiPersonalResponses": "provider_quota_then_subscription"}
 # Separate owner-approved route for a non-paying Personal organization.
-# This is a provider-grant exhaustion stop, not a local billing probe or a
-# guarantee against an external change to the organization billing settings.
+# The provider stops only when all credits are exhausted: promotional credits
+# precede purchased credits. This owner-approved policy assumes zero purchased
+# credits, no API payment method, no automatic recharge and no paid billing.
+# It is not a provider grant-only reservation, billing probe or guarantee
+# against an external change to those conditions.
 # No private context ever passes through subscription/advice fallback.
-SEAT_EXCEPTION = {**BASE_EXCEPTION, "openaiPersonalSeatResponses": "provider_grant_only_stop"}
+SEAT_EXCEPTION = {**BASE_EXCEPTION, "openaiPersonalSeatResponses": "nonpaying_personal_no_fallback"}
 SEAT_INSTRUCTIONS = (
     "You are Ada, a Magic: The Gathering Commander guest player. "
     "Play to win using the mana, cards, and public board supplied in the current seat context. "
@@ -42,9 +50,10 @@ def validated_seat_request(raw):
     # The only private context accepted is the existing ManaBrew seat decision
     # shape. The caller must enforce own-seat authorization at the source.
     body = json.loads(raw)
-    if set(body) != {"model", "instructions", "input", "store", "max_output_tokens", "tools", "text"}:
+    if set(body) != {"model", "instructions", "input", "store", "max_output_tokens", "tools", "text", "reasoning"}:
         raise ValueError("unexpected seat request fields")
     if (body["model"] != SEAT_MODEL or body["instructions"] != SEAT_INSTRUCTIONS
+            or body["reasoning"] != {"effort": SEAT_REASONING_EFFORT}
             or body["store"] is not False or body["tools"] != []
             or type(body["max_output_tokens"]) is not int or body["max_output_tokens"] != 1024
             or not isinstance(body["input"], str) or len(body["input"].encode()) > 65536
@@ -55,14 +64,19 @@ def validated_seat_request(raw):
     # serialized JSON would reject every token on the battlefield as a secret.
     # Inspect leaf strings, and reject credential-like key names except that
     # exact native boolean convention.
+    # "Sacrifice this token: Add ..." is normal Magic rules text. Generic
+    # credential-like assignments remain blocked through structural keys,
+    # unmistakable key patterns and token assignments at a field boundary.
+    seat_secret = re.compile(SECRET.pattern.replace("|token)", ")"), SECRET.flags)
+    token_assignment = re.compile(r"(?:^|[{\x22])(?:token|(?:access|refresh|auth|bearer)[_ -]?token)\s*[\x22\x27]?\s*[:=]\s*\S", re.I | re.M)
     pending = [data]
     while pending:
         value = pending.pop()
-        if isinstance(value, str) and SECRET.search(value):
+        if isinstance(value, str) and (seat_secret.search(value) or token_assignment.search(value)):
             raise ValueError("sensitive seat input")
         if isinstance(value, dict):
             for key, entry in value.items():
-                if re.fullmatch(r"password|passwd|secret|api[_-]?key|token", key, re.I):
+                if re.fullmatch(r"password|passwd|secret|api[_-]?key|token|(?:access|refresh|auth|bearer)[_ -]?token", key, re.I):
                     if not (key == "token" and type(entry) is bool):
                         raise ValueError("sensitive seat field")
                 pending.append(entry)
@@ -75,11 +89,17 @@ def validated_seat_request(raw):
             or not isinstance(data["view"]["players"], list)
             or not isinstance(data["view"]["stack"], list)):
         raise ValueError("invalid seat context")
+    allowed_view = {"turn", "step", "activePlayerId", "priorityPlayerId", "monarchId",
+                    "initiativeHolderId", "dayTime", "blocks", "stack", "players"}
+    if set(data["view"]) - allowed_view:
+        raise ValueError("unexpected public view field")
     players = data["view"]["players"]
     if (sum(p.get("you") is True and p.get("id") == data["seat"] for p in players) != 1
             or any("hand" in p or "library" in p for p in players)):
         raise ValueError("foreign private data")
     prompt = data["prompt"]
+    if set(prompt) - {"id", "type", "source", "sourceAbilityText", "input", "names", "answer", "canRemember"}:
+        raise ValueError("unexpected prompt field")
     if (not isinstance(prompt["id"], str) or not prompt["id"]
             or not isinstance(prompt["answer"], list) or not prompt["answer"]
             or not isinstance(prompt["input"], dict)):
@@ -116,7 +136,7 @@ def seat_response(source, body):
 
     def post(url, legacy_payload, credential):
         nonlocal called
-        if called or url != client["API"] or legacy_payload.get("model") != SEAT_MODEL:
+        if called or url != client["API"] or legacy_payload.get("model") != LEGACY_ADVICE_MODEL:
             raise SeatResponse({"error": "provider_unavailable"})
         called = True
         try:
@@ -198,7 +218,9 @@ def main(args):
     if args == ["seat-doctor"]:
         check(home, seat=True)
         print(json.dumps({"client_verified": True, "billing_probe": False,
-                          "route": "provider_grant_only_stop", "model": SEAT_MODEL}))
+                          "route": "nonpaying_personal_no_fallback", "model": SEAT_MODEL,
+                          "reasoning_effort": SEAT_REASONING_EFFORT,
+                          "cost_basis": "owner_confirmed_nonpaying_personal"}))
         return 0
     if args == ["seat-responses"]:
         raw = sys.stdin.read(131073)

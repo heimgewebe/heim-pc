@@ -179,7 +179,7 @@ class AdviceTests(unittest.TestCase):
         data = {"game": "fixture-game", "seat": "Ada", "hand": [{"name": "Forest"}],
                 "view": {"players": [{"you": True, "id": "Ada"}, {"id": "B"}], "stack": []},
                 "prompt": {"id": "p1", "answer": ["pass"], "input": {}}}
-        return {"model": "gpt-5.4-nano", "instructions": self.main.__globals__["SEAT_INSTRUCTIONS"],
+        return {"model": "gpt-6-luna", "reasoning": {"effort": "none"}, "instructions": self.main.__globals__["SEAT_INSTRUCTIONS"],
                 "input": json.dumps(data), "store": False, "tools": [], "max_output_tokens": 1024,
                 "text": {"format": {"type": "json_schema", "name": "manabrew_seat_decision", "strict": True,
                                     "schema": {"type": "object",
@@ -199,7 +199,7 @@ class AdviceTests(unittest.TestCase):
             "import urllib.error, io\n"
             "API = 'fixture'\n"
             "def post(url, body, credential):\n"
-            "    assert url == API and body['store'] is False and 'fixture-game' in body['input']\n"
+            "    assert url == API and body['store'] is False and body['model'] == 'gpt-6-luna' and body['reasoning'] == {'effort': 'none'} and 'fixture-game' in body['input']\n"
             "    assert credential == 'fixture'\n"
             + effect +
             "\ndef subscription(prompt): raise AssertionError('no subscription fallback')\n"
@@ -248,7 +248,8 @@ class AdviceTests(unittest.TestCase):
             self.assertEqual(self.main(["seat-doctor"]), 0)
             report = json.loads(out.getvalue())
             self.assertEqual(report, {"client_verified": True, "billing_probe": False,
-                                      "route": "provider_grant_only_stop", "model": "gpt-5.4-nano"})
+                                      "route": "nonpaying_personal_no_fallback", "model": "gpt-6-luna",
+                                      "reasoning_effort": "none", "cost_basis": "owner_confirmed_nonpaying_personal"})
             run.assert_not_called()
         self.client.write_text("changed")
         with self.assertRaises(ValueError):
@@ -271,3 +272,29 @@ class AdviceTests(unittest.TestCase):
         body["input"] = json.dumps(data)
         with self.assertRaises(ValueError):
             self.seat_call(body)
+
+    def test_existing_hakbal_card_rules_text_not_a_credential(self):
+        # Actual card in the existing Hakbal deck; official Foundations
+        # release notes give the token reminder used by this card.
+        self.seat_transport("    return {'status': 'completed', 'output': [], 'usage': {}}\n")
+        body = self.seat_body()
+        data = json.loads(body["input"])
+        data["hand"].append({"name": "An Offer You Can't Refuse",
+                             "text": "{T}, Sacrifice this token: Add one mana of any color."})
+        body["input"] = json.dumps(data)
+        self.assertEqual(self.seat_call(body)["status"], "completed")
+        for value in ("token: fixture-secret", "access_token=fixture-secret", "authorization: Bearer fixture-secret"):
+            data["hand"][-1]["text"] = value
+            body["input"] = json.dumps(data)
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.seat_call(body)
+
+    def test_extra_top_level_view_and_prompt_fields_rejected(self):
+        self.seat_transport("    raise AssertionError('must never send extra private fields')\n")
+        for section in ("view", "prompt"):
+            body = self.seat_body()
+            data = json.loads(body["input"])
+            data[section]["private"] = ["foreign"]
+            body["input"] = json.dumps(data)
+            with self.subTest(section=section), self.assertRaises(ValueError):
+                self.seat_call(body)
