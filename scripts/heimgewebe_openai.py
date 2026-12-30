@@ -1,6 +1,9 @@
 #!/usr/bin/env -S python3 -I
 """Read-only text advice via the installed Heimgewebe client. No billing operations."""
+import contextlib
+from email.utils import parsedate_to_datetime
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -47,6 +50,35 @@ SEAT_INSTRUCTIONS = (
     "Do not invent IDs, rules, actions, or cards. Never disclose private cards or try to control another seat. "
     "Return the exact prompt ID and a JSON-encoded answer object. Do not include commentary."
 )
+
+# OpenAI documents these as final: a retry cannot restore API access.
+SEAT_EXHAUSTED = {"credit_balance_exhausted", "organization_spend_limit_exceeded",
+                  "project_spend_limit_exceeded", "api_key_spend_limit_exceeded",
+                  "organization_usage_limit_exceeded", "insufficient_quota",
+                  "billing_hard_limit_reached", "billing_not_active"}
+
+
+class SeatRefused(ValueError):
+    """Raised only while the provider request provably has not been sent.
+
+    These codes and the two limits are the closed set which lets the seat
+    adapter leave an attempt out of its unknown usage. A provider reply can
+    never carry one, because only status, output and usage are passed on.
+    """
+
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
+
+
+@contextlib.contextmanager
+def before_dispatch(code):
+    try:
+        yield
+    except SeatRefused:
+        raise
+    except (OSError, KeyError, ValueError, TypeError, IndexError, AttributeError) as error:
+        raise SeatRefused(code) from error
 
 
 def validated_seat_request(raw):
@@ -128,40 +160,71 @@ class SeatResponse(BaseException):
         self.value = value
 
 
+def retry_hint(headers):
+    # Pass the provider's own retry instruction on; the seat adapter bounds it.
+    hint = {}
+    if headers is None:
+        return hint
+    if str(headers.get("x-should-retry", "")).strip().lower() == "false":
+        hint["retry"] = False
+    delay = None
+    with contextlib.suppress(TypeError, ValueError, OverflowError):
+        delay = float(headers.get("Retry-After-Ms"))
+    if delay is None and (value := headers.get("Retry-After")):
+        try:
+            delay = float(value) * 1000
+        except ValueError:
+            with contextlib.suppress(TypeError, ValueError, OverflowError):
+                delay = (parsedate_to_datetime(value).timestamp() - time.time()) * 1000
+    if delay is not None and 0 < delay < 86_400_000:
+        hint["retry_after_ms"] = int(delay) + 1
+    elif delay is not None and delay >= 86_400_000:
+        hint["retry"] = False
+    return hint
+
+
 def seat_response(source, body):
     client = {"__name__": "heimgewebe_transport"}
     exec(compile(source, "<verified transport>", "exec"), client)
     original_post = client["post"]
     called = False
 
+    def unavailable():
+        return {"error": "provider_unavailable"} if called else {"error": "transport_refused"}
+
     def stop_fallback(_prompt):
-        raise SeatResponse({"error": "provider_unavailable"})
+        raise SeatResponse(unavailable())
 
     def post(url, legacy_payload, credential):
         nonlocal called
         if called or url != client["API"] or legacy_payload.get("model") != LEGACY_ADVICE_MODEL:
-            raise SeatResponse({"error": "provider_unavailable"})
+            raise SeatResponse(unavailable())
         called = True
         try:
             result = original_post(url, body, credential)
         except urllib.error.HTTPError as error:
-            code = None
+            codes = set()
             try:
-                code = json.loads(error.read(8192)).get("error", {}).get("code")
-            except (ValueError, AttributeError, OSError):
+                detail = json.loads(error.read(8192)).get("error", {})
+                codes = {value for value in (detail.get("code"), detail.get("type"))
+                         if isinstance(value, str)}
+            except (ValueError, AttributeError, OSError, http.client.HTTPException):
                 pass
             finally:
                 error.close()
-            if error.code in (402, 429) and code == "credit_balance_exhausted":
-                outcome = "credit_balance_exhausted"
-            elif error.code == 429 or 500 <= error.code < 600:
-                outcome = "provider_transient"
+            if codes & SEAT_EXHAUSTED or error.code == 402:
+                outcome = {"error": "credit_balance_exhausted"}
+            elif error.code in (408, 429) or 500 <= error.code < 600:
+                outcome = {"error": "provider_transient", **retry_hint(error.headers)}
+            elif "model_not_found" in codes:
+                outcome = {"error": "model_unavailable"}
             else:
-                outcome = "provider_unavailable"
-            raise SeatResponse({"error": outcome}) from None
-        except (TimeoutError, urllib.error.URLError, OSError):
-            # Unknown delivery/usage remains unmeasured; the client may retry
-            # only after native reissue, and must count each attempt.
+                outcome = {"error": "provider_unavailable"}
+            raise SeatResponse(outcome) from None
+        except (OSError, http.client.HTTPException, json.JSONDecodeError, UnicodeDecodeError):
+            # Timeout, connection loss or a reply cut off in its body. Delivery
+            # and usage are unknown, so the client counts the attempt and may
+            # retry only within its admitted bounds.
             raise SeatResponse({"error": "provider_transient"}) from None
         except Exception:
             raise SeatResponse({"error": "provider_unavailable"}) from None
@@ -179,8 +242,8 @@ def seat_response(source, body):
     except SeatResponse as result:
         return result.value
     except Exception:
-        return {"error": "provider_unavailable"}
-    return {"error": "provider_unavailable"}
+        return unavailable()
+    return unavailable()
 
 
 
@@ -237,10 +300,17 @@ def reserve_seat_attempt(home, admission_id, game):
     task/receipt ledger. Same admission survives fresh CLI processes and
     races; the provider is deliberately outside the lock. Never refund a
     reservation, even when the subsequent request times out.
+
+    The lock file records first use. It becomes nonempty after the first
+    counter is durable and before that attempt may reach the provider, so an
+    empty lock proves that nothing was sent and a marked lock without its
+    counter means that the count was lost. This detects accidental loss; it
+    cannot stop the owner from deleting both files.
     """
-    admission = seat_admission(home)
-    if admission["id"] != admission_id:
-        raise ValueError("seat admission changed")
+    with before_dispatch("admission_refused"):
+        admission = seat_admission(home)
+        if admission["id"] != admission_id:
+            raise ValueError("seat admission changed")
     root = home / ".local/state/heimgewebe/openai-seat-attempts"
     if root.resolve() != root:
         raise ValueError("unsafe seat counter path")
@@ -252,18 +322,25 @@ def reserve_seat_attempt(home, admission_id, game):
     lock_path = root / (admission_id + ".lock")
     state_path = root / (admission_id + ".json")
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
-    with os.fdopen(fd, "rb") as lock:
+    with os.fdopen(fd, "r+b", buffering=0) as lock:
         info = os.fstat(lock.fileno())
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
                 or info.st_mode & 0o177):
             raise ValueError("unsafe seat counter lock")
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        current = lock_path.lstat()
+        if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
+            raise ValueError("seat counter lock replaced")
+        marked = bool(lock.read(1))
         # Recheck the factual record after waiting for any concurrent writer.
-        if seat_admission(home) != admission:
-            raise ValueError("seat admission changed")
+        with before_dispatch("admission_refused"):
+            if seat_admission(home) != admission:
+                raise ValueError("seat admission changed")
         try:
             fd = os.open(state_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         except FileNotFoundError:
+            if marked:
+                raise ValueError("seat counter lost") from None
             counter = {"admission_id": admission_id, "total": 0, "games": {}}
         else:
             with os.fdopen(fd, "rb") as src:
@@ -307,8 +384,11 @@ def reserve_seat_attempt(home, admission_id, game):
         finally:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
+        if not marked:
+            lock.write(b"1")
+            os.fsync(lock.fileno())
         if int(time.time()) >= admission["expires_at_unix"]:
-            raise ValueError("seat admission expired after reservation")
+            raise SeatRefused("admission_refused")
     return None
 
 
@@ -367,15 +447,19 @@ def main(args):
                           "admission": admission}))
         return 0
     if args == ["seat-responses"]:
-        raw = sys.stdin.read(131073)
-        if len(raw.encode()) > 131072:
-            raise ValueError("seat request too large")
-        envelope = json.loads(raw)
-        if set(envelope) != {"admission_id", "body"}:
-            raise ValueError("unexpected seat envelope")
-        body = validated_seat_request(json.dumps(envelope["body"], ensure_ascii=False))
-        source, _ = check(home, seat=True)
-        limit = reserve_seat_attempt(home, envelope["admission_id"], json.loads(body["input"])["game"])
+        with before_dispatch("request_refused"):
+            raw = sys.stdin.read(131073)
+            if len(raw.encode()) > 131072:
+                raise ValueError("seat request too large")
+            envelope = json.loads(raw)
+            if set(envelope) != {"admission_id", "body"}:
+                raise ValueError("unexpected seat envelope")
+            body = validated_seat_request(json.dumps(envelope["body"], ensure_ascii=False))
+            game = json.loads(body["input"])["game"]
+        with before_dispatch("policy_refused"):
+            source, _ = check(home, seat=True)
+        with before_dispatch("counter_refused"):
+            limit = reserve_seat_attempt(home, envelope["admission_id"], game)
         print(json.dumps({"error": limit} if limit else seat_response(source, body)))
         return 0
     prompt = sys.stdin.read(16001)
@@ -398,5 +482,7 @@ def main(args):
 if __name__ == "__main__":
     try:
         sys.exit(main(sys.argv[1:] or ["advise"]))
+    except SeatRefused as error:
+        print(json.dumps({"error": error.code}))
     except (OSError, KeyError, ValueError, TypeError, IndexError, AttributeError):
         sys.exit("Provider or cost policy unavailable")
