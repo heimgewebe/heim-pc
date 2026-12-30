@@ -64,7 +64,9 @@ SEAT_INSTRUCTIONS = (
 # Contract 2 adds the shared decision view: each card face once, cards of hidden
 # zones which the rules let this seat know, and the latest public events. A seat
 # which still runs the first contract keeps working until it is replaced.
+# Contract 3 explains the attack that comes back and lets the model reason a little.
 SEAT_CONTRACT = 2
+SEAT_REASONED_CONTRACT = 3
 # Compatibility with contract 2 clients that require a positive wire expiry.
 # Only an explicitly authorised, transport-bound standing record may use it.
 STANDING_SEAT_WIRE_EXPIRY = 253402300799
@@ -116,10 +118,18 @@ SEAT_VIEW_INSTRUCTIONS = (
     "Passing is a normal choice, not a mistake. "
     "Before you attack, compare each attacker with the creatures which could block it (untappedCreatures "
     "of the defending player, possibleBlockerIds where given), and think of the attack that comes back "
-    "at you. "
+    "at you"
 )
-SEAT_CONTRACTS = {SEAT_INSTRUCTIONS: 1, SEAT_INSTRUCTIONS.replace(
-    "Do not invent IDs", SEAT_VIEW_INSTRUCTIONS + "Do not invent IDs", 1): SEAT_CONTRACT}
+SEAT_COUNTERATTACK_INSTRUCTIONS = (
+    ": on their own turns opponents untap everything and can attack you, while your attackers are still "
+    "tapped, except with vigilance. Add up what all their creatures could deal, tapped ones too. If that "
+    "reaches your life total, keep enough blockers back, unless your attack wins now"
+)
+SEAT_CONTRACTS = {SEAT_INSTRUCTIONS.replace("Do not invent IDs", added + "Do not invent IDs", 1): contract
+                  for contract, added in (
+                      (1, ""), (SEAT_CONTRACT, SEAT_VIEW_INSTRUCTIONS + ". "),
+                      (SEAT_REASONED_CONTRACT, SEAT_VIEW_INSTRUCTIONS + SEAT_COUNTERATTACK_INSTRUCTIONS + ". "))}
+SEAT_EFFORTS = {1: SEAT_REASONING_EFFORT, SEAT_CONTRACT: SEAT_REASONING_EFFORT, SEAT_REASONED_CONTRACT: "low"}
 SEAT_CARD_FIELDS = {"name", "face", "cost", "color", "types", "keywords", "text", "printedText", "stationLevels",
                     "textOmitted"}
 
@@ -230,7 +240,7 @@ def validated_seat_request(raw):
         raise ValueError("unexpected seat request fields")
     contract = SEAT_CONTRACTS.get(body["instructions"])
     if (body["model"] != SEAT_MODEL or contract is None
-            or body["reasoning"] != {"effort": SEAT_REASONING_EFFORT}
+            or body["reasoning"] != {"effort": SEAT_EFFORTS[contract]}
             or body["store"] is not False or body["tools"] != []
             or type(body["max_output_tokens"]) is not int or body["max_output_tokens"] != 1024
             or not isinstance(body["input"], str) or len(body["input"].encode()) > 65536
@@ -258,7 +268,7 @@ def validated_seat_request(raw):
         elif isinstance(value, list):
             pending.extend(value)
     required, optional = {"game", "seat", "hand", "view", "prompt"}, {"recent", "rejected"}
-    if contract == 2:
+    if contract >= SEAT_CONTRACT:
         required, optional = required | {"cards"}, optional | {"revision", "known", "log", "omitted"}
     if (set(data) - optional != required
             or not isinstance(data["game"], str) or not data["game"]
@@ -280,7 +290,7 @@ def validated_seat_request(raw):
         raise ValueError("invalid refusal")
     allowed_view = {"turn", "step", "activePlayerId", "priorityPlayerId", "monarchId",
                     "initiativeHolderId", "dayTime", "blocks", "stack", "players"}
-    if contract == 2:
+    if contract >= SEAT_CONTRACT:
         allowed_view.add("activePlaneNames")
     if set(data["view"]) - allowed_view:
         raise ValueError("unexpected public view field")
@@ -797,9 +807,10 @@ def main(args):
         print(json.dumps({"client_verified": True, "billing_probe": False,
                           "route": "nonpaying_personal_no_fallback", "model": SEAT_MODEL,
                           "reasoning_effort": SEAT_REASONING_EFFORT, "seat_contract": SEAT_CONTRACT,
+                          # A seat which knows only the single numbers keeps working.
+                          "seat_contracts": sorted(SEAT_CONTRACTS.values()),
                           "cost_basis": "current_nonpaying_personal_prerequisite",
                           "admission": admission,
-                          # A seat which knows only the single number keeps working.
                           **({"chat_contract": SEAT_CHAT_CONTRACT,
                               "chat_contracts": [SEAT_CHAT_CONTRACT, SEAT_CHAT_BOARD_CONTRACT]}
                              if admission and admission.get("standing") else {})}))
