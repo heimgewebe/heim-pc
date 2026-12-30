@@ -441,7 +441,8 @@
     "billingStateMustBeVerifiedBeforeInference": true,
     "unknownBillingState": "block",
     "billingVerificationExceptions": {
-      "openaiPersonalResponses": "provider_quota_then_subscription"
+      "openaiPersonalResponses": "provider_quota_then_subscription",
+      "openaiPersonalSeatResponses": "nonpaying_personal_no_fallback"
     },
     "priorBudgetAuthorizationsCarryForward": false,
     "humanAuthorizationRequiredForAnyNonzeroIncrementalCost": true,

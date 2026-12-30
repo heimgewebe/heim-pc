@@ -523,7 +523,8 @@ def check(*, home: Path, require_installed: bool) -> dict[str, Any]:
     if cost_policy.get("unknownBillingState") != "block":
         errors.append("costPolicy.unknownBillingState must be block")
     if cost_policy.get("billingVerificationExceptions") != {
-        "openaiPersonalResponses": "provider_quota_then_subscription"
+        "openaiPersonalResponses": "provider_quota_then_subscription",
+        "openaiPersonalSeatResponses": "nonpaying_personal_no_fallback"
     }:
         errors.append("costPolicy.billingVerificationExceptions must only allow Personal Responses")
     if cost_policy.get("priorBudgetAuthorizationsCarryForward") is not False:

@@ -1,4 +1,7 @@
 import contextlib
+from concurrent.futures import ThreadPoolExecutor
+from email.utils import formatdate
+import fcntl
 import hashlib
 import io
 import json
@@ -6,7 +9,9 @@ import os
 from pathlib import Path
 import runpy
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -29,6 +34,14 @@ class AdviceTests(unittest.TestCase):
         self.config = home / ".config/heimgewebe/operator-entry.v1.json"
         self.config.parent.mkdir(parents=True)
         self.config.write_bytes((ROOT / "manifest/operator-entry.v1.json").read_bytes())
+        self.admission_path = self.config.with_name("openai-personal-seat-admission.v1.json")
+        self.admission = {"schema_version": 1, "source": "owner_confirmation",
+                          "evidence_ref": "fixture-only", "confirmed_at_unix": int(time.time()),
+                          "expires_at_unix": int(time.time()) + 600,
+                          "no_purchased_credits": True, "no_api_payment_method": True,
+                          "auto_recharge_off": True, "max_requests": 8, "max_requests_per_game": 8}
+        self.admission_path.write_text(json.dumps(self.admission))
+        self.admission_path.chmod(0o600)
         self.installed_hash = module["CLIENT_HASH"]
         self.main.__globals__["CLIENT_HASH"] = hashlib.sha256(self.client.read_bytes()).hexdigest()
         home_patch = patch.object(Path, "home", return_value=home)
@@ -174,3 +187,395 @@ class AdviceTests(unittest.TestCase):
             else:
                 self.assertNotEqual(result.returncode, 0)
                 self.assertFalse(result.stdout)
+
+    def seat_body(self):
+        data = {"game": "fixture-game", "seat": "Ada", "hand": [{"name": "Forest"}],
+                "view": {"players": [{"you": True, "id": "Ada"}, {"id": "B"}], "stack": []},
+                "prompt": {"id": "p1", "answer": ["pass"], "input": {}}}
+        return {"model": "gpt-6-luna", "reasoning": {"effort": "none"}, "instructions": self.main.__globals__["SEAT_INSTRUCTIONS"],
+                "input": json.dumps(data), "store": False, "tools": [], "max_output_tokens": 1024,
+                "text": {"format": {"type": "json_schema", "name": "manabrew_seat_decision", "strict": True,
+                                    "schema": {"type": "object",
+                                               "properties": {"prompt": {"type": "string", "enum": ["p1"]},
+                                                              "answer_json": {"type": "string"}},
+                                               "required": ["prompt", "answer_json"],
+                                               "additionalProperties": False}}}}
+
+    def seat_call(self, body):
+        envelope = {"admission_id": self.admission_id(),
+                    "body": body}
+        with patch("sys.stdin", io.StringIO(json.dumps(envelope))), contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(self.main(["seat-responses"]), 0)
+            return json.loads(out.getvalue())
+
+    def seat_transport(self, effect):
+        # Exact shipping transport boundary without live credential/network.
+        self.client.write_text(
+            "import urllib.error, io\n"
+            "API = 'fixture'\n"
+            "def post(url, body, credential):\n"
+            "    assert url == API and body['store'] is False and body['model'] == 'gpt-6-luna' and body['reasoning'] == {'effort': 'none'} and 'fixture-game' in body['input']\n"
+            "    assert credential == 'fixture'\n"
+            + effect +
+            "\ndef subscription(prompt): raise AssertionError('no subscription fallback')\n"
+            "def answer(prompt):\n"
+            "    try: return post(API, {'model': 'gpt-5.4-nano'}, 'fixture')\n"
+            "    except urllib.error.HTTPError: return subscription(prompt)\n")
+        self.main.__globals__["CLIENT_HASH"] = hashlib.sha256(self.client.read_bytes()).hexdigest()
+
+    def test_seat_transport_returns_only_wire_contract(self):
+        self.seat_transport("    return {'status': 'completed', 'output': [], 'usage': {'input_tokens': 2}, 'other':'omitted'}\n")
+        self.assertEqual(self.seat_call(self.seat_body()),
+                         {"status": "completed", "output": [], "usage": {"input_tokens": 2}})
+
+    def test_seat_grant_exhaustion_and_ambiguous_failure_never_fallback(self):
+        for effect, code in (
+                ('    raise urllib.error.HTTPError(url,429,\'fixture\',None,io.BytesIO(b\'{"error":{"code":"credit_balance_exhausted"}}\'))\n',
+                 "credit_balance_exhausted"),
+                ("    raise urllib.error.HTTPError(url,429,'fixture',None,io.BytesIO(b'{}'))\n", "provider_transient"),
+                ("    raise TimeoutError('secret-not-for-output')\n", "provider_transient")):
+            with self.subTest(code=code):
+                self.seat_transport(effect)
+                self.assertEqual(self.seat_call(self.seat_body()), {"error": code})
+
+    def test_seat_private_policy_and_schema_fail_closed(self):
+        self.seat_transport("    raise AssertionError('must never send invalid request')\n")
+        for key, value in (("tools", [{"type": "web_search"}]), ("store", True),
+                           ("model", "different"), ("max_output_tokens", 2048), ("instructions", "different")):
+            body = self.seat_body()
+            body[key] = value
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                self.seat_call(body)
+        body = self.seat_body()
+        data = json.loads(body["input"])
+        data["view"]["players"][1]["hand"] = ["foreign"]
+        body["input"] = json.dumps(data)
+        with self.assertRaises(ValueError):
+            self.seat_call(body)
+        data = json.loads(self.config.read_text())
+        data["costPolicy"]["billingVerificationExceptions"].pop("openaiPersonalSeatResponses")
+        self.config.write_text(json.dumps(data))
+        with self.assertRaises(ValueError):
+            self.seat_call(self.seat_body())
+
+    def test_seat_doctor_is_local_and_explicit(self):
+        with patch("subprocess.run") as run, contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(self.main(["seat-doctor"]), 0)
+            report = json.loads(out.getvalue())
+            self.assertEqual(report, {"client_verified": True, "billing_probe": False,
+                                      "route": "nonpaying_personal_no_fallback", "model": "gpt-6-luna",
+                                      "reasoning_effort": "none", "cost_basis": "current_nonpaying_personal_prerequisite",
+                                      "admission": {"id": self.admission_id(),
+                                                    "expires_at_unix": self.admission["expires_at_unix"],
+                                                    "max_requests": 8, "max_requests_per_game": 8}})
+            run.assert_not_called()
+        self.client.write_text("changed")
+        with self.assertRaises(ValueError):
+            self.main(["seat-doctor"])
+
+    def test_seat_wrong_pinned_model_stops_before_post(self):
+        self.seat_transport("    raise AssertionError('must never send wrong model')\n")
+        self.client.write_text(self.client.read_text().replace("gpt-5.4-nano", "wrong"))
+        self.main.__globals__["CLIENT_HASH"] = hashlib.sha256(self.client.read_bytes()).hexdigest()
+        self.assertEqual(self.seat_call(self.seat_body()), {"error": "transport_refused"})
+
+    def test_native_token_cards_not_confused_with_credentials(self):
+        self.seat_transport("    return {'status': 'completed', 'output': [], 'usage': {}}\n")
+        body = self.seat_body()
+        data = json.loads(body["input"])
+        data["view"]["players"][1]["battlefield"] = [{"name": "Banana", "token": True}]
+        body["input"] = json.dumps(data)
+        self.assertEqual(self.seat_call(body)["status"], "completed")
+        data["view"]["players"][1]["battlefield"][0]["token"] = "fixture-secret"
+        body["input"] = json.dumps(data)
+        with self.assertRaises(ValueError):
+            self.seat_call(body)
+
+    def test_existing_hakbal_card_rules_text_not_a_credential(self):
+        # Actual card in the existing Hakbal deck; official Foundations
+        # release notes give the token reminder used by this card.
+        self.seat_transport("    return {'status': 'completed', 'output': [], 'usage': {}}\n")
+        body = self.seat_body()
+        data = json.loads(body["input"])
+        data["hand"].append({"name": "An Offer You Can't Refuse",
+                             "text": "{T}, Sacrifice this token: Add one mana of any color."})
+        body["input"] = json.dumps(data)
+        self.assertEqual(self.seat_call(body)["status"], "completed")
+        for value in ("token: fixture-secret", "access_token=fixture-secret", "authorization: Bearer fixture-secret"):
+            data["hand"][-1]["text"] = value
+            body["input"] = json.dumps(data)
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.seat_call(body)
+
+    def test_extra_top_level_view_and_prompt_fields_rejected(self):
+        self.seat_transport("    raise AssertionError('must never send extra private fields')\n")
+        for section in ("view", "prompt"):
+            body = self.seat_body()
+            data = json.loads(body["input"])
+            data[section]["private"] = ["foreign"]
+            body["input"] = json.dumps(data)
+            with self.subTest(section=section), self.assertRaises(ValueError):
+                self.seat_call(body)
+
+    def test_current_run_admission_required_and_bound(self):
+        self.seat_transport("    raise AssertionError('must never send invalid admission')\n")
+        for key, value in (("auto_recharge_off", False), ("no_purchased_credits", False),
+                           ("expires_at_unix", int(time.time()) - 1), ("max_requests", 1001)):
+            data = {**self.admission, key: value}
+            self.admission_path.write_text(json.dumps(data))
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                self.seat_call(self.seat_body())
+        self.admission_path.write_text(json.dumps(self.admission))
+        with patch("sys.stdin", io.StringIO(json.dumps({"admission_id": "wrong", "body": self.seat_body()}))):
+            with self.assertRaises(ValueError):
+                self.main(["seat-responses"])
+        self.admission_path.unlink()
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.main(["seat-doctor"])
+            self.assertIsNone(json.loads(out.getvalue())["admission"])
+
+    def admission_id(self):
+        record = json.loads(self.admission_path.read_text())
+        canonical = json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+        return hashlib.sha256(canonical).hexdigest()
+
+    def seat_subprocess(self):
+        # Actual new interpreter, isolated HOME and pinned synthetic provider.
+        entry = self.home / "seat-test-entry.py"
+        script = (ROOT / "scripts/heimgewebe_openai.py").read_text()
+        entry.write_text(script.replace(self.installed_hash, self.main.__globals__["CLIENT_HASH"]))
+        return entry
+
+    def test_native_cap_one_survives_restart_and_formatting(self):
+        self.admission["max_requests"] = self.admission["max_requests_per_game"] = 1
+        self.admission_path.write_text(json.dumps(self.admission))
+        calls = self.home / "calls"
+        self.seat_transport(f"    with open({str(calls)!r}, 'a') as log: log.write('sent\\n')\n"
+                            "    raise TimeoutError('synthetic unknown delivery')\n")
+        entry = self.seat_subprocess()
+        original_id = self.admission_id()
+        env = {"HOME": str(self.home), "PATH": os.environ["PATH"]}
+        envelope = json.dumps({"admission_id": original_id, "body": self.seat_body()})
+        first = subprocess.run([sys.executable, "-I", entry, "seat-responses"], input=envelope,
+                               env=env, text=True, capture_output=True, timeout=5, check=True)
+        self.assertEqual(json.loads(first.stdout), {"error": "provider_transient"})
+        # Same factual admission with new formatting must not reset cap.
+        self.admission_path.write_text(json.dumps(self.admission, indent=2, sort_keys=True))
+        self.assertEqual(self.admission_id(), original_id)
+        second = subprocess.run([sys.executable, "-I", entry, "seat-responses"], input=envelope,
+                                env=env, text=True, capture_output=True, timeout=5, check=True)
+        self.assertEqual(json.loads(second.stdout), {"error": "run_limit"})
+        self.assertEqual(calls.read_text(), "sent\n")
+
+    def test_native_cap_one_concurrent_consumers_only_one_post(self):
+        self.admission["max_requests"] = self.admission["max_requests_per_game"] = 1
+        self.admission_path.write_text(json.dumps(self.admission))
+        calls = self.home / "calls"
+        self.seat_transport(f"    with open({str(calls)!r}, 'a') as log: log.write('sent\\n')\n"
+                            "    import time; time.sleep(0.15)\n"
+                            "    return {'status': 'completed', 'output': [], 'usage': {}}\n")
+        entry = self.seat_subprocess()
+        env = {"HOME": str(self.home), "PATH": os.environ["PATH"]}
+        envelope = json.dumps({"admission_id": self.admission_id(), "body": self.seat_body()})
+        def run():
+            result = subprocess.run([sys.executable, "-I", entry, "seat-responses"],
+                                    input=envelope, env=env, text=True, capture_output=True,
+                                    timeout=5, check=True)
+            return json.loads(result.stdout)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            jobs = [pool.submit(run) for _ in range(2)]
+            results = [job.result() for job in jobs]
+        self.assertEqual(sum(r.get("status") == "completed" for r in results), 1)
+        self.assertEqual(sum(r.get("error") == "run_limit" for r in results), 1)
+        self.assertEqual(calls.read_text(), "sent\n")
+
+    def test_native_per_game_and_total_caps_and_no_plan_evidence(self):
+        self.admission.pop("auto_recharge_off")
+        self.admission["no_active_billing_plan"] = True
+        self.admission["source"] = "native_billing_evidence"
+        self.admission["max_requests"] = 2
+        self.admission["max_requests_per_game"] = 1
+        self.admission_path.write_text(json.dumps(self.admission))
+        self.seat_transport("    return {'status': 'completed', 'output': [], 'usage': {}}\n")
+        body = self.seat_body()
+        self.assertEqual(self.seat_call(body)["status"], "completed")
+        self.assertEqual(self.seat_call(body), {"error": "game_limit"})
+        data = json.loads(body["input"])
+        data["game"] = "fixture-game-2"
+        body["input"] = json.dumps(data)
+        self.assertEqual(self.seat_call(body)["status"], "completed")
+        self.assertEqual(self.seat_call(body), {"error": "run_limit"})
+
+    def test_corrupted_counter_fails_closed(self):
+        self.seat_transport("    return {'status': 'completed', 'output': [], 'usage': {}}\n")
+        body = self.seat_body()
+        self.assertEqual(self.seat_call(body)["status"], "completed")
+        state = self.home / ".local/state/heimgewebe/openai-seat-attempts" / (self.admission_id() + ".json")
+        state.write_text("{}")
+        with self.assertRaises(ValueError):
+            self.seat_call(body)
+
+    def seat_run(self, envelope, entry=None):
+        # The installed command as the seat adapter calls it.
+        result = subprocess.run([sys.executable, "-I", entry or self.seat_subprocess(), "seat-responses"],
+                                input=envelope if isinstance(envelope, str) else json.dumps(envelope),
+                                env={"HOME": str(self.home), "PATH": os.environ["PATH"]},
+                                text=True, capture_output=True, timeout=5)
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        return json.loads(result.stdout)
+
+    def counting_transport(self, effect="    return {'status': 'completed', 'output': [], 'usage': {}}\n"):
+        calls = self.home / "calls"
+        calls.write_text("")
+        self.seat_transport(f"    with open({str(calls)!r}, 'a') as log: log.write('sent\\n')\n" + effect)
+        return lambda: calls.read_text().count("sent")
+
+    def counter(self, suffix=".json"):
+        return self.home / ".local/state/heimgewebe/openai-seat-attempts" / (self.admission_id() + suffix)
+
+    def test_every_refusal_before_dispatch_is_typed_and_never_sent(self):
+        sent = self.counting_transport()
+        good = {"admission_id": self.admission_id(), "body": self.seat_body()}
+        self.assertEqual(self.seat_run("not json"), {"error": "request_refused"})
+        self.assertEqual(self.seat_run({**good, "extra": 1}), {"error": "request_refused"})
+        secret = self.seat_body()
+        data = json.loads(secret["input"])
+        data["hand"][0]["text"] = "authorization: Bearer fixture-secret"
+        secret["input"] = json.dumps(data)
+        self.assertEqual(self.seat_run({**good, "body": secret}), {"error": "request_refused"})
+        self.assertEqual(self.seat_run({**good, "admission_id": "b" * 64}), {"error": "admission_refused"})
+        expired = {**self.admission, "confirmed_at_unix": 1, "expires_at_unix": 2}
+        self.admission_path.write_text(json.dumps(expired))
+        self.assertEqual(self.seat_run(good), {"error": "admission_refused"})
+        self.admission_path.unlink()
+        self.assertEqual(self.seat_run(good), {"error": "admission_refused"})
+        self.admission_path.write_text(json.dumps(self.admission))
+        self.admission_path.chmod(0o600)
+        policy = self.config.read_text()
+        self.config.write_text(policy.replace("nonpaying_personal_no_fallback", "changed"))
+        self.assertEqual(self.seat_run(good), {"error": "policy_refused"})
+        self.config.write_text(policy)
+        self.assertEqual(sent(), 0)
+        self.assertEqual(self.seat_run(good)["status"], "completed")
+        self.counter().write_text("{}")
+        self.assertEqual(self.seat_run(good), {"error": "counter_refused"})
+        self.assertEqual(sent(), 1)
+
+    def test_transport_that_never_posts_is_a_refusal_and_never_the_subscription(self):
+        self.seat_transport("    raise AssertionError('unreachable')\n")
+        self.client.write_text(self.client.read_text().split("def answer")[0]
+                               + "def answer(prompt): raise OSError('no credential')\n")
+        self.main.__globals__["CLIENT_HASH"] = hashlib.sha256(self.client.read_bytes()).hexdigest()
+        self.assertEqual(self.seat_call(self.seat_body()), {"error": "transport_refused"})
+
+    def test_lost_counter_of_a_used_admission_fails_closed(self):
+        self.admission["max_requests"] = self.admission["max_requests_per_game"] = 1
+        self.admission_path.write_text(json.dumps(self.admission))
+        sent = self.counting_transport("    raise TimeoutError('unknown delivery')\n")
+        call = {"admission_id": self.admission_id(), "body": self.seat_body()}
+        self.assertEqual(self.seat_run(call), {"error": "provider_transient"})
+        self.assertEqual(self.seat_run(call), {"error": "run_limit"})
+        self.counter().unlink()
+        for _ in range(2):
+            self.assertEqual(self.seat_run(call), {"error": "counter_refused"})
+        self.assertFalse(self.counter().exists())
+        self.assertEqual(sent(), 1)
+
+    def test_crash_during_first_use_neither_locks_nor_resets_the_admission(self):
+        self.admission["max_requests"] = self.admission["max_requests_per_game"] = 2
+        self.admission_path.write_text(json.dumps(self.admission))
+        sent = self.counting_transport()
+        reserve = self.main.__globals__["reserve_seat_attempt"]
+        # Killed after creating the lock: nothing was counted and nothing was sent.
+        with patch("os.replace", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            reserve(self.home, self.admission_id(), "fixture-game")
+        self.assertEqual(self.counter(".lock").read_bytes(), b"")
+        self.assertFalse(self.counter().exists())
+        # Killed after the counter and before the mark: the count stays.
+        fsync, seen = os.fsync, []
+        def killed(fd):
+            seen.append(fd)
+            if len(seen) == 2:
+                raise KeyboardInterrupt
+            fsync(fd)
+        with patch("os.fsync", side_effect=killed), self.assertRaises(KeyboardInterrupt):
+            reserve(self.home, self.admission_id(), "fixture-game")
+        self.assertEqual(json.loads(self.counter().read_text())["total"], 1)
+        self.assertEqual(sent(), 0)
+        call = {"admission_id": self.admission_id(), "body": self.seat_body()}
+        self.assertEqual(self.seat_run(call)["status"], "completed")
+        self.assertEqual(self.seat_run(call), {"error": "run_limit"})
+        self.assertEqual(self.counter(".lock").read_bytes(), b"1")
+        self.assertEqual(sent(), 1)
+
+    def test_replaced_lock_is_refused_while_waiting(self):
+        reserve = self.main.__globals__["reserve_seat_attempt"]
+        self.assertIsNone(reserve(self.home, self.admission_id(), "fixture-game"))
+        flock = fcntl.flock
+
+        def replaced(fd, operation):
+            flock(fd, operation)
+            self.counter(".lock").unlink()
+            self.counter(".lock").write_text("")
+
+        with patch("fcntl.flock", side_effect=replaced), self.assertRaises(ValueError) as caught:
+            reserve(self.home, self.admission_id(), "fixture-game")
+        self.assertIn("replaced", str(caught.exception))
+        self.assertEqual(json.loads(self.counter().read_text())["total"], 1)
+
+    def test_eight_first_uses_at_once_share_one_new_counter(self):
+        self.admission["max_requests"] = self.admission["max_requests_per_game"] = 3
+        self.admission_path.write_text(json.dumps(self.admission))
+        sent = self.counting_transport()
+        call = {"admission_id": self.admission_id(), "body": self.seat_body()}
+        entry = self.seat_subprocess()
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            results = list(pool.map(lambda _: self.seat_run(call, entry), range(8)))
+        self.assertEqual(sum(reply.get("status") == "completed" for reply in results), 3)
+        self.assertEqual(results.count({"error": "run_limit"}), 5)
+        self.assertEqual(sent(), 3)
+
+    def provider_error(self, status, detail, headers=None):
+        body = json.dumps({"error": detail}).encode()
+        self.seat_transport("    from email.message import Message\n"
+                            "    headers = Message()\n"
+                            f"    for key, value in {headers or {}!r}.items(): headers[key] = value\n"
+                            f"    raise urllib.error.HTTPError(url, {status}, 'fixture', headers, io.BytesIO({body!r}))\n")
+        return self.seat_call(self.seat_body())
+
+    def test_exhausted_credit_and_spend_limits_are_final(self):
+        self.admission["max_requests"] = self.admission["max_requests_per_game"] = 20
+        self.admission_path.write_text(json.dumps(self.admission))
+        for detail in ({"code": "organization_spend_limit_exceeded"}, {"code": "project_spend_limit_exceeded"},
+                       {"code": "api_key_spend_limit_exceeded"}, {"code": "organization_usage_limit_exceeded"},
+                       {"code": None, "type": "insufficient_quota"}):
+            with self.subTest(detail=detail):
+                self.assertEqual(self.provider_error(429, detail), {"error": "credit_balance_exhausted"})
+        self.assertEqual(self.provider_error(404, {"code": "model_not_found"}), {"error": "model_unavailable"})
+        self.assertEqual(self.provider_error(401, {"code": "invalid_api_key"}), {"error": "provider_unavailable"})
+
+    def test_provider_retry_instruction_is_passed_on(self):
+        self.admission["max_requests"] = self.admission["max_requests_per_game"] = 20
+        self.admission_path.write_text(json.dumps(self.admission))
+        slow = {"code": "slow_down", "type": "rate_limit_error"}
+        for headers, hint in (({"Retry-After": "7"}, {"retry_after_ms": 7001}),
+                              ({"Retry-After": "7", "Retry-After-Ms": "250"}, {"retry_after_ms": 251}),
+                              ({"x-should-retry": "false"}, {"retry": False}),
+                              ({"Retry-After": "9e99"}, {"retry": False}),
+                              ({"Retry-After": "nan"}, {}), ({"Retry-After": "soon"}, {})):
+            with self.subTest(headers=headers):
+                self.assertEqual(self.provider_error(503, slow, headers), {"error": "provider_transient", **hint})
+        later = formatdate(time.time() + 30, usegmt=True)
+        self.assertTrue(25_000 < self.provider_error(429, slow, {"Retry-After": later})["retry_after_ms"] <= 30_001)
+
+    def test_reply_cut_off_in_its_body_is_transient(self):
+        for effect in ("    import http.client; raise http.client.IncompleteRead(b'{', 20)\n",
+                       "    import http.client; raise http.client.RemoteDisconnected('gone')\n",
+                       "    import json; return json.loads('{\"status\": \"compl')\n",
+                       "    class Broken(io.BytesIO):\n"
+                       "        def read(self, *_):\n"
+                       "            import http.client; raise http.client.IncompleteRead(b'')\n"
+                       "    raise urllib.error.HTTPError(url, 503, 'fixture', None, Broken())\n"):
+            with self.subTest(effect=effect):
+                self.seat_transport(effect)
+                self.assertEqual(self.seat_call(self.seat_body()), {"error": "provider_transient"})
