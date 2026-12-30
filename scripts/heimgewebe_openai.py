@@ -65,6 +65,9 @@ SEAT_INSTRUCTIONS = (
 # zones which the rules let this seat know, and the latest public events. A seat
 # which still runs the first contract keeps working until it is replaced.
 SEAT_CONTRACT = 2
+# Compatibility with contract 2 clients that require a positive wire expiry.
+# Only an explicitly authorised, transport-bound standing record may use it.
+STANDING_SEAT_WIRE_EXPIRY = 253402300799
 SEAT_VIEW_INSTRUCTIONS = (
     "cards describes each card face once: cost, types, keywords and rules text. Every other entry refers "
     "to it by face, or by name where it has no face; ids lists cards in the same state. "
@@ -374,9 +377,11 @@ def seat_response(source, body):
 
 
 def seat_admission(home):
-    # Local, run-specific factual evidence recorded by the owner/authorized
-    # operator only after current confirmation of the linked Personal account.
-    # This file is NOT a billing probe or a cryptographic financial guarantee.
+    # V1 is short-lived factual evidence. V2 additionally records explicit
+    # standing owner authorization for the unchanged no-payment Personal route.
+    # It does not assert that historical billing facts are freshly observed.
+    # Revoke before enabling any paid billing or buying credits: the provider
+    # has no grant-only request selector.
     path = home / ".config/heimgewebe/openai-personal-seat-admission.v1.json"
     if path.resolve() != path or path.parent.stat().st_mode & 0o022:
         raise ValueError("unsafe seat admission")
@@ -391,6 +396,9 @@ def seat_admission(home):
     required = {"schema_version", "source", "evidence_ref", "confirmed_at_unix",
                 "expires_at_unix", "no_purchased_credits", "no_api_payment_method",
                 "max_requests", "max_requests_per_game"}
+    standing = type(record.get("schema_version")) is int and record["schema_version"] == 2
+    if standing:
+        required = (required - {"expires_at_unix"}) | {"standing_authorized_at_unix", "transport_sha256"}
     # A directly observed missing billing plan is factual evidence that the
     # payment/recharge surface is unavailable; do NOT label this a direct
     # observation of a separate auto-recharge switch.
@@ -398,32 +406,41 @@ def seat_admission(home):
     if (recharge_field not in ({"auto_recharge_off"}, {"no_active_billing_plan"})
             or set(record) != required | recharge_field
             or record[next(iter(recharge_field))] is not True
-            or type(record["schema_version"]) is not int or record["schema_version"] != 1
+            or type(record["schema_version"]) is not int or record["schema_version"] not in (1, 2)
             or record["source"] not in ("owner_confirmation", "native_billing_evidence")
             or not isinstance(record["evidence_ref"], str) or not record["evidence_ref"]
             or len(record["evidence_ref"]) > 256
             or any(record[key] is not True for key in ("no_purchased_credits",
                                                        "no_api_payment_method"))
-            or any(type(record[key]) is not int for key in ("confirmed_at_unix", "expires_at_unix",
+            or any(type(record[key]) is not int for key in ("confirmed_at_unix",
                                                             "max_requests", "max_requests_per_game"))
-            or not record["confirmed_at_unix"] <= now < record["expires_at_unix"]
-            or record["expires_at_unix"] - record["confirmed_at_unix"] > 12 * 3600
+            or (standing and (recharge_field != {"no_active_billing_plan"}
+                             or record["source"] != "native_billing_evidence"
+                             or record["transport_sha256"] != CLIENT_HASH
+                             or type(record["standing_authorized_at_unix"]) is not int
+                             or not 0 < record["confirmed_at_unix"] <= record["standing_authorized_at_unix"] <= now))
+            or (not standing and (type(record["expires_at_unix"]) is not int
+                                  or not record["confirmed_at_unix"] <= now < record["expires_at_unix"]
+                                  or record["expires_at_unix"] - record["confirmed_at_unix"] > 12 * 3600))
             or not 1 <= record["max_requests_per_game"] <= record["max_requests"] <= 1000):
         raise ValueError("current seat admission required")
     # Formatting-only edits must not reset an admission's durable run cap.
     canonical = json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
-    return {"id": hashlib.sha256(canonical).hexdigest(),
-            "expires_at_unix": record["expires_at_unix"],
-            "max_requests": record["max_requests"],
-            "max_requests_per_game": record["max_requests_per_game"]}
+    result = {"id": hashlib.sha256(canonical).hexdigest(),
+              "expires_at_unix": STANDING_SEAT_WIRE_EXPIRY if standing else record["expires_at_unix"],
+              "max_requests": record["max_requests"],
+              "max_requests_per_game": record["max_requests_per_game"]}
+    if standing:
+        result["standing"] = True
+    return result
 
 
 
 def reserve_seat_attempt(home, admission_id, game):
     """Durably reserve before any provider I/O, including unknown delivery.
 
-    One private counter per short-lived factual admission, not a second
-    task/receipt ledger. Same admission survives fresh CLI processes and
+    One private counter per short-lived factual admission, or one per game
+    under a standing admission. Same admission survives fresh CLI processes and
     races; the provider is deliberately outside the lock. Never refund a
     reservation, even when the subsequent request times out.
 
@@ -445,8 +462,13 @@ def reserve_seat_attempt(home, admission_id, game):
     if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
             or info.st_mode & 0o077):
         raise ValueError("unsafe seat counter directory")
-    lock_path = root / (admission_id + ".lock")
-    state_path = root / (admission_id + ".json")
+    # Standing authorization is not a lifetime attempt cap; each game keeps
+    # its own restart-safe cap without resetting a previously used game.
+    game_key = hashlib.sha256(game.encode()).hexdigest()
+    counter_id = (hashlib.sha256((admission_id + ":" + game_key).encode()).hexdigest()
+                  if admission.get("standing") else admission_id)
+    lock_path = root / (counter_id + ".lock")
+    state_path = root / (counter_id + ".json")
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     with os.fdopen(fd, "r+b", buffering=0) as lock:
         info = os.fstat(lock.fileno())
@@ -478,6 +500,7 @@ def reserve_seat_attempt(home, admission_id, game):
             if (not isinstance(counter, dict) or set(counter) != {"admission_id", "total", "games"}
                     or counter["admission_id"] != admission_id or type(counter["total"]) is not int
                     or not isinstance(counter["games"], dict)
+                    or (admission.get("standing") and set(counter["games"]) - {game_key})
                     or any(not re.fullmatch(r"[a-f0-9]{64}", key) or type(count) is not int
                            or not 1 <= count <= admission["max_requests_per_game"]
                            for key, count in counter["games"].items())
@@ -485,7 +508,6 @@ def reserve_seat_attempt(home, admission_id, game):
                     or not 0 <= counter["total"] <= admission["max_requests"]):
                 raise ValueError("invalid seat counter")
         # No raw game identifier or prompt content is persisted.
-        game_key = hashlib.sha256(game.encode()).hexdigest()
         count = counter["games"].get(game_key, 0)
         if counter["total"] >= admission["max_requests"]:
             return "run_limit"
@@ -496,7 +518,7 @@ def reserve_seat_attempt(home, admission_id, game):
         temporary = None
         try:
             with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=root,
-                                             prefix="." + admission_id + "-", delete=False) as out:
+                                             prefix="." + counter_id + "-", delete=False) as out:
                 temporary = Path(out.name)
                 json.dump(counter, out, sort_keys=True, separators=(",", ":"))
                 out.flush()
