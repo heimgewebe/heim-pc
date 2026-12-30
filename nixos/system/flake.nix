@@ -540,6 +540,8 @@
       };
 
       packages.${system} = {
+        # Opt-in, versioned user-profile package; never activates this host.
+        antigravity-cli = import ./modules/antigravity-cli-package.nix { inherit pkgs; };
         grabowski-operator-pinned = import ./modules/grabowski-operator-package.nix { inherit pkgs; };
         # Optional real systemd + socket + MCP VM proof. Never a physical host.
         grabowski-headless-systemd-vm-proof =
