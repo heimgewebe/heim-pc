@@ -191,16 +191,23 @@ class AdviceTests(unittest.TestCase):
     def seat_body(self):
         data = {"game": "fixture-game", "seat": "Ada", "hand": [{"name": "Forest"}],
                 "view": {"players": [{"you": True, "id": "Ada"}, {"id": "B"}], "stack": []},
-                "prompt": {"id": "p1", "answer": [{"type": "act", "actionId": "<id>"}, {"type": "pass"}, {"type": "pass", "exhaustStack": True}], "input": {}}}
+                "prompt": {"id": "p1", "answer": [{"type": "act", "actionId": "<id>"}, {"type": "pass"}],
+                           "input": {"actions": [{"id": "cast-1"}, {"id": "cast-2"}]}}}
         return {"model": "gpt-6-luna", "reasoning": {"effort": "none"}, "instructions": self.main.__globals__["SEAT_INSTRUCTIONS"],
                 "input": json.dumps(data), "store": False, "tools": [], "max_output_tokens": 1024,
                 "text": {"format": {"type": "json_schema", "name": "manabrew_seat_decision", "strict": True,
                                     "schema": {"type": "object",
                                                "properties": {"prompt": {"type": "string", "enum": ["p1"]},
-                                                              "type": {"type": "string", "enum": ["act", "pass"]},
-                                                              "answer_json": {"type": "string"}},
-                                               "required": ["prompt", "type", "answer_json"],
+                                                              "answer": {"anyOf": [
+                                                                  self.form("act", actionId={"type": "string", "enum": ["cast-1", "cast-2"]}),
+                                                                  self.form("pass", exhaustStack={"type": "boolean"})]}},
+                                               "required": ["prompt", "answer"],
                                                "additionalProperties": False}}}}
+
+    @staticmethod
+    def form(kind, **fields):
+        return {"type": "object", "properties": {"type": {"type": "string", "enum": [kind]}, **fields},
+                "required": ["type", *fields], "additionalProperties": False}
 
     def seat_call(self, body):
         envelope = {"admission_id": self.admission_id(),
@@ -321,13 +328,13 @@ class AdviceTests(unittest.TestCase):
     def test_own_answers_and_refusal_are_the_only_extra_context(self):
         self.seat_transport("    return {'status': 'completed', 'output': [], 'usage': {}}\n")
         own = {"prompt": "payManaCost", "answer": {"type": "act", "actionId": "untap:1"}, "action": "undoMana: Forest"}
-        refusal = {"type": "chooseCardsDecision", "answer_json": "[]", "reason": "must hold exactly one JSON object"}
+        refusal = {"answer": '{"type":"act"}', "reason": "action not offered: undefined"}
         for extra, accepted in (
                 ({"recent": [own], "rejected": refusal}, True), ({"recent": [own] * 8}, True),
                 ({"recent": [own] * 9}, False), ({"recent": own}, False), ({"recent": ["free text"]}, False),
                 ({"recent": [{**own, "hand": ["foreign"]}]}, False), ({"rejected": "free text"}, False),
                 ({"rejected": {**refusal, "library": "foreign"}}, False), ({"rejected": {"reason": "x"}}, False),
-                ({"rejected": {**refusal, "answer_json": "token: fixture-secret"}}, False),
+                ({"rejected": {**refusal, "answer": "token: fixture-secret"}}, False),
                 ({"history": []}, False)):
             body = self.seat_body()
             body["input"] = json.dumps({**json.loads(body["input"]), **extra})
@@ -338,13 +345,35 @@ class AdviceTests(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         self.seat_call(body)
 
-    def test_answer_type_is_bound_to_the_offered_forms(self):
-        self.seat_transport("    raise AssertionError('must never send an open answer schema')\n")
-        for types in (["act"], ["act", "pass", "cancel"], ["pass", "act"]):
+    def test_answer_schema_only_selects_from_its_own_prompt(self):
+        self.seat_transport("    return {'status': 'completed', 'output': [], 'usage': {}}\n")
+        ids = {"type": "string", "enum": ["cast-2"]}
+        body = self.seat_body()
+        choices = body["text"]["format"]["schema"]["properties"]["answer"]
+        choices["anyOf"] = [self.form("act", actionId=ids), self.form("pass", until={
+            "type": "object", "properties": {"playerId": {"type": "string", "enum": ["B"]},
+                                             "phase": {"type": "string", "enum": ["main2"]}},
+            "required": ["playerId", "phase"], "additionalProperties": False}),
+            self.form("act", chosen={"type": "array", "items": ids, "minItems": 0, "maxItems": 1},
+                      damage={"type": "integer", "minimum": 0, "maximum": 3})]
+        self.assertEqual(self.seat_call(body)["status"], "completed")
+        self.seat_transport("    raise AssertionError('must never send another schema')\n")
+        act = self.form("act", actionId=ids)
+        for wrong in ([], [self.form("cancel")], [self.form("act", actionId={"type": "string", "enum": ["foreign"]})],
+                      [self.form("act", actionId={"type": "string", "enum": []})],
+                      [self.form("act", actionId={**ids, "description": "free text"})],
+                      [self.form("act", actionId={"$ref": "#"})], [self.form("act", foreign=ids)],
+                      [self.form("act", damage={"type": "integer", "minimum": "0"})],
+                      [{**act, "additionalProperties": True}], [{**act, "required": ["type"]}],
+                      [{**act, "description": "free text"}], [ids], [act] * 9, {"act": act}, "act"):
             body = self.seat_body()
-            body["text"]["format"]["schema"]["properties"]["type"]["enum"] = types
-            with self.subTest(types=types), self.assertRaises(ValueError):
+            body["text"]["format"]["schema"]["properties"]["answer"] = {"anyOf": wrong}
+            with self.subTest(wrong=str(wrong)[:90]), self.assertRaises(ValueError):
                 self.seat_call(body)
+        body = self.seat_body()
+        body["text"]["format"]["schema"]["properties"]["answer"]["description"] = "free text"
+        with self.assertRaises(ValueError):
+            self.seat_call(body)
         for forms in (["pass"], [{}], [{"type": 1}]):
             body = self.seat_body()
             data = json.loads(body["input"])
