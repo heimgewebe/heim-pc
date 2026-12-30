@@ -415,9 +415,9 @@ class AdviceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.seat_call(body)
 
-    def seat_run(self, envelope):
+    def seat_run(self, envelope, entry=None):
         # The installed command as the seat adapter calls it.
-        result = subprocess.run([sys.executable, "-I", self.seat_subprocess(), "seat-responses"],
+        result = subprocess.run([sys.executable, "-I", entry or self.seat_subprocess(), "seat-responses"],
                                 input=envelope if isinstance(envelope, str) else json.dumps(envelope),
                                 env={"HOME": str(self.home), "PATH": os.environ["PATH"]},
                                 text=True, capture_output=True, timeout=5)
@@ -528,8 +528,9 @@ class AdviceTests(unittest.TestCase):
         self.admission_path.write_text(json.dumps(self.admission))
         sent = self.counting_transport()
         call = {"admission_id": self.admission_id(), "body": self.seat_body()}
+        entry = self.seat_subprocess()
         with ThreadPoolExecutor(max_workers=8) as pool:
-            results = list(pool.map(lambda _: self.seat_run(call), range(8)))
+            results = list(pool.map(lambda _: self.seat_run(call, entry), range(8)))
         self.assertEqual(sum(reply.get("status") == "completed" for reply in results), 3)
         self.assertEqual(results.count({"error": "run_limit"}), 5)
         self.assertEqual(sent(), 3)
