@@ -24,8 +24,8 @@ let
   # An application profile with the old lock is incompatible with this base
   # and falls back to the system operator until the next app release.
   # The integrity manifest hashes actual entrypoint bytes, not this label.
-  expectedReleaseId = "d3acfcef-nixos-lock2c465672c7f5-contractf95122db159b";
-  expectedRevision = "d3acfcef5cd3edc54ef89de906773c115cf5dae1";
+  expectedReleaseId = "040ffd46-nixos-lock2c465672c7f5-contractf95122db159b";
+  expectedRevision = "040ffd46bea1a2d15967e09201e7ab59004e0f9b";
   expectedLockSha256 = "2c465672c7f5599f3143967478c69e2d148bf6fa910e46fca58d614786d58a5d";
   # systemd After=grabowski-operator.service waits for process start, not
   # the MCP listener. A GET without MCP session legitimately returns HTTP 406
