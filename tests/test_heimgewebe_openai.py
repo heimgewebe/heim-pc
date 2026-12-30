@@ -191,14 +191,15 @@ class AdviceTests(unittest.TestCase):
     def seat_body(self):
         data = {"game": "fixture-game", "seat": "Ada", "hand": [{"name": "Forest"}],
                 "view": {"players": [{"you": True, "id": "Ada"}, {"id": "B"}], "stack": []},
-                "prompt": {"id": "p1", "answer": ["pass"], "input": {}}}
+                "prompt": {"id": "p1", "answer": [{"type": "act", "actionId": "<id>"}, {"type": "pass"}, {"type": "pass", "exhaustStack": True}], "input": {}}}
         return {"model": "gpt-6-luna", "reasoning": {"effort": "none"}, "instructions": self.main.__globals__["SEAT_INSTRUCTIONS"],
                 "input": json.dumps(data), "store": False, "tools": [], "max_output_tokens": 1024,
                 "text": {"format": {"type": "json_schema", "name": "manabrew_seat_decision", "strict": True,
                                     "schema": {"type": "object",
                                                "properties": {"prompt": {"type": "string", "enum": ["p1"]},
+                                                              "type": {"type": "string", "enum": ["act", "pass"]},
                                                               "answer_json": {"type": "string"}},
-                                               "required": ["prompt", "answer_json"],
+                                               "required": ["prompt", "type", "answer_json"],
                                                "additionalProperties": False}}}}
 
     def seat_call(self, body):
@@ -315,6 +316,41 @@ class AdviceTests(unittest.TestCase):
             data[section]["private"] = ["foreign"]
             body["input"] = json.dumps(data)
             with self.subTest(section=section), self.assertRaises(ValueError):
+                self.seat_call(body)
+
+    def test_own_answers_and_refusal_are_the_only_extra_context(self):
+        self.seat_transport("    return {'status': 'completed', 'output': [], 'usage': {}}\n")
+        own = {"prompt": "payManaCost", "answer": {"type": "act", "actionId": "untap:1"}, "action": "undoMana: Forest"}
+        refusal = {"type": "chooseCardsDecision", "answer_json": "[]", "reason": "must hold exactly one JSON object"}
+        for extra, accepted in (
+                ({"recent": [own], "rejected": refusal}, True), ({"recent": [own] * 8}, True),
+                ({"recent": [own] * 9}, False), ({"recent": own}, False), ({"recent": ["free text"]}, False),
+                ({"recent": [{**own, "hand": ["foreign"]}]}, False), ({"rejected": "free text"}, False),
+                ({"rejected": {**refusal, "library": "foreign"}}, False), ({"rejected": {"reason": "x"}}, False),
+                ({"rejected": {**refusal, "answer_json": "token: fixture-secret"}}, False),
+                ({"history": []}, False)):
+            body = self.seat_body()
+            body["input"] = json.dumps({**json.loads(body["input"]), **extra})
+            with self.subTest(extra=str(extra)[:80]):
+                if accepted:
+                    self.assertEqual(self.seat_call(body)["status"], "completed")
+                else:
+                    with self.assertRaises(ValueError):
+                        self.seat_call(body)
+
+    def test_answer_type_is_bound_to_the_offered_forms(self):
+        self.seat_transport("    raise AssertionError('must never send an open answer schema')\n")
+        for types in (["act"], ["act", "pass", "cancel"], ["pass", "act"]):
+            body = self.seat_body()
+            body["text"]["format"]["schema"]["properties"]["type"]["enum"] = types
+            with self.subTest(types=types), self.assertRaises(ValueError):
+                self.seat_call(body)
+        for forms in (["pass"], [{}], [{"type": 1}]):
+            body = self.seat_body()
+            data = json.loads(body["input"])
+            data["prompt"]["answer"] = forms
+            body["input"] = json.dumps(data)
+            with self.subTest(forms=forms), self.assertRaises(ValueError):
                 self.seat_call(body)
 
     def test_current_run_admission_required_and_bound(self):
