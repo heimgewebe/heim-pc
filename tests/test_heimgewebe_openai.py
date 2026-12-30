@@ -18,6 +18,10 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 
 
+# Magic's seat-client.test.mjs pins the same value for the text which its adapter sends.
+SEAT_INSTRUCTIONS_SHA256 = "05ce8a0d94323cb6eb97f2ec4de05565a838982540d5f46b773554ab2b57e74b"
+
+
 class AdviceTests(unittest.TestCase):
     def setUp(self):
         module = runpy.run_path(str(ROOT / "scripts/heimgewebe_openai.py"))
@@ -272,7 +276,7 @@ class AdviceTests(unittest.TestCase):
             report = json.loads(out.getvalue())
             self.assertEqual(report, {"client_verified": True, "billing_probe": False,
                                       "route": "nonpaying_personal_no_fallback", "model": "gpt-6-luna",
-                                      "reasoning_effort": "none", "cost_basis": "current_nonpaying_personal_prerequisite",
+                                      "reasoning_effort": "none", "seat_contract": 2, "cost_basis": "current_nonpaying_personal_prerequisite",
                                       "admission": {"id": self.admission_id(),
                                                     "expires_at_unix": self.admission["expires_at_unix"],
                                                     "max_requests": 8, "max_requests_per_game": 8}})
@@ -344,6 +348,44 @@ class AdviceTests(unittest.TestCase):
                 else:
                     with self.assertRaises(ValueError):
                         self.seat_call(body)
+
+    def decision_view(self, **change):
+        # The second contract, as Magic's seat-openai.mjs sends it.
+        body = self.seat_body()
+        [body["instructions"]] = [text for text, contract in self.main.__globals__["SEAT_CONTRACTS"].items() if contract == 2]
+        data = json.loads(body["input"])
+        data["view"]["activePlaneNames"] = ["Bant"]
+        data["view"]["players"][1]["battlefield"] = [{"id": "c1", "name": "Mouse", "face": "Mouse #2", "token": True}]
+        body["input"] = json.dumps({
+            **data, "revision": "0a1b2c3d-7",
+            "cards": [{"name": "Mouse", "face": "Mouse #2", "types": "Creature", "keywords": ["Flying"], "text": "Flying"},
+                      {"name": "Forest", "types": "Land", "textOmitted": True}],
+            "known": [{"zone": "hand", "id": "c2", "name": "Forest", "ownerId": "B"}],
+            "log": [{"turn": 3, "step": "main1", "text": "B cast Mouse"}], "omitted": ["recent"], **change})
+        return body
+
+    def test_both_seat_contracts_are_accepted_but_never_mixed(self):
+        self.seat_transport("    return {'status': 'completed', 'output': [], 'usage': {}}\n")
+        instructions = self.decision_view()["instructions"]
+        self.assertEqual(hashlib.sha256(instructions.encode()).hexdigest(), SEAT_INSTRUCTIONS_SHA256)
+        for body in (self.seat_body(), self.decision_view()):
+            self.assertEqual(self.seat_call(body)["status"], "completed")
+        self.seat_transport("    raise AssertionError('must never send a mixed contract')\n")
+        for body in ({**self.decision_view(), "instructions": self.seat_body()["instructions"]},
+                     {**self.seat_body(), "instructions": instructions}):
+            with self.assertRaises(ValueError):
+                self.seat_call(body)
+
+    def test_decision_view_carries_nothing_but_its_own_fields(self):
+        self.seat_transport("    raise AssertionError('must never send another view')\n")
+        known = {"zone": "hand", "id": "c2", "name": "Forest", "ownerId": "B"}
+        for change in ({"cards": {}}, {"cards": [{"types": "Land"}]}, {"cards": [{"name": "Forest", "owner": "foreign"}]},
+                       {"cards": [{"name": "Forest", "text": "api_key: fixture-secret"}]},
+                       {"known": [{**known, "zone": "sideboard"}]}, {"known": [{"zone": "hand", "name": "Forest"}]},
+                       {"known": "Forest"}, {"log": ["free text"]}, {"log": [{"text": "x", "chat": "foreign"}]},
+                       {"log": [{"text": "x"}] * 21}, {"omitted": ["hand"]}, {"revision": 7}, {"journal": []}):
+            with self.subTest(change=str(change)[:80]), self.assertRaises(ValueError):
+                self.seat_call(self.decision_view(**change))
 
     def test_answer_schema_only_selects_from_its_own_prompt(self):
         self.seat_transport("    return {'status': 'completed', 'output': [], 'usage': {}}\n")
