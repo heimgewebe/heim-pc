@@ -655,6 +655,53 @@ class AdviceTests(unittest.TestCase):
             with self.subTest(value=value):
                 self.assertEqual(validate(response), {"error": "chat_reply_invalid", "usage": {"input_tokens": 12}})
 
+    def test_public_chat_error_envelopes_and_malformed_usage_never_escape(self):
+        validate = self.main.__globals__["public_chat_response"]
+        for malformed in (None, [], ["error"], "error", 42, False):
+            with self.subTest(malformed=malformed):
+                self.assertEqual(validate(malformed), {"error": "chat_reply_invalid", "usage": None})
+        usage = {"input_tokens": 12, "output_tokens": 4, "total_tokens": 16}
+        private = {"output": [{"type": "reasoning", "text": "PRIVATE"}], "reasoning": "PRIVATE",
+                   "usage": {**usage, "private": "PRIVATE"}, "detail": "PRIVATE"}
+        for error in ("credit_balance_exhausted", "provider_transient", "model_unavailable",
+                      "provider_unavailable", "transport_refused"):
+            self.assertEqual(validate({**private, "error": error}), {"error": error, "usage": usage})
+        for error in ({"message": "PRIVATE"}, ["PRIVATE"], "unrecognized PRIVATE", False):
+            self.assertEqual(validate({**private, "error": error}),
+                             {"error": "chat_reply_invalid", "usage": usage})
+        complete = {**private, "error": None, "status": "completed", "output": [
+            {"type": "reasoning", "text": "PRIVATE"},
+            {"type": "message", "role": "assistant", "content": [
+                {"type": "output_text", "text": json.dumps({"text": "Guter Zug!"})}]}]}
+        self.assertEqual(validate(complete), {"status": "completed", "text": "Guter Zug!", "usage": usage})
+        self.assertEqual(validate({**complete, "usage": {"input_tokens": True, "output_tokens": -1,
+                         "total_tokens": "PRIVATE"}}),
+                         {"status": "completed", "text": "Guter Zug!", "usage": None})
+
+    def test_public_chat_malformed_provider_results_keep_counter_and_next_decision(self):
+        sent = self.counting_transport(
+            "    if body['text']['format']['name'] == 'manabrew_table_chat':\n"
+            "        if 'malformed-public' in body['input']: return None\n"
+            "        return {'status': 'incomplete', 'output': [{'type': 'reasoning', 'text': 'PRIVATE'}],"
+            " 'usage': {'input_tokens': 12, 'output_tokens': 4, 'total_tokens': 16, 'private': 'PRIVATE'}}\n"
+            "    return {'status': 'completed', 'output': [], 'usage': {}}\n")
+        self.chat_admission()
+        malformed = self.chat_envelope()
+        # Game IDs never enter the provider body, so select via public text.
+        malformed["public"]["line"]["text"] = "@Ada malformed-public"
+        self.assertEqual(self.seat_run(malformed, command="seat-chat"),
+                         {"error": "provider_unavailable"})
+        self.assertEqual(self.seat_run(self.chat_envelope(), command="seat-chat"),
+                         {"error": "chat_reply_invalid", "usage": {
+                             "input_tokens": 12, "output_tokens": 4, "total_tokens": 16}})
+        self.assertEqual(self.seat_call(self.seat_body())["status"], "completed")
+        self.assertEqual(sent(), 3)
+        root = self.home / ".local/state/heimgewebe/openai-seat-attempts"
+        counters = list(root.glob("*.json"))
+        self.assertEqual(len(counters), 1)
+        counter = json.loads(counters[0].read_text())
+        self.assertEqual((counter["total"], counter["chat_attempts"]), (3, 2))
+
     def test_native_chat_provider_grant_exhaustion_no_fallback(self):
         self.seat_transport("    raise urllib.error.HTTPError(url,429,'fixture',None,io.BytesIO(b'{\"error\":{\"code\":\"credit_balance_exhausted\"}}'))\n")
         self.chat_admission()

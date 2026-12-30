@@ -363,10 +363,26 @@ def validated_seat_chat(envelope):
 def public_chat_response(response):
     # Never forward raw model output or reasoning through this public channel.
     # Keep usage available even if a sent response cannot be displayed.
-    if "error" in response:
-        return response
-    usage = response.get("usage")
+    usage = None
+    if isinstance(response, dict):
+        raw_usage = response.get("usage")
+        if isinstance(raw_usage, dict):
+            # Usage is accounting only, not a second output channel. The seat
+            # consumes these three safe integer counters and treats absent or
+            # inconsistent accounting as unknown rather than retrying chat.
+            usage = {key: value for key in ("input_tokens", "output_tokens", "total_tokens")
+                     if type(value := raw_usage.get(key)) is int and 0 <= value <= 9007199254740991} or None
     try:
+        if not isinstance(response, dict):
+            raise ValueError("invalid chat response")
+        error = response.get("error")
+        if error is not None:
+            # Only seat_response's closed transport codes may cross the public
+            # boundary. Never relay provider error objects or any other fields.
+            if isinstance(error, str) and error in {"credit_balance_exhausted", "provider_transient",
+                    "model_unavailable", "provider_unavailable", "transport_refused"}:
+                return {"error": error, **({"usage": usage} if usage is not None else {})}
+            raise ValueError("invalid chat error")
         if response.get("status") != "completed":
             raise ValueError("chat incomplete")
         items = [item for item in response["output"] if item.get("type") == "message"]
