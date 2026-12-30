@@ -8,6 +8,7 @@ import re
 import stat
 import sys
 import urllib.error
+import time
 
 # Private transport contains host-specific routing IDs. It exports functions
 # only. The installed command is a symlink to this single decision point.
@@ -149,11 +150,18 @@ def seat_response(source, body):
                 pass
             finally:
                 error.close()
-            raise SeatResponse({"error": "credit_balance_exhausted"
-                                if error.code in (402, 429) and code == "credit_balance_exhausted"
-                                else "provider_unavailable"}) from None
+            if error.code in (402, 429) and code == "credit_balance_exhausted":
+                outcome = "credit_balance_exhausted"
+            elif error.code == 429 or 500 <= error.code < 600:
+                outcome = "provider_transient"
+            else:
+                outcome = "provider_unavailable"
+            raise SeatResponse({"error": outcome}) from None
+        except (TimeoutError, urllib.error.URLError, OSError):
+            # Unknown delivery/usage remains unmeasured; the client may retry
+            # only after native reissue, and must count each attempt.
+            raise SeatResponse({"error": "provider_transient"}) from None
         except Exception:
-            # Unknown delivery or usage is terminal for the caller's run.
             raise SeatResponse({"error": "provider_unavailable"}) from None
         if not isinstance(result, dict):
             raise SeatResponse({"error": "provider_unavailable"})
@@ -171,6 +179,43 @@ def seat_response(source, body):
     except Exception:
         return {"error": "provider_unavailable"}
     return {"error": "provider_unavailable"}
+
+
+
+def seat_admission(home):
+    # Local, run-specific factual evidence recorded by the owner/authorized
+    # operator only after current confirmation of the linked Personal account.
+    # This file is NOT a billing probe or a cryptographic financial guarantee.
+    path = home / ".config/heimgewebe/openai-personal-seat-admission.v1.json"
+    if path.resolve() != path or path.parent.stat().st_mode & 0o022:
+        raise ValueError("unsafe seat admission")
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as src:
+        info = os.fstat(src.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_mode & 0o177 or info.st_size > 8192):
+            raise ValueError("unsafe seat admission")
+        raw = src.read(8193)
+    record = json.loads(raw)
+    now = int(time.time())
+    required = {"schema_version", "source", "evidence_ref", "confirmed_at_unix",
+                "expires_at_unix", "no_purchased_credits", "no_api_payment_method",
+                "auto_recharge_off", "max_requests", "max_requests_per_game"}
+    if (set(record) != required or record["schema_version"] != 1
+            or record["source"] not in ("owner_confirmation", "native_billing_evidence")
+            or not isinstance(record["evidence_ref"], str) or not record["evidence_ref"]
+            or len(record["evidence_ref"]) > 256
+            or any(record[key] is not True for key in ("no_purchased_credits",
+                                                       "no_api_payment_method", "auto_recharge_off"))
+            or any(type(record[key]) is not int for key in ("confirmed_at_unix", "expires_at_unix",
+                                                            "max_requests", "max_requests_per_game"))
+            or not record["confirmed_at_unix"] <= now < record["expires_at_unix"]
+            or record["expires_at_unix"] - record["confirmed_at_unix"] > 12 * 3600
+            or not 1 <= record["max_requests_per_game"] <= record["max_requests"] <= 1000):
+        raise ValueError("current seat admission required")
+    return {"id": hashlib.sha256(raw).hexdigest(),
+            "expires_at_unix": record["expires_at_unix"],
+            "max_requests": record["max_requests"],
+            "max_requests_per_game": record["max_requests_per_game"]}
 
 
 def check(home, *, seat=False):
@@ -217,17 +262,27 @@ def main(args):
         return 0
     if args == ["seat-doctor"]:
         check(home, seat=True)
+        try:
+            admission = seat_admission(home)
+        except (OSError, ValueError, TypeError, KeyError):
+            admission = None
         print(json.dumps({"client_verified": True, "billing_probe": False,
                           "route": "nonpaying_personal_no_fallback", "model": SEAT_MODEL,
                           "reasoning_effort": SEAT_REASONING_EFFORT,
-                          "cost_basis": "owner_confirmed_nonpaying_personal"}))
+                          "cost_basis": "current_nonpaying_personal_prerequisite",
+                          "admission": admission}))
         return 0
     if args == ["seat-responses"]:
         raw = sys.stdin.read(131073)
         if len(raw.encode()) > 131072:
             raise ValueError("seat request too large")
-        body = validated_seat_request(raw)
+        envelope = json.loads(raw)
+        if set(envelope) != {"admission_id", "body"}:
+            raise ValueError("unexpected seat envelope")
+        body = validated_seat_request(json.dumps(envelope["body"], ensure_ascii=False))
         source, _ = check(home, seat=True)
+        if seat_admission(home)["id"] != envelope["admission_id"]:
+            raise ValueError("seat admission changed")
         print(json.dumps(seat_response(source, body)))
         return 0
     prompt = sys.stdin.read(16001)

@@ -7,6 +7,7 @@ from pathlib import Path
 import runpy
 import subprocess
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -29,6 +30,14 @@ class AdviceTests(unittest.TestCase):
         self.config = home / ".config/heimgewebe/operator-entry.v1.json"
         self.config.parent.mkdir(parents=True)
         self.config.write_bytes((ROOT / "manifest/operator-entry.v1.json").read_bytes())
+        self.admission_path = self.config.with_name("openai-personal-seat-admission.v1.json")
+        self.admission = {"schema_version": 1, "source": "owner_confirmation",
+                          "evidence_ref": "fixture-only", "confirmed_at_unix": int(time.time()),
+                          "expires_at_unix": int(time.time()) + 600,
+                          "no_purchased_credits": True, "no_api_payment_method": True,
+                          "auto_recharge_off": True, "max_requests": 8, "max_requests_per_game": 8}
+        self.admission_path.write_text(json.dumps(self.admission))
+        self.admission_path.chmod(0o600)
         self.installed_hash = module["CLIENT_HASH"]
         self.main.__globals__["CLIENT_HASH"] = hashlib.sha256(self.client.read_bytes()).hexdigest()
         home_patch = patch.object(Path, "home", return_value=home)
@@ -189,7 +198,9 @@ class AdviceTests(unittest.TestCase):
                                                "additionalProperties": False}}}}
 
     def seat_call(self, body):
-        with patch("sys.stdin", io.StringIO(json.dumps(body))), contextlib.redirect_stdout(io.StringIO()) as out:
+        envelope = {"admission_id": hashlib.sha256(self.admission_path.read_bytes()).hexdigest(),
+                    "body": body}
+        with patch("sys.stdin", io.StringIO(json.dumps(envelope))), contextlib.redirect_stdout(io.StringIO()) as out:
             self.assertEqual(self.main(["seat-responses"]), 0)
             return json.loads(out.getvalue())
 
@@ -217,8 +228,8 @@ class AdviceTests(unittest.TestCase):
         for effect, code in (
                 ('    raise urllib.error.HTTPError(url,429,\'fixture\',None,io.BytesIO(b\'{"error":{"code":"credit_balance_exhausted"}}\'))\n',
                  "credit_balance_exhausted"),
-                ("    raise urllib.error.HTTPError(url,429,'fixture',None,io.BytesIO(b'{}'))\n", "provider_unavailable"),
-                ("    raise TimeoutError('secret-not-for-output')\n", "provider_unavailable")):
+                ("    raise urllib.error.HTTPError(url,429,'fixture',None,io.BytesIO(b'{}'))\n", "provider_transient"),
+                ("    raise TimeoutError('secret-not-for-output')\n", "provider_transient")):
             with self.subTest(code=code):
                 self.seat_transport(effect)
                 self.assertEqual(self.seat_call(self.seat_body()), {"error": code})
@@ -249,7 +260,10 @@ class AdviceTests(unittest.TestCase):
             report = json.loads(out.getvalue())
             self.assertEqual(report, {"client_verified": True, "billing_probe": False,
                                       "route": "nonpaying_personal_no_fallback", "model": "gpt-6-luna",
-                                      "reasoning_effort": "none", "cost_basis": "owner_confirmed_nonpaying_personal"})
+                                      "reasoning_effort": "none", "cost_basis": "current_nonpaying_personal_prerequisite",
+                                      "admission": {"id": hashlib.sha256(self.admission_path.read_bytes()).hexdigest(),
+                                                    "expires_at_unix": self.admission["expires_at_unix"],
+                                                    "max_requests": 8, "max_requests_per_game": 8}})
             run.assert_not_called()
         self.client.write_text("changed")
         with self.assertRaises(ValueError):
@@ -298,3 +312,20 @@ class AdviceTests(unittest.TestCase):
             body["input"] = json.dumps(data)
             with self.subTest(section=section), self.assertRaises(ValueError):
                 self.seat_call(body)
+
+    def test_current_run_admission_required_and_bound(self):
+        self.seat_transport("    raise AssertionError('must never send invalid admission')\n")
+        for key, value in (("auto_recharge_off", False), ("no_purchased_credits", False),
+                           ("expires_at_unix", int(time.time()) - 1), ("max_requests", 1001)):
+            data = {**self.admission, key: value}
+            self.admission_path.write_text(json.dumps(data))
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                self.seat_call(self.seat_body())
+        self.admission_path.write_text(json.dumps(self.admission))
+        with patch("sys.stdin", io.StringIO(json.dumps({"admission_id": "wrong", "body": self.seat_body()}))):
+            with self.assertRaises(ValueError):
+                self.main(["seat-responses"])
+        self.admission_path.unlink()
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.main(["seat-doctor"])
+            self.assertIsNone(json.loads(out.getvalue())["admission"])
