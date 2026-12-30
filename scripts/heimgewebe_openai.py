@@ -217,6 +217,11 @@ def validated_decision_view(data):
         raise ValueError("invalid decision view")
 
 
+SEAT_SECRET = re.compile(SECRET.pattern.replace("|token)", ")"), SECRET.flags)
+TOKEN_ASSIGNMENT = re.compile(
+    r"(?:^|[{\x22])(?:token|(?:access|refresh|auth|bearer)[_ -]?token)\s*[\x22\x27]?\s*[:=]\s*\S", re.I | re.M)
+
+
 def validated_seat_request(raw):
     # The only private context accepted is the existing ManaBrew seat decision
     # shape. The caller must enforce own-seat authorization at the source.
@@ -239,12 +244,10 @@ def validated_seat_request(raw):
     # "Sacrifice this token: Add ..." is normal Magic rules text. Generic
     # credential-like assignments remain blocked through structural keys,
     # unmistakable key patterns and token assignments at a field boundary.
-    seat_secret = re.compile(SECRET.pattern.replace("|token)", ")"), SECRET.flags)
-    token_assignment = re.compile(r"(?:^|[{\x22])(?:token|(?:access|refresh|auth|bearer)[_ -]?token)\s*[\x22\x27]?\s*[:=]\s*\S", re.I | re.M)
     pending = [data]
     while pending:
         value = pending.pop()
-        if isinstance(value, str) and (seat_secret.search(value) or token_assignment.search(value)):
+        if isinstance(value, str) and (SEAT_SECRET.search(value) or TOKEN_ASSIGNMENT.search(value)):
             raise ValueError("sensitive seat input")
         if isinstance(value, dict):
             for key, entry in value.items():
@@ -323,7 +326,7 @@ def _public_chat_string(value, maximum, *, empty=False):
 def _public_chat_rules(value):
     # Rules text such as "Sacrifice this token: Add {G}" is no credential.
     if (not isinstance(value, str) or len(value) > 2000 or re.search(r"[\x00-\x1f\x7f]", value)
-            or re.search(SECRET.pattern.replace("|token)", ")"), value, SECRET.flags)):
+            or SEAT_SECRET.search(value) or TOKEN_ASSIGNMENT.search(value)):
         raise ValueError("invalid public rules text")
     return value
 

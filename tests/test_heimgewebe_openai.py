@@ -687,6 +687,7 @@ class AdviceTests(unittest.TestCase):
                        {"log": [{**event, "playerId": "player-1"}]}, {"log": [{**event, "turn": "3"}]},
                        {"log": [{**event, "text": "a\nb"}]}, {"cards": [card] * 81},
                        {"cards": [{**card, "flavorText": "lore"}]}, {"cards": [{**card, "text": "password: fixture"}]},
+                       {"cards": [{**card, "text": "token=fixture"}]}, {"log": [{**event, "text": "Access token: fixture"}]},
                        {"cards": [{**card, "text": "x" * 1900}] * 10}):
             with self.subTest(change=str(change)[:80]):
                 self.assertEqual(self.seat_run(self.chat_table(**change), command="seat-chat"), {"error": "request_refused"})
