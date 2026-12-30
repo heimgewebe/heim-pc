@@ -527,6 +527,54 @@ class AdviceTests(unittest.TestCase):
         self.assertEqual(self.seat_call(body)["status"], "completed")
         self.assertEqual(self.seat_call(body), {"error": "run_limit"})
 
+    def standing_admission(self):
+        record = dict(self.admission)
+        record.pop("expires_at_unix")
+        record.pop("auto_recharge_off")
+        record.update(schema_version=2, source="native_billing_evidence",
+                      no_active_billing_plan=True, confirmed_at_unix=1,
+                      standing_authorized_at_unix=2,
+                      transport_sha256=self.main.__globals__["CLIENT_HASH"],
+                      max_requests=1, max_requests_per_game=1)
+        self.admission_path.write_text(json.dumps(record))
+        return record
+
+    def test_standing_admission_survives_expiry_and_limits_each_distinct_game(self):
+        self.seat_transport("    return {'status': 'completed', 'output': [], 'usage': {}}\n")
+        record = self.standing_admission()
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.main(["seat-doctor"])
+        admitted = json.loads(out.getvalue())["admission"]
+        self.assertTrue(admitted["standing"])
+        self.assertGreater(admitted["expires_at_unix"], time.time())
+        body = self.seat_body()
+        self.assertEqual(self.seat_call(body)["status"], "completed")
+        self.admission_path.write_text(json.dumps(record, indent=2))
+        self.assertEqual(self.seat_call(body), {"error": "run_limit"})
+        data = json.loads(body["input"])
+        data["game"] = "fixture-game-2"
+        body["input"] = json.dumps(data)
+        self.assertEqual(self.seat_call(body)["status"], "completed")
+        self.assertEqual(self.seat_call(body), {"error": "run_limit"})
+
+    def test_standing_admission_revocation_or_route_change_prevents_send(self):
+        sent = self.counting_transport()
+        record = self.standing_admission()
+        for key, value in (("transport_sha256", "0" * 64),
+                           ("no_active_billing_plan", False),
+                           ("no_purchased_credits", False),
+                           ("no_api_payment_method", False),
+                           ("standing_authorized_at_unix", int(time.time()) + 600),
+                           ("source", "owner_confirmation")):
+            self.admission_path.write_text(json.dumps({**record, key: value}))
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                self.seat_call(self.seat_body())
+        self.admission_path.write_text(json.dumps(record))
+        envelope = {"admission_id": self.admission_id(), "body": self.seat_body()}
+        self.admission_path.unlink()
+        self.assertEqual(self.seat_run(envelope), {"error": "admission_refused"})
+        self.assertEqual(sent(), 0)
+
     def test_corrupted_counter_fails_closed(self):
         self.seat_transport("    return {'status': 'completed', 'output': [], 'usage': {}}\n")
         body = self.seat_body()
