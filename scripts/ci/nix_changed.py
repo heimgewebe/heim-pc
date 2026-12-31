@@ -33,6 +33,7 @@ NIX_EXACT_PATHS = frozenset(
         "scripts/home_hygiene.py",
         "scripts/heimberry_deadman.py",
         "scripts/incident_recorder.py",
+        "scripts/keepass_drive_guard.py",
         "scripts/generate_nixos_program_inventory.py",
         "scripts/network_link_diagnostics.py",
         "scripts/ethernet_rx_recovery.py",
