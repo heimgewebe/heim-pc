@@ -5,7 +5,6 @@ import json
 from pathlib import Path
 import subprocess
 import tempfile
-import time
 import unittest
 from unittest.mock import patch
 
@@ -116,9 +115,13 @@ class CycleTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.path = Path(self.tmp.name) / "state.json"
-        now = time.monotonic()
+        # A fresh runner may have less uptime than the required stall window.
+        clock = patch.object(recovery, "time", spec_set=["monotonic"])
+        self.addCleanup(clock.stop)
+        self.now = 120.0
+        clock.start().monotonic.return_value = self.now
         recovery.save_state(self.path, {"healthy_identity": LINK,
-                                       "first_stall": {"at": now - 60, "rx": 20, "tx": 37, "changes": 10},
+                                       "first_stall": {"at": self.now - 60, "rx": 20, "tx": 37, "changes": 10},
                                        "attempted": False, "last_attempt": None})
 
     def test_revalidate_before_dispatch(self):
@@ -139,7 +142,7 @@ class CycleTests(unittest.TestCase):
 
     def test_old_timestamp_only_state_fails_closed(self):
         state = recovery.load_state(self.path)
-        state["first_stall"] = time.monotonic() - 60
+        state["first_stall"] = self.now - 60
         recovery.save_state(self.path, state)
         with patch.object(recovery, "run") as action:
             with self.assertRaises(ValueError):
