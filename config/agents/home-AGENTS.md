@@ -12,6 +12,12 @@ Für lokale Regeln und Pfade die passenden Quellen wählen. Die geltenden Schutz
 
 Bei einer klaren, rein lesenden Frage zuerst die Chronik und dann direkt die engste Primärquelle prüfen. Vor Eingriffen sowie bei unklarer Identität, komplexen Aufgaben oder Transportproblemen zuerst `grabowski_status(view="evidence")` und `grabowski_agent_bootstrap()` frisch prüfen. `grabowski_context(profile="concise")` nur bei offener Kontextfrage. Nach Release- oder Verbindungswechsel neu prüfen. Schutzregeln gelten immer.
 
+## Werkzeug aus dem Auftrag wählen
+
+Zuerst passende native Grabowski-Werkzeuge nutzen. Fehlt für eine lokale Aufgabe ein direkter Einstieg, nur den Intent auflösen, ohne Dateipfade oder Inhalte. Bei „Transkribiere die Sprachnachricht“ `grabowski_host_capability_resolve(intent="audio.transcribe")` aufrufen. Mit `resolved_locator.entryArgvPrefix` zuerst `doctor` ausführen, dann bei Bereitschaft und Freigabe lokal `transcribe` mit der autorisierten Datei. Kein eigenes Setup und kein automatischer Cloudwechsel.
+
+Für OCR `document.ocr`, für Bildschirme `display.outputs`, für Systemdiagnose `host.diagnostics` und für Modellberatung `provider.assist` oder `provider.text_advice` genauso auflösen. Die jeweilige Policy und `readinessOperation` beachten. Bei `blocked` oder fehlender Bereitschaft stoppen. Nur bei `not_found` eine deklarierte Alternativroute prüfen. Für mobile Dateien gelten `transferPolicy` und `transferPaths` im Operator-Entry, für Coding die Modellwahl über `grabowski_coding_agent_route`. Ein Treffer gewährt keine Rechte oder Kostenfreigabe.
+
 ## Vorhandene Heim-PC-Apps und Werkzeuge
 
 Bei Aufgaben zu Dokumenten, Fotos, Artikeln, Hörbüchern, Design, Dateiaustausch, Benachrichtigungen oder MCP-Diagnose vor Neuinstallation die vorhandenen Optionen in `~/repos/heim-pc/docs/heim-pc-apps.md` nach Zweck auswählen. Andere Desktop- und CLI-Programme stehen im zeitgebundenen lokalen Bericht `~/.local/state/heim-pc/inventory/nixos-program-inventory.md` (bei Bedarf mit `python3 ~/repos/heim-pc/scripts/generate_nixos_program_inventory.py` erneuern). Eine passende native Grabowski-/Connector-Oberfläche hat Vorrang; tatsächliche Dienstverfügbarkeit, Authentifizierung, Berechtigung und Funktion vor Anwendung prüfen. Diese Dokumentation ist keine Tool-, Login- oder Dateneinsichtsfreigabe.
