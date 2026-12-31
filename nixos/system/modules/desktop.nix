@@ -45,6 +45,7 @@ in {
     # Host-side desktop entry only: the existing infra release owns the CLI.
     # Install only for the account owning the cockpit and its tmux sessions.
     users.users.alex.packages = [
+      pkgs.keepassxc
       config.heimPc.browserRelease.launcherPackage
       (pkgs.writeTextDir "share/applications/ssh-cockpit.desktop"
         (builtins.readFile ./ssh-cockpit.desktop))
