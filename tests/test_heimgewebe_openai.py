@@ -21,6 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 # Magic's seat-client.test.mjs pins the same value for the text which its adapter sends.
 SEAT_INSTRUCTIONS_SHA256 = "05ce8a0d94323cb6eb97f2ec4de05565a838982540d5f46b773554ab2b57e74b"
 SEAT_REASONED_INSTRUCTIONS_SHA256 = "d37bfdfbdeaa1be0b5edb923dbbb9dcb5864186b00bb4cd6a3479baa091c5956"
+SEAT_TIMING_INSTRUCTIONS_SHA256 = "845382ec195ccacd3547f749e1f434322b83c2b7daa5952e814c22efe6e8c227"
 
 
 class AdviceTests(unittest.TestCase):
@@ -279,7 +280,7 @@ class AdviceTests(unittest.TestCase):
             report = json.loads(out.getvalue())
             self.assertEqual(report, {"client_verified": True, "billing_probe": False,
                                       "route": "nonpaying_personal_no_fallback", "model": "gpt-6-luna",
-                                      "reasoning_effort": "none", "seat_contract": 2, "seat_contracts": [1, 2, 3], "cost_basis": "current_nonpaying_personal_prerequisite",
+                                      "reasoning_effort": "none", "seat_contract": 2, "seat_contracts": [1, 2, 3, 4], "cost_basis": "current_nonpaying_personal_prerequisite",
                                       "admission": {"id": self.admission_id(),
                                                     "expires_at_unix": self.admission["expires_at_unix"],
                                                     "max_requests": 8, "max_requests_per_game": 8}})
@@ -379,12 +380,13 @@ class AdviceTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.seat_call(body)
 
-    def test_the_third_contract_alone_may_reason_a_little(self):
+    def test_only_the_reasoned_contracts_may_reason_a_little(self):
         self.seat_transport("    return {'status': 'completed', 'output': [], 'usage': {}}\n", effort="low")
-        [text] = [text for text, contract in self.main.__globals__["SEAT_CONTRACTS"].items() if contract == 3]
-        self.assertEqual(hashlib.sha256(text.encode()).hexdigest(), SEAT_REASONED_INSTRUCTIONS_SHA256)
-        reasoned = {**self.decision_view(), "instructions": text, "reasoning": {"effort": "low"}}
-        self.assertEqual(self.seat_call(reasoned)["status"], "completed")
+        for number, digest in ((3, SEAT_REASONED_INSTRUCTIONS_SHA256), (4, SEAT_TIMING_INSTRUCTIONS_SHA256)):
+            [text] = [text for text, contract in self.main.__globals__["SEAT_CONTRACTS"].items() if contract == number]
+            self.assertEqual(hashlib.sha256(text.encode()).hexdigest(), digest)
+            reasoned = {**self.decision_view(), "instructions": text, "reasoning": {"effort": "low"}}
+            self.assertEqual(self.seat_call(reasoned)["status"], "completed")
         self.seat_transport("    raise AssertionError('must never send another effort')\n")
         for body in ({**reasoned, "reasoning": {"effort": "none"}}, {**reasoned, "reasoning": {"effort": "high"}},
                      {**self.decision_view(), "reasoning": {"effort": "low"}}, {**self.seat_body(), "reasoning": {"effort": "low"}}):
@@ -679,6 +681,7 @@ class AdviceTests(unittest.TestCase):
             "    assert public['log'][0]['text']=='Alex cast Awakening Zone' and public['players'][1]['hand']==2\n"
             "    assert 'fixture-game' not in body['input'] and 'at' not in public['line']\n"
             "    assert 'log lists the latest public events' in body['instructions']\n"
+            "    assert 'The player called Ada is you' in body['instructions']\n"
             "    return {'status': 'completed', 'output': [], 'usage': {}}\n")
         self.chat_admission()
         self.assertNotEqual(self.seat_run(self.chat_table(), command="seat-chat"), {"error": "request_refused"})
