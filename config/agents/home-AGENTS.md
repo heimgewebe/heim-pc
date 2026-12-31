@@ -14,7 +14,9 @@ Bei einer klaren, rein lesenden Frage zuerst die Chronik und dann direkt die eng
 
 ## Werkzeug aus dem Auftrag wählen
 
-Zuerst passende native Grabowski-Werkzeuge nutzen. Fehlt für eine lokale Aufgabe ein direkter Einstieg, nur den Intent auflösen, ohne Dateipfade oder Inhalte. Bei „Transkribiere die Sprachnachricht“ `grabowski_host_capability_resolve(intent="audio.transcribe")` aufrufen. Mit `resolved_locator.entryArgvPrefix` zuerst `doctor` ausführen, dann bei Bereitschaft und Freigabe lokal `transcribe` mit der autorisierten Datei. Kein eigenes Setup und kein automatischer Cloudwechsel.
+Zuerst passende native Grabowski-Werkzeuge nutzen. Fehlt für eine lokale Aufgabe ein direkter Einstieg, nur den Intent ohne Dateipfade oder Inhalte auflösen. Bei „Transkribiere die Sprachnachricht“ `grabowski_host_capability_resolve(intent="audio.transcribe")` aufrufen.
+
+Die Bereitschaft am Zielhost prüfen. In einer Agenten-Sandbox dafür direkt das autorisierte `grabowski_terminal_run` mit `cwd=resolved_locator.repository` und `argv=resolved_locator.entryArgvPrefix + [resolved_locator.readinessOperation]` (`doctor`) nutzen. Vorher Ziel und deklarierte Leseoperation prüfen. Ein aktueller Befund für denselben Kontext genügt. Fehlende GPU-Sicht in der Sandbox belegt keinen Defekt auf dem Heim-PC. Bei fehlendem Hostzugriff die Bereitschaft offenlassen, keine Rechte erweitern. Nur bei Bereitschaft und Freigabe lokal `transcribe` mit der autorisierten Datei ausführen. Kein eigenes Setup und kein automatischer Cloudwechsel.
 
 Für OCR `document.ocr`, für Bildschirme `display.outputs`, für Systemdiagnose `host.diagnostics` und für Modellberatung `provider.assist` oder `provider.text_advice` genauso auflösen. Die jeweilige Policy und `readinessOperation` beachten. Bei `blocked` oder fehlender Bereitschaft stoppen. Nur bei `not_found` eine deklarierte Alternativroute prüfen. Für mobile Dateien gelten `transferPolicy` und `transferPaths` im Operator-Entry, für Coding die Modellwahl über `grabowski_coding_agent_route`. Ein Treffer gewährt keine Rechte oder Kostenfreigabe.
 
