@@ -22,6 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SEAT_INSTRUCTIONS_SHA256 = "05ce8a0d94323cb6eb97f2ec4de05565a838982540d5f46b773554ab2b57e74b"
 SEAT_REASONED_INSTRUCTIONS_SHA256 = "d37bfdfbdeaa1be0b5edb923dbbb9dcb5864186b00bb4cd6a3479baa091c5956"
 SEAT_TIMING_INSTRUCTIONS_SHA256 = "845382ec195ccacd3547f749e1f434322b83c2b7daa5952e814c22efe6e8c227"
+SEAT_EXPLAINED_INSTRUCTIONS_SHA256 = "ffc4853171b750a06e650c516a0b3bfff490a225b4adefae79da1dc9b29d0267"
 
 
 class AdviceTests(unittest.TestCase):
@@ -280,7 +281,7 @@ class AdviceTests(unittest.TestCase):
             report = json.loads(out.getvalue())
             self.assertEqual(report, {"client_verified": True, "billing_probe": False,
                                       "route": "nonpaying_personal_no_fallback", "model": "gpt-6-luna",
-                                      "reasoning_effort": "none", "seat_contract": 2, "seat_contracts": [1, 2, 3, 4], "cost_basis": "current_nonpaying_personal_prerequisite",
+                                      "reasoning_effort": "none", "seat_contract": 2, "seat_contracts": [1, 2, 3, 4, 5], "cost_basis": "current_nonpaying_personal_prerequisite",
                                       "admission": {"id": self.admission_id(),
                                                     "expires_at_unix": self.admission["expires_at_unix"],
                                                     "max_requests": 8, "max_requests_per_game": 8}})
@@ -392,6 +393,38 @@ class AdviceTests(unittest.TestCase):
                      {**self.decision_view(), "reasoning": {"effort": "low"}}, {**self.seat_body(), "reasoning": {"effort": "low"}}):
             with self.assertRaises(ValueError):
                 self.seat_call(body)
+
+    def explained(self, kind="chooseAction", reason=True, contract=5, **change):
+        body = self.decision_view(**change)
+        [body["instructions"]] = [text for text, number in self.main.__globals__["SEAT_CONTRACTS"].items() if number == contract]
+        body["reasoning"] = {"effort": "low"}
+        data = json.loads(body["input"])
+        data["prompt"]["input"]["type"] = kind
+        body["input"] = json.dumps(data)
+        if reason:
+            schema = body["text"]["format"]["schema"]
+            schema["properties"] = {"prompt": schema["properties"]["prompt"], "reason": {"type": "string"},
+                                    "answer": schema["properties"]["answer"]}
+            schema["required"] = ["prompt", "reason", "answer"]
+        return body
+
+    def test_public_reason_belongs_to_the_newest_contract_and_three_decisions(self):
+        self.seat_transport("    return {'status': 'completed', 'output': [], 'usage': {}}\n", effort="low")
+        body = self.explained()
+        self.assertEqual(hashlib.sha256(body["instructions"].encode()).hexdigest(), SEAT_EXPLAINED_INSTRUCTIONS_SHA256)
+        own = {"prompt": "chooseAction", "answer": {"type": "pass"}, "reason": "Nothing useful to do."}
+        for accepted in (body, self.explained("chooseAttackers"), self.explained("chooseBlockers"),
+                         self.explained("payManaCost", reason=False), self.explained(recent=[own])):
+            self.assertEqual(self.seat_call(accepted)["status"], "completed")
+        self.seat_transport("    raise AssertionError('must never send this reason')\n", effort="low")
+        other = self.explained()
+        other["text"]["format"]["schema"]["properties"]["reason"]["description"] = "free text"
+        for refused in (other, self.explained(reason=False), self.explained("payManaCost"), self.explained(contract=4),
+                        self.explained(reason=False, contract=4, recent=[own]),
+                        self.explained(recent=[{**own, "hand": ["foreign"]}]),
+                        self.explained(recent=[{**own, "reason": "api_key: fixture-secret"}])):
+            with self.assertRaises(ValueError):
+                self.seat_call(refused)
 
     def test_decision_view_carries_nothing_but_its_own_fields(self):
         self.seat_transport("    raise AssertionError('must never send another view')\n")
@@ -622,7 +655,7 @@ class AdviceTests(unittest.TestCase):
             self.main(["seat-doctor"])
         # A seat which knows only the first contract still finds it.
         report = json.loads(out.getvalue())
-        self.assertEqual((report["chat_contract"], report["chat_contracts"]), (1, [1, 2]))
+        self.assertEqual((report["chat_contract"], report["chat_contracts"]), (1, [1, 2, 3]))
         e = self.chat_envelope()
         self.assertEqual(self.seat_run(e, command="seat-chat"),
                          {"status": "completed", "text": "Mal sehen!", "usage": reply["usage"]})
@@ -710,6 +743,50 @@ class AdviceTests(unittest.TestCase):
         e = self.chat_table()
         del e["public"]["cards"]
         self.assertEqual(self.seat_run(e, command="seat-chat"), {"error": "request_refused"})
+        self.assertEqual(sent(), 0)
+
+    def chat_decisions(self, own=None, **change):
+        e = self.chat_table()
+        [ada, alex] = e["public"]["players"]
+        e["public"].update({
+            "players": [{**ada, "you": True, "command": [{"name": "Hakbal, Surging Soul", "tax": 2}]}, {**alex, "asks": True}],
+            "decisions": [{"turn": 3, "step": "main1", "ownTurn": True, "did": "Cast Farseek for {1}{G}", "mana": 4,
+                           "instead": ["Cast Hakbal, Surging Soul for {1}{G}{U}"], "reason": "More lands first.",
+                           "result": ["Ada cast Farseek"], **(own or {})}], **change})
+        return e
+
+    def test_own_decisions_reach_the_model_with_their_own_rules(self):
+        sent = self.counting_transport(
+            "    import json\n"
+            "    public = json.loads(body['input'])\n"
+            "    assert public['decisions'][0]['instead']==['Cast Hakbal, Surging Soul for {1}{G}{U}']\n"
+            "    assert public['players'][0]['you'] is True and public['players'][1]['asks'] is True\n"
+            "    assert 'never invent a motive' in body['instructions']\n"
+            "    assert 'The player marked you true is you' in body['instructions']\n"
+            "    return {'status': 'completed', 'output': [], 'usage': {}}\n")
+        self.chat_admission()
+        self.assertNotEqual(self.seat_run(self.chat_decisions(), command="seat-chat"), {"error": "request_refused"})
+        self.assertEqual(sent(), 1)
+
+    def test_own_decisions_refuse_private_malformed_and_oversized_data(self):
+        sent = self.counting_transport()
+        self.chat_admission()
+        [ada, alex] = self.chat_decisions()["public"]["players"]
+        own = self.chat_decisions()["public"]["decisions"][0]
+        for e in (*(self.chat_decisions(own=wrong) for wrong in (
+                        {"promptId": 7}, {"about": ["x"]}, {"hand": ["secret card"]}, {"turn": "3"}, {"mana": "4"}, {"ownTurn": False},
+                        {"instead": "text"}, {"instead": ["x"] * 5}, {"result": [{"id": "x"}]}, {"did": None},
+                        {"reason": "password: fixture"}, {"reason": "a\nb"}, {"reason": "x" * 2001})),
+                  *(self.chat_decisions(**wrong) for wrong in (
+                        {"decisions": {}}, {"decisions": [own] * 9}, {"decisions": [{"turn": 3}]},
+                        {"decisions": [{**own, "reason": "x" * 1900}] * 8},
+                        {"players": [{**ada, "you": False}, alex]}, {"players": [ada, {**alex, "you": True}]},
+                        {"players": [{key: value for key, value in ada.items() if key != "you"}, alex]},
+                        {"players": [ada, {**alex, "asks": "yes"}]}, {"players": [{**ada, "command": [{"id": "x"}]}, alex]},
+                        {"players": [{**ada, "command": [{"name": "Hakbal", "tax": "2"}]}, alex]})),
+                  self.chat_table(players=[ada, alex])):
+            with self.subTest(public=str(e["public"])[:200]):
+                self.assertEqual(self.seat_run(e, command="seat-chat"), {"error": "request_refused"})
         self.assertEqual(sent(), 0)
 
     def test_chat_reply_invalid_is_safe_and_usage_retained(self):

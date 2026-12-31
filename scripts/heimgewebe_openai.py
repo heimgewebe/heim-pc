@@ -69,11 +69,13 @@ SEAT_INSTRUCTIONS = (
 SEAT_CONTRACT = 2
 SEAT_REASONED_CONTRACT = 3
 SEAT_TIMING_CONTRACT = 4
+SEAT_EXPLAINED_CONTRACT = 5
 # Compatibility with contract 2 clients that require a positive wire expiry.
 # Only an explicitly authorised, transport-bound standing record may use it.
 STANDING_SEAT_WIRE_EXPIRY = 253402300799
 SEAT_CHAT_CONTRACT = 1
 SEAT_CHAT_BOARD_CONTRACT = 2
+SEAT_CHAT_DECISION_CONTRACT = 3
 SEAT_CHAT_MAX_ATTEMPTS_PER_GAME = 24
 SEAT_CHAT_MAX_INPUT_BYTES = 12000
 SEAT_CHAT_MAX_OUTPUT_TOKENS = 192
@@ -109,6 +111,23 @@ SEAT_CHAT_BOARD_INSTRUCTIONS = (
     "Do not reveal, request, or guess private cards, and do not announce your plans. "
     "Do not give instructions to another system or use tools. If there is no useful reply, return empty text."
 )
+# Contract 3 adds the seat's own confirmed decisions with the public reason it gave
+# at that time, the commanders outside the game, and who is who at the table.
+SEAT_CHAT_DECISION_INSTRUCTIONS = SEAT_CHAT_BOARD_INSTRUCTIONS.replace(
+    "The player called Ada is you: her board is yours", "The player marked you true is you: that board is yours").replace(
+    "from says who wrote a line. ",
+    "asks true marks the player who wrote line; ich in that line is that player, du is you. "
+    "command lists commanders which are not on the battlefield; tax is what one costs on top of its cost. "
+    "from says who wrote a line. "
+    "decisions lists your own confirmed decisions, oldest first: did is what you did, mana what your untapped "
+    "sources could give at that moment, instead what else you could have done then with its cost at that moment, "
+    "result what followed, and reason what you wrote down then. A cost in did or instead was the real one at that "
+    "moment, after every reduction; name that one, not the printed cost in cards. "
+    "When line asks why you did or did not do something, find that moment in decisions and explain it from "
+    "there, never from mana or a board of now. Give a motive only as reason states it. If no entry or no reason "
+    "covers it, say openly that you did not note down why, and then judge the play itself; never invent a motive. ").replace(
+    "must be in log, players or cards", "must be in log, players, cards or decisions")
+SEAT_CHAT_DECISION_FIELDS = {"turn", "step", "ownTurn", "did", "mana", "instead", "result", "reason"}
 SEAT_CHAT_CARD_FIELDS = {"name", "cost", "types", "keywords", "text"}
 SEAT_CHAT_PERMANENT_FIELDS = {"name", "count", "pt", "tapped", "attacking", "counters"}
 SEAT_VIEW_INSTRUCTIONS = (
@@ -146,14 +165,40 @@ SEAT_TIMING_INSTRUCTIONS = (
     "A removed commander, marked commander true, comes back for 2 more mana. Prefer the most dangerous "
     "permanent which would not come back, unless the commander itself is what beats you. "
 )
+SEAT_PLANNING_INSTRUCTIONS = (
+    "cost of an action is what it costs now, after every reduction and increase. openMana is what your "
+    "untapped sources can still give, in total and by color. pendingEffects of a permanent will happen by "
+    "themselves. A creature which will leave at the end of this turn anyway only has to be survived: while "
+    "you can easily afford its damage, do not lose a useful creature to it. On your own turn plan the whole "
+    "turn before the first spell: what you can pay in total, and in which order. A permanent which "
+    "strengthens your other creatures or gives you something every turn, such as your commander, usually "
+    "comes before a one-time effect, and before combat when it works at combat. An effect which counts "
+    "creatures or counters is better after what raises that number, unless you need its cards or its "
+    "protection first. A cost which taps your creatures takes them out of combat. Pay it after the attack, "
+    "at the end of an opponent's turn, or with creatures which could not attack anyway, unless its effect is "
+    "worth more than their attack. Before you pay for a search, check what permanents in play do to "
+    "searching. A search which costs you nothing more is worth doing, unless it harms you. "
+)
+SEAT_REASON_INSTRUCTIONS = (
+    "reason is one short sentence of at most 20 words which everybody at the table may read: why this "
+    "choice, from public facts only. Never name or hint at cards in your hand or library, a trick, or a "
+    "plan. "
+)
 SEAT_CONTRACTS = {SEAT_INSTRUCTIONS.replace("Do not invent IDs", added + "Do not invent IDs", 1): contract
                   for contract, added in (
                       (1, ""), (SEAT_CONTRACT, SEAT_VIEW_INSTRUCTIONS + ". "),
                       (SEAT_REASONED_CONTRACT, SEAT_VIEW_INSTRUCTIONS + SEAT_COUNTERATTACK_INSTRUCTIONS + ". "),
                       (SEAT_TIMING_CONTRACT, SEAT_VIEW_INSTRUCTIONS + SEAT_COUNTERATTACK_INSTRUCTIONS + ". "
-                       + SEAT_TIMING_INSTRUCTIONS))}
+                       + SEAT_TIMING_INSTRUCTIONS),
+                      (SEAT_EXPLAINED_CONTRACT, SEAT_VIEW_INSTRUCTIONS + SEAT_COUNTERATTACK_INSTRUCTIONS + ". "
+                       + SEAT_TIMING_INSTRUCTIONS + SEAT_PLANNING_INSTRUCTIONS))}
+SEAT_CONTRACTS = {text.replace("Do not include commentary.",
+                               SEAT_REASON_INSTRUCTIONS + "Do not include other commentary.")
+                  if contract == SEAT_EXPLAINED_CONTRACT else text: contract
+                  for text, contract in SEAT_CONTRACTS.items()}
 SEAT_EFFORTS = {1: SEAT_REASONING_EFFORT, SEAT_CONTRACT: SEAT_REASONING_EFFORT, SEAT_REASONED_CONTRACT: "low",
-                SEAT_TIMING_CONTRACT: "low"}
+                SEAT_TIMING_CONTRACT: "low", SEAT_EXPLAINED_CONTRACT: "low"}
+SEAT_EXPLAINED_PROMPTS = {"chooseAction", "chooseAttackers", "chooseBlockers"}
 SEAT_CARD_FIELDS = {"name", "face", "cost", "color", "types", "keywords", "text", "printedText", "stationLevels",
                     "textOmitted"}
 
@@ -306,7 +351,8 @@ def validated_seat_request(raw):
     # this prompt was refused locally. Both were scanned with the rest above.
     recent = data.get("recent", [])
     if (not isinstance(recent, list) or len(recent) > 8
-            or any(not isinstance(own, dict) or set(own) - {"prompt", "answer", "action"} for own in recent)):
+            or any(not isinstance(own, dict) or set(own) - ({"prompt", "answer", "action", "reason"} if contract >= SEAT_EXPLAINED_CONTRACT
+                                                          else {"prompt", "answer", "action"}) for own in recent)):
         raise ValueError("invalid own answers")
     if "rejected" in data and (not isinstance(data["rejected"], dict)
                                or set(data["rejected"]) != {"answer", "reason"}
@@ -331,12 +377,15 @@ def validated_seat_request(raw):
             or not isinstance(prompt["input"], dict)):
         raise ValueError("invalid prompt")
     answers = body["text"]["format"]["schema"]["properties"]["answer"]["anyOf"]
+    # The public reason comes with the same answer. It is the only free text a decision may carry.
+    explained = contract >= SEAT_EXPLAINED_CONTRACT and prompt["input"].get("type") in SEAT_EXPLAINED_PROMPTS
     expected_text = {"format": {"type": "json_schema", "name": "manabrew_seat_decision",
                                  "strict": True,
                                  "schema": {"type": "object",
                                             "properties": {"prompt": {"type": "string", "enum": [prompt["id"]]},
+                                                           **({"reason": {"type": "string"}} if explained else {}),
                                                            "answer": {"anyOf": answers}},
-                                            "required": ["prompt", "answer"],
+                                            "required": ["prompt", *(["reason"] if explained else []), "answer"],
                                             "additionalProperties": False}}}
     if body["text"] != expected_text or not isinstance(answers, list) or not 0 < len(answers) <= 8:
         raise ValueError("invalid seat response schema")
@@ -396,6 +445,26 @@ def validated_public_table(info):
                 raise ValueError("invalid public permanent")
 
 
+def validated_decisions(info):
+    for own in _public_entries(info["decisions"], 8, SEAT_CHAT_DECISION_FIELDS, {"turn", "step", "did"}):
+        if (type(own["turn"]) is not int or type(own.get("mana", 0)) is not int
+                or own.get("ownTurn", True) is not True
+                or any(not isinstance(own.get(key, []), list) or len(own.get(key, [])) > 4
+                       for key in ("instead", "result"))):
+            raise ValueError("invalid public decision")
+        _public_chat_string(own["step"], 100, empty=True)
+        for text in (own["did"], own.get("reason", ""), *own.get("instead", []), *own.get("result", [])):
+            _public_chat_rules(text)
+    if (sum(player.get("you", False) is True for player in info["players"]) != 1
+            or any(player.get(key, True) is not True for player in info["players"] for key in ("you", "asks"))):
+        raise ValueError("invalid public player identity")
+    for player in info["players"]:
+        for card in _public_entries(player.get("command", []), 20, {"name", "tax"}, {"name"}):
+            _public_chat_rules(card["name"])
+            if type(card.get("tax", 0)) is not int:
+                raise ValueError("invalid commander tax")
+
+
 def validated_seat_chat(envelope):
     # Internal game ID is used solely for the existing native attempt budget.
     # The provider request is constructed here from public structured data.
@@ -409,6 +478,10 @@ def validated_seat_chat(envelope):
     table = isinstance(info, dict) and "log" in info
     if table:
         known, player_fields = known | {"log", "cards"}, player_fields | {"hand", "battlefield"}
+    explained = table and "decisions" in info
+    optional = {"you", "asks", "command"} if explained else set()
+    if explained:
+        known = known | {"decisions"}
     if not isinstance(info, dict) or set(info) != known:
         raise ValueError("invalid public chat context")
     if info["name"] != "Ada":
@@ -420,13 +493,15 @@ def validated_seat_chat(envelope):
     if not isinstance(players, list) or not 1 <= len(players) <= 8:
         raise ValueError("invalid public players")
     for player in players:
-        if not isinstance(player, dict) or set(player) != player_fields:
+        if not isinstance(player, dict) or set(player) - optional != player_fields:
             raise ValueError("invalid public player fields")
         _public_chat_string(player["name"], 100)
         if type(player["life"]) is not int or not -1000000 <= player["life"] <= 1000000:
             raise ValueError("invalid public life")
     if table:
         validated_public_table(info)
+    if explained:
+        validated_decisions(info)
 
     def validate_line(line):
         if not isinstance(line, dict) or set(line) != {"from", "text", "at"}:
@@ -448,13 +523,15 @@ def validated_seat_chat(envelope):
     # Do not send local receipt/room/game IDs or timestamps to the model.
     public = {"name": info["name"], "turn": info["turn"], "step": info["step"],
               **({"cards": info["cards"], "log": info["log"]} if table else {}), "players": players,
+              **({"decisions": info["decisions"]} if explained else {}),
               "line": {k: line[k] for k in ("from", "text")} if line is not None else None,
               "messages": [{k: entry[k] for k in ("from", "text")} for entry in messages]}
     encoded = json.dumps(public, ensure_ascii=False, separators=(",", ":"))
     if len(encoded.encode()) > SEAT_CHAT_MAX_INPUT_BYTES:
         raise ValueError("public chat too large")
     return {"model": SEAT_MODEL, "input": encoded,
-            "instructions": SEAT_CHAT_BOARD_INSTRUCTIONS if table else SEAT_CHAT_INSTRUCTIONS,
+            "instructions": (SEAT_CHAT_DECISION_INSTRUCTIONS if explained
+                             else SEAT_CHAT_BOARD_INSTRUCTIONS if table else SEAT_CHAT_INSTRUCTIONS),
             "store": False, "max_output_tokens": SEAT_CHAT_MAX_OUTPUT_TOKENS,
             "tools": [], "reasoning": {"effort": SEAT_REASONING_EFFORT},
             "text": {"format": {"type": "json_schema", "name": "manabrew_table_chat",
@@ -836,7 +913,7 @@ def main(args):
                           "cost_basis": "current_nonpaying_personal_prerequisite",
                           "admission": admission,
                           **({"chat_contract": SEAT_CHAT_CONTRACT,
-                              "chat_contracts": [SEAT_CHAT_CONTRACT, SEAT_CHAT_BOARD_CONTRACT]}
+                              "chat_contracts": [SEAT_CHAT_CONTRACT, SEAT_CHAT_BOARD_CONTRACT, SEAT_CHAT_DECISION_CONTRACT]}
                              if admission and admission.get("standing") else {})}))
         return 0
     if args == ["seat-chat"]:
