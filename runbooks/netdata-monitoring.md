@@ -40,6 +40,13 @@ Container statistics are read with the normal account's existing
 observed names are compared; missing names are explicit. This is a
 current snapshot, not a historical per-container series.
 
+The snapshot uses local Podman directly when route netlink is available.
+When a restricted service lacks that address family, both reads use the
+same preconfigured rootless socket at `/run/user/<uid>/podman/podman.sock`.
+The command checks ownership and rejects symlinks and writable parent
+directories. Missing or unsafe sockets leave the snapshot partial. The
+diagnostic never enables a socket or changes service permissions.
+
 The native cgroup collector separately admits Alex's rootless Podman
 payload cgroups and libpod scope/container leaves before Netdata 2.10.3's
 general user.slice exclusion. All other stock filters remain in place.

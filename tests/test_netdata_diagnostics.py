@@ -220,6 +220,62 @@ class WatchTelemetryTests(unittest.TestCase):
         self.assertEqual(s["pending"][0]["key"], "netdata_unavailable")
 
 
+class PodmanTransportTests(unittest.TestCase):
+    def test_native_when_netlink_is_available(self):
+        with patch.object(monitor.socket, "socket"):
+            self.assertEqual(monitor.podman_command(), ["podman", "--remote=false"])
+
+    def test_only_unsupported_family_selects_the_socket(self):
+        with patch.object(monitor.socket, "socket",
+                          side_effect=PermissionError(monitor.errno.EPERM, "denied")):
+            with self.assertRaises(PermissionError):
+                monitor.podman_command()
+
+    def activate(self, patcher):
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def restricted(self, uid=1000, mode=0o40700, available=True):
+        self.activate(patch.object(monitor.socket, "socket",
+            side_effect=OSError(monitor.errno.EAFNOSUPPORT, "unsupported")))
+        self.activate(patch.object(monitor.os, "geteuid", return_value=1000))
+        self.activate(patch.object(Path, "is_dir", return_value=True))
+        self.activate(patch.object(Path, "is_socket", return_value=available))
+        self.activate(patch.object(Path, "lstat",
+            return_value=types.SimpleNamespace(st_uid=uid, st_mode=mode)))
+
+    def test_restricted_ps_and_stats_use_same_pinned_socket(self):
+        self.restricted()
+        with patch.dict(monitor.os.environ, {"CONTAINER_HOST": "tcp://invalid"}), \
+             patch.object(monitor.subprocess, "run", side_effect=[
+                 types.SimpleNamespace(returncode=0, stdout="app\n"),
+                 types.SimpleNamespace(returncode=0, stdout='[{"name":"app"}]')]) as run:
+            self.assertEqual(monitor.podman()["status"], "ok")
+        prefix = ["podman", "--remote", "--url", "unix:///run/user/1000/podman/podman.sock"]
+        self.assertEqual([x.args[0][:5] for x in run.call_args_list],
+                         [prefix + ["ps"], prefix + ["stats"]])
+
+    def test_missing_socket_fails_closed(self):
+        self.restricted(available=False)
+        with self.assertRaises(RuntimeError):
+            monitor.podman_command()
+
+    def test_wrong_owner_fails_closed(self):
+        self.restricted(uid=1001)
+        with self.assertRaises(RuntimeError):
+            monitor.podman_command()
+
+    def test_symlink_fails_closed(self):
+        self.restricted(mode=0o120777)
+        with self.assertRaises(RuntimeError):
+            monitor.podman_command()
+
+    def test_shared_runtime_fails_closed(self):
+        self.restricted(mode=0o40777)
+        with self.assertRaises(RuntimeError):
+            monitor.podman_command()
+
+
 class DiagnosticStateTests(unittest.TestCase):
     def test_counter_reset_new_increase_has_distinct_event_identity(self):
         s = state()

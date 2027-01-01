@@ -1,9 +1,12 @@
 import argparse
+import errno
 import fcntl
 import json
 import math
 import os
 from pathlib import Path
+import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -88,9 +91,36 @@ def summarize(chart, meta, minutes):
             "dimensions": dimensions}
 
 
+def podman_command():
+    """Choose one local transport before sampling both ps and stats."""
+    try:
+        with socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, socket.NETLINK_ROUTE):
+            return ["podman", "--remote=false"]
+    except OSError as exc:
+        if exc.errno != errno.EAFNOSUPPORT:
+            raise
+
+    # A restricted unit cannot enumerate interfaces. Use only its own
+    # already provisioned rootless API, never a connection from the environment.
+    uid = os.geteuid()
+    runtime = Path("/run/user") / str(uid)
+    endpoint = runtime / "podman" / "podman.sock"
+    if not uid or not runtime.is_dir() or not endpoint.is_socket():
+        raise RuntimeError("rootless Podman socket unavailable")
+    for path in (runtime, endpoint.parent, endpoint):
+        info = path.lstat()
+        if info.st_uid != uid or stat.S_ISLNK(info.st_mode):
+            raise RuntimeError("unexpected Podman socket ownership or symlink")
+        if path != endpoint and info.st_mode & 0o022:
+            raise RuntimeError("writable Podman socket directory")
+    return ["podman", "--remote", "--url", "unix://" + str(endpoint)]
+
+
 def podman():
+    command = podman_command()
+
     def run(args):
-        p = subprocess.run(["podman", *args], capture_output=True, text=True, timeout=15)
+        p = subprocess.run([*command, *args], capture_output=True, text=True, timeout=15)
         if p.returncode:
             raise RuntimeError("Podman read failed")
         return p.stdout
