@@ -12,7 +12,7 @@
     };
     nixer.url = "github:heimgewebe/nixer/6775fa537c3add8a1006d9269429011f685d46da";
     nabu = {
-      url = "github:heimgewebe/nabu/796a41b5c909a714a6e7d52a34a9d9cc720d803e";
+      url = "github:heimgewebe/nabu/bc5b7098df9673be8feed3a28b358b880626407e";
       flake = false;
     };
   };
