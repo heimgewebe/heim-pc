@@ -70,6 +70,7 @@ SEAT_CONTRACT = 2
 SEAT_REASONED_CONTRACT = 3
 SEAT_TIMING_CONTRACT = 4
 SEAT_EXPLAINED_CONTRACT = 5
+SEAT_MEDIUM_CONTRACT = 6
 # Compatibility with contract 2 clients that require a positive wire expiry.
 # Only an explicitly authorised, transport-bound standing record may use it.
 STANDING_SEAT_WIRE_EXPIRY = 253402300799
@@ -184,7 +185,7 @@ SEAT_REASON_INSTRUCTIONS = (
     "choice, from public facts only. Never name or hint at cards in your hand or library, a trick, or a "
     "plan. "
 )
-SEAT_CONTRACTS = {SEAT_INSTRUCTIONS.replace("Do not invent IDs", added + "Do not invent IDs", 1): contract
+SEAT_CONTRACTS = {contract: SEAT_INSTRUCTIONS.replace("Do not invent IDs", added + "Do not invent IDs", 1)
                   for contract, added in (
                       (1, ""), (SEAT_CONTRACT, SEAT_VIEW_INSTRUCTIONS + ". "),
                       (SEAT_REASONED_CONTRACT, SEAT_VIEW_INSTRUCTIONS + SEAT_COUNTERATTACK_INSTRUCTIONS + ". "),
@@ -192,12 +193,11 @@ SEAT_CONTRACTS = {SEAT_INSTRUCTIONS.replace("Do not invent IDs", added + "Do not
                        + SEAT_TIMING_INSTRUCTIONS),
                       (SEAT_EXPLAINED_CONTRACT, SEAT_VIEW_INSTRUCTIONS + SEAT_COUNTERATTACK_INSTRUCTIONS + ". "
                        + SEAT_TIMING_INSTRUCTIONS + SEAT_PLANNING_INSTRUCTIONS))}
-SEAT_CONTRACTS = {text.replace("Do not include commentary.",
-                               SEAT_REASON_INSTRUCTIONS + "Do not include other commentary.")
-                  if contract == SEAT_EXPLAINED_CONTRACT else text: contract
-                  for text, contract in SEAT_CONTRACTS.items()}
+SEAT_CONTRACTS[SEAT_EXPLAINED_CONTRACT] = SEAT_CONTRACTS[SEAT_EXPLAINED_CONTRACT].replace(
+    "Do not include commentary.", SEAT_REASON_INSTRUCTIONS + "Do not include other commentary.")
+SEAT_CONTRACTS[SEAT_MEDIUM_CONTRACT] = SEAT_CONTRACTS[SEAT_EXPLAINED_CONTRACT]
 SEAT_EFFORTS = {1: SEAT_REASONING_EFFORT, SEAT_CONTRACT: SEAT_REASONING_EFFORT, SEAT_REASONED_CONTRACT: "low",
-                SEAT_TIMING_CONTRACT: "low", SEAT_EXPLAINED_CONTRACT: "low"}
+                SEAT_TIMING_CONTRACT: "low", SEAT_EXPLAINED_CONTRACT: "low", SEAT_MEDIUM_CONTRACT: "medium"}
 SEAT_EXPLAINED_PROMPTS = {"chooseAction", "chooseAttackers", "chooseBlockers"}
 SEAT_CARD_FIELDS = {"name", "face", "cost", "color", "types", "keywords", "text", "printedText", "stationLevels",
                     "textOmitted"}
@@ -307,9 +307,10 @@ def validated_seat_request(raw):
     body = json.loads(raw)
     if set(body) != {"model", "instructions", "input", "store", "max_output_tokens", "tools", "text", "reasoning"}:
         raise ValueError("unexpected seat request fields")
-    contract = SEAT_CONTRACTS.get(body["instructions"])
+    # Contracts 5 and 6 have identical instructions. Only the exact pair selects a contract.
+    contract = next((number for number, text in SEAT_CONTRACTS.items()
+                     if body["instructions"] == text and body["reasoning"] == {"effort": SEAT_EFFORTS[number]}), None)
     if (body["model"] != SEAT_MODEL or contract is None
-            or body["reasoning"] != {"effort": SEAT_EFFORTS[contract]}
             or body["store"] is not False or body["tools"] != []
             or type(body["max_output_tokens"]) is not int or body["max_output_tokens"] != 1024
             or not isinstance(body["input"], str) or len(body["input"].encode()) > 65536
@@ -909,7 +910,7 @@ def main(args):
                           "route": "nonpaying_personal_no_fallback", "model": SEAT_MODEL,
                           "reasoning_effort": SEAT_REASONING_EFFORT, "seat_contract": SEAT_CONTRACT,
                           # A seat which knows only the single numbers keeps working.
-                          "seat_contracts": sorted(SEAT_CONTRACTS.values()),
+                          "seat_contracts": sorted(SEAT_CONTRACTS),
                           "cost_basis": "current_nonpaying_personal_prerequisite",
                           "admission": admission,
                           **({"chat_contract": SEAT_CHAT_CONTRACT,
