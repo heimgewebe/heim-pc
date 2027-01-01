@@ -281,7 +281,7 @@ class AdviceTests(unittest.TestCase):
             report = json.loads(out.getvalue())
             self.assertEqual(report, {"client_verified": True, "billing_probe": False,
                                       "route": "nonpaying_personal_no_fallback", "model": "gpt-6-luna",
-                                      "reasoning_effort": "none", "seat_contract": 2, "seat_contracts": [1, 2, 3, 4, 5], "cost_basis": "current_nonpaying_personal_prerequisite",
+                                      "reasoning_effort": "none", "seat_contract": 2, "seat_contracts": [1, 2, 3, 4, 5, 6], "cost_basis": "current_nonpaying_personal_prerequisite",
                                       "admission": {"id": self.admission_id(),
                                                     "expires_at_unix": self.admission["expires_at_unix"],
                                                     "max_requests": 8, "max_requests_per_game": 8}})
@@ -357,7 +357,7 @@ class AdviceTests(unittest.TestCase):
     def decision_view(self, **change):
         # The second contract, as Magic's seat-openai.mjs sends it.
         body = self.seat_body()
-        [body["instructions"]] = [text for text, contract in self.main.__globals__["SEAT_CONTRACTS"].items() if contract == 2]
+        body["instructions"] = self.main.__globals__["SEAT_CONTRACTS"][2]
         data = json.loads(body["input"])
         data["view"]["activePlaneNames"] = ["Bant"]
         data["view"]["players"][1]["battlefield"] = [{"id": "c1", "name": "Mouse", "face": "Mouse #2", "token": True}]
@@ -384,7 +384,7 @@ class AdviceTests(unittest.TestCase):
     def test_only_the_reasoned_contracts_may_reason_a_little(self):
         self.seat_transport("    return {'status': 'completed', 'output': [], 'usage': {}}\n", effort="low")
         for number, digest in ((3, SEAT_REASONED_INSTRUCTIONS_SHA256), (4, SEAT_TIMING_INSTRUCTIONS_SHA256)):
-            [text] = [text for text, contract in self.main.__globals__["SEAT_CONTRACTS"].items() if contract == number]
+            text = self.main.__globals__["SEAT_CONTRACTS"][number]
             self.assertEqual(hashlib.sha256(text.encode()).hexdigest(), digest)
             reasoned = {**self.decision_view(), "instructions": text, "reasoning": {"effort": "low"}}
             self.assertEqual(self.seat_call(reasoned)["status"], "completed")
@@ -396,8 +396,8 @@ class AdviceTests(unittest.TestCase):
 
     def explained(self, kind="chooseAction", reason=True, contract=5, **change):
         body = self.decision_view(**change)
-        [body["instructions"]] = [text for text, number in self.main.__globals__["SEAT_CONTRACTS"].items() if number == contract]
-        body["reasoning"] = {"effort": "low"}
+        body["instructions"] = self.main.__globals__["SEAT_CONTRACTS"][contract]
+        body["reasoning"] = {"effort": "medium" if contract == 6 else "low"}
         data = json.loads(body["input"])
         data["prompt"]["input"]["type"] = kind
         body["input"] = json.dumps(data)
@@ -407,6 +407,21 @@ class AdviceTests(unittest.TestCase):
                                     "answer": schema["properties"]["answer"]}
             schema["required"] = ["prompt", "reason", "answer"]
         return body
+
+    def test_medium_reuses_contract_five_text_schema_and_output_bound(self):
+        self.seat_transport("    return {'status': 'completed', 'output': [], 'usage': {}}\n", effort="medium")
+        body = self.explained(contract=6)
+        self.assertEqual(body, {**self.explained(), "reasoning": {"effort": "medium"}})
+        self.assertEqual(body["max_output_tokens"], 1024)
+        for accepted in (body, self.explained("chooseAttackers", contract=6),
+                         self.explained("payManaCost", reason=False, contract=6)):
+            self.assertEqual(self.seat_call(accepted)["status"], "completed")
+        self.seat_transport("    raise AssertionError('must never send an unqualified pair')\n")
+        for refused in ({**self.explained(contract=4, reason=False), "reasoning": {"effort": "medium"}},
+                        {**body, "reasoning": {"effort": "high"}}, {**body, "max_output_tokens": 1025},
+                        self.explained(contract=6, reason=False)):
+            with self.assertRaises(ValueError):
+                self.seat_call(refused)
 
     def test_public_reason_belongs_to_the_newest_contract_and_three_decisions(self):
         self.seat_transport("    return {'status': 'completed', 'output': [], 'usage': {}}\n", effort="low")
